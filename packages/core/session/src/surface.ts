@@ -9,6 +9,7 @@
  */
 
 import type { Message, ToolSchema } from '@deepseek-ai/dsh-llm'
+import { deepFreeze } from '@deepseek-ai/dsh-util-values'
 import { SessionLogOffset, SessionSeq } from './types.ts'
 import { KNOWN_SESSION_EVENT_TYPES, MESSAGE_PROJECTION_EVENT_TYPES } from './known-event-types.ts'
 import type {
@@ -264,6 +265,25 @@ export interface SessionSurface {
   readonly replaceGeneration: number
   /** Monotonic count of committed replacements and plugin-owned message changes. */
   readonly contentGeneration: number
+}
+
+/**
+ * JSON-safe surface fold state through one committed event, restored by a Session that loads only a window of its
+ * log. Message projections are named by type and resolved against the restoring Session's definitions.
+ */
+export interface SurfaceResumeState {
+  /** Last event folded into this state. */
+  readonly throughSeq: SessionSeq
+  /** Surface event sequences in model-visible order. */
+  readonly nodes: readonly SessionSeq[]
+  /** Monotonic count of committed positional replacements. */
+  readonly replaceGeneration: number
+  /** Monotonic count of committed replacements and plugin-owned message changes. */
+  readonly contentGeneration: number
+  /** Messages that committed message projections replaced, by the sequence of the event they derive from. */
+  readonly projectedMessages: readonly (readonly [SessionSeq, Message])[]
+  /** Types of the message projections whose changes this state includes. */
+  readonly projectionTypes: readonly string[]
 }
 
 /** Mutable state shared by complete and incremental folds. */
@@ -649,13 +669,56 @@ export class SurfaceManager implements SessionSurface {
    * @param log - Contiguous complete log or loaded event window.
    * @param baseSeq - Absolute sequence of the window's first event.
    * @param projections - live borrowed definitions; removing a used definition invalidates further reads.
+   * @param resume - fold state through an event inside the window; later window events are folded from it.
+   * @throws when `resume` names a message projection missing from `projections`.
    */
   constructor(
     private log: readonly SessionEvent[],
-    private readonly baseSeq: SessionLogOffset = SessionLogOffset(0),
+    private baseSeq: SessionLogOffset = SessionLogOffset(0),
     private readonly projections: readonly SessionMessageProjection[] = [],
+    resume?: SurfaceResumeState,
   ) {
     this._lastProcessedSeq = baseSeq === 0 ? -1 : SessionSeq(baseSeq - 1)
+    if (resume !== undefined) {
+      const applied = resume.projectionTypes.map((type) => {
+        const projection = projections.find(candidate => candidate.type === type)
+        if (projection === undefined) throw new Error(`surface resume state requires message projection "${type}"`)
+        return projection
+      })
+      this._state = {
+        nodes: [...resume.nodes],
+        replaceGeneration: resume.replaceGeneration,
+        contentGeneration: resume.contentGeneration,
+        projectedMessages: new Map(resume.projectedMessages.map(([seq, message]) => [seq, deepFreeze(structuredClone(message))])),
+        projections: new Set(applied),
+      }
+      this._lastProcessedSeq = resume.throughSeq
+    }
+  }
+
+  /**
+   * Export the committed fold state through the last log event.
+   * @returns a detached JSON-safe copy.
+   */
+  exportState(): SurfaceResumeState {
+    this._assertProjections()
+    if (this._lastProcessedSeq < this.baseSeq + this.log.length - 1) this._processDelta()
+    return structuredClone({
+      throughSeq: SessionSeq(this._lastProcessedSeq),
+      nodes: this._state.nodes,
+      replaceGeneration: this._state.replaceGeneration,
+      contentGeneration: this._state.contentGeneration,
+      projectedMessages: [...this._state.projectedMessages],
+      projectionTypes: [...this._state.projections].map(projection => projection.type),
+    })
+  }
+
+  /**
+   * Move the window start after the owning Session prepended earlier events to the same log array.
+   * @param baseSeq - absolute sequence of the log array's new first event.
+   */
+  rebase(baseSeq: SessionLogOffset): void {
+    this.baseSeq = baseSeq
   }
 
   /**

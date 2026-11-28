@@ -1,0 +1,227 @@
+/** A window restore reproduces the complete restore and loads earlier events only when a read reaches them. */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createDeveloperMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { deepFreeze } from '@deepseek-ai/dsh-util-values'
+import type { ContentBlock, MessageSource, ToolSchema } from '@deepseek-ai/dsh-llm'
+import { deriveEventMessage, Session, type SessionId, SessionLogOffset, SessionSeq } from '../src/index.ts'
+import type { SessionEvent, SessionMessageProjection, SessionResumeState } from '../src/index.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
+
+declare module '@deepseek-ai/dsh-session/types' {
+  interface SessionEventMap {
+    'test/window-project': { seq: SessionSeq; text: string }
+  }
+}
+
+const projection: SessionMessageProjection<'test/window-project'> = {
+  type: 'test/window-project',
+  project(event, context) {
+    const source = context.events[event.data.seq - context.baseSeq]!
+    const original = deriveEventMessage(source, context.messages)!
+    return new Map([[source.seq, deepFreeze({ ...original, content: [{ type: 'text' as const, text: event.data.text }] })]])
+  },
+}
+const projections = [projection]
+const search: ToolSchema = { name: 'search', description: 'Search', parameters: {} }
+const fetch: ToolSchema = { name: 'fetch', description: 'Fetch', parameters: {} }
+const config = { provider: 'test', model: 'test' }
+type CheckpointSource = Extract<MessageSource, { readonly kind: 'compact-checkpoint' }>
+
+function user(session: Session, text: string): SessionEvent {
+  return session.append('user/message', createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }), {
+    surfaceOp: 'append',
+  })
+}
+
+/** Append the same events to both Sessions, so message identities match. */
+function twin(sessions: readonly Session[], text: string): void {
+  const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
+  const source: CheckpointSource = { kind: 'compact-checkpoint', compactionId: `${text}-c` as CheckpointSource['compactionId'] }
+  const summary = createUserMessage({ content: [{ type: 'text', text: `summary ${text}` }], source })
+  for (const session of sessions) {
+    const latest = session.append('user/message', message, { surfaceOp: 'append' })
+    session.append('test/window-project', { seq: latest.seq, text: `${text} projected` })
+    const nodes = session.surface.nodes
+    session.append('user/message', summary, {
+      surfaceOp: { op: 'replace', startSeq: nodes[0]!, endSeq: nodes.at(-2)! }, sourceEventSeqs: nodes.slice(0, -1),
+    })
+  }
+}
+
+function developer(session: Session, content: ContentBlock[], headerSeq?: SessionSeq): void {
+  session.append('developer/message', {
+    turn: 1, step: 1, message: createDeveloperMessage({ source: { kind: 'test' }, content }),
+    ...headerSeq === undefined ? {} : { headerSeq },
+  }, { surfaceOp: 'append' })
+}
+
+function header(session: Session, tools: ToolSchema[], reason: 'initial' | 'change' | 'series'): SessionSeq {
+  return session.append('request/header', { reason, header: { config, tools } }).seq
+}
+
+function compact(session: Session, startSeq: number, endSeq: number, id: string): void {
+  const source: CheckpointSource = { kind: 'compact-checkpoint', compactionId: id as CheckpointSource['compactionId'] }
+  const nodes = session.surface.nodes
+  const sourceEventSeqs = nodes.slice(nodes.indexOf(SessionSeq(startSeq)), nodes.indexOf(SessionSeq(endSeq)) + 1)
+  session.append('user/message', createUserMessage({ content: [{ type: 'text', text: `summary ${id}` }], source }), {
+    surfaceOp: { op: 'replace', startSeq: SessionSeq(startSeq), endSeq: SessionSeq(endSeq) }, sourceEventSeqs,
+  })
+}
+
+/** A log with tool series, route metadata, two compactions, and message projections before and after them. */
+function history(): Session {
+  const session = Session.create(brandString<SessionId>('window-restore'), undefined, undefined, undefined, projections)
+  session.append('turn/start', { turn: 1 })
+  header(session, [search], 'initial')
+  session.append('request/context', { provider: 'test', model: 'early', contextWindow: 1000 })
+  const early = user(session, 'early question')
+  session.append('test/window-project', { seq: early.seq, text: 'early projected' })
+  for (let index = 0; index < 20; index++) user(session, `old ${index}`)
+  const first = session.surface.nodes[0]!
+  compact(session, first, session.surface.nodes.at(-3)!, 'c1')
+  const changed = header(session, [search, fetch], 'change')
+  developer(session, [{ type: 'tool-addition', toolName: 'fetch' }], changed)
+  for (let index = 0; index < 20; index++) user(session, `middle ${index}`)
+  compact(session, session.surface.nodes[0]!, session.surface.nodes.at(-5)!, 'c2')
+  header(session, [fetch], 'series')
+  session.append('request/context', { provider: 'test', model: 'late', contextWindow: 2000 })
+  const kept = user(session, 'kept')
+  session.append('test/window-project', { seq: kept.seq, text: 'kept projected' })
+  developer(session, [{ type: 'tool-removal', toolName: 'fetch' }])
+  return session
+}
+
+/** Everything a request or a later append depends on. */
+function observed(session: Session) {
+  return {
+    seq: session.seq,
+    nodes: [...session.surface.nodes],
+    replaceGeneration: session.surface.replaceGeneration,
+    contentGeneration: session.surface.contentGeneration,
+    systemNodes: session.surface.systemNodes,
+    messages: session.deriveMessages(),
+    requestHeader: session.requestHeader(),
+    requestContext: session.requestContext(),
+    toolHistory: session.toolHistory(),
+  }
+}
+
+function restorePair(source: Session, resume: SessionResumeState, prefixRead = vi.fn()) {
+  const events = source.snapshotEvents()
+  const floor = Session.resumeWindowFloor(resume)
+  const complete = Session.fromRestore(source.id, events, source.header, SessionLogOffset(0), 'shared-frozen', projections)
+  const windowed = Session.fromWindow(source.id, events.slice(floor), source.header, 'shared-frozen', resume, () => {
+    prefixRead()
+    return { events: events.slice(0, floor), eventState: 'shared-frozen' }
+  }, projections)
+  return { complete, windowed, floor }
+}
+
+describe('Session window restore', () => {
+  // Each restore appends its own end-seed marker; a fixed clock gives both markers the same time.
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'], now: 1_000 }) })
+  afterEach(() => { vi.useRealTimers() })
+
+  it('reproduces the complete restore from a window that starts at the earliest surface node', () => {
+    const source = history()
+    const resume = source.resumeState()
+    const prefixRead = vi.fn()
+    const { complete, windowed, floor } = restorePair(source, resume, prefixRead)
+    expect(floor).toBeGreaterThan(20)
+    expect(windowed.complete).toBe(false)
+    expect(observed(windowed)).toEqual(observed(complete))
+    // Later appends, including a replacement and a projection, stay equivalent.
+    twin([complete, windowed], 'after restore')
+    expect(observed(windowed)).toEqual(observed(complete))
+    expect(prefixRead).not.toHaveBeenCalled()
+    expect(windowed.resumeState()).toEqual(complete.resumeState())
+  })
+
+  it('folds events after an earlier resume cut through the surface', () => {
+    const source = history()
+    const resume = source.resumeState()
+    user(source, 'after the cut')
+    compact(source, source.surface.nodes[0]!, source.surface.nodes.at(-2)!, 'late')
+    header(source, [search], 'series')
+    const { complete, windowed } = restorePair(source, resume)
+    expect(observed(windowed)).toEqual(observed(complete))
+  })
+
+  it.each([
+    ['eventAt', (session: Session) => session.eventAt(SessionSeq(0))],
+    ['snapshotEvents', (session: Session) => session.snapshotEvents()],
+    ['ownEvents', (session: Session) => session.ownEvents()],
+  ] as const)('loads the earlier events once when %s reaches below the window', (_, read) => {
+    const source = history()
+    const prefixRead = vi.fn()
+    const { complete, windowed } = restorePair(source, source.resumeState(), prefixRead)
+    read(windowed)
+    read(windowed)
+    expect(prefixRead).toHaveBeenCalledOnce()
+    expect(windowed.complete).toBe(true)
+    expect(windowed.snapshotEvents()).toEqual(complete.snapshotEvents())
+    expect(windowed.eventAt(SessionSeq(3))).toBe(complete.eventAt(SessionSeq(3)))
+    expect(observed(windowed)).toEqual(observed(complete))
+    twin([complete, windowed], 'after loading')
+    expect(observed(windowed)).toEqual(observed(complete))
+  })
+
+  it('reads ranges inside the window without loading earlier events', () => {
+    const source = history()
+    const prefixRead = vi.fn()
+    const { complete, windowed, floor } = restorePair(source, source.resumeState(), prefixRead)
+    const end = SessionLogOffset(windowed.seq)
+    expect(windowed.snapshotEvents(floor, end)).toEqual(complete.snapshotEvents(floor, end))
+    expect(windowed.snapshotEvents(end, floor)).toEqual([])
+    expect(windowed.eventAt(SessionSeq(floor))).toEqual(complete.eventAt(SessionSeq(floor)))
+    expect(windowed.eventAt(SessionSeq(end))).toBeUndefined()
+    expect(prefixRead).not.toHaveBeenCalled()
+  })
+
+  it('loads earlier events before folding tool history from a series that starts below the window', () => {
+    const source = history()
+    const resume = { ...source.resumeState(), toolSeriesSeq: SessionSeq(1) }
+    const prefixRead = vi.fn()
+    const { complete, windowed } = restorePair(source, resume, prefixRead)
+    expect(Session.resumeWindowFloor(resume)).toBe(1)
+    expect(windowed.toolHistory()).toEqual(complete.toolHistory())
+  })
+
+  it('starts the window at the log start when no tool series exists yet', () => {
+    const session = Session.create(brandString<SessionId>('no-header'), undefined, undefined, undefined, projections)
+    user(session, 'only')
+    const resume = session.resumeState()
+    expect(resume.toolSeriesSeq).toBeUndefined()
+    expect(resume.requestHeader).toBeUndefined()
+    expect(Session.resumeWindowFloor(resume)).toBe(0)
+    const events = session.snapshotEvents()
+    const windowed = Session.fromWindow(session.id, events, session.header, 'shared-frozen', resume, () => {
+      throw new Error('a window from the log start has no prefix')
+    }, projections)
+    const complete = Session.fromRestore(session.id, events, session.header, SessionLogOffset(0), 'shared-frozen', projections)
+    expect(windowed.complete).toBe(true)
+    expect(observed(windowed)).toEqual(observed(complete))
+  })
+
+  it('rejects windows that do not cover the resume state, seeded headers, empty logs, and short prefix reads', () => {
+    const source = history()
+    const resume = source.resumeState()
+    const events = source.snapshotEvents()
+    const floor = Session.resumeWindowFloor(resume)
+    const prefix = () => ({ events: events.slice(0, floor), eventState: 'shared-frozen' as const })
+    expect(() => Session.fromWindow(source.id, events.slice(floor + 1), source.header, 'shared-frozen', resume, prefix, projections))
+      .toThrow('does not cover its resume state')
+    expect(() => Session.fromWindow(source.id, events.slice(floor, -2), source.header, 'shared-frozen', resume, prefix, projections))
+      .toThrow('does not cover its resume state')
+    expect(() => Session.fromWindow(source.id, [], source.header, 'shared-frozen', resume, prefix, projections))
+      .toThrow('requires at least one event')
+    expect(() => Session.fromWindow(source.id, events.slice(floor), { ...source.header, isSeeded: true }, 'shared-frozen', resume, prefix, projections))
+      .toThrow()
+    expect(() => Session.fromWindow(source.id, events.slice(floor), source.header, 'shared-frozen', resume, prefix, []))
+      .toThrow('requires message projection "test/window-project"')
+    const short = Session.fromWindow(source.id, events.slice(floor), source.header, 'shared-frozen', resume,
+      () => ({ events: events.slice(0, floor - 1), eventState: 'shared-frozen' }), projections)
+    expect(() => short.eventAt(SessionSeq(0))).toThrow(`expected ${floor}`)
+    expect(() => Session.create(brandString<SessionId>('empty')).resumeState()).toThrow('no events to resume from')
+  })
+})

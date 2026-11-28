@@ -16,7 +16,7 @@ import { SessionLogOffset, SessionSeq } from './types.ts'
 import type { TypertLookup } from '@deepseek-ai/dsh-typert-protocol'
 import type { CreateSessionOptions, EpochHeader, PluginRecord, PluginRecordMap, PluginRecordType, PrepareSessionOptions, RequestContext, SessionEvent, SessionEventInput, SessionEventMap, SessionEventType, SessionHeader, SessionId, SessionSeedEventState, SurfaceIntent, SurfaceEventType } from './types.ts'
 import { SurfaceManager, validateSessionEventData, validateSurfaceMetadata } from './surface.ts'
-import type { SessionSurface, SessionMessageProjection } from './surface.ts'
+import type { SessionSurface, SessionMessageProjection, SurfaceResumeState } from './surface.ts'
 import { foldRequestHeader } from './request-header.ts'
 import { ToolHistoryProjection } from './tool-history.ts'
 import {
@@ -41,7 +41,10 @@ export {
   interruptedTurnClosers, ToolCallRecovery, TOOL_NOT_STARTED, TOOL_NOT_STARTED_TEXT,
   TOOL_OUTCOME_UNKNOWN, TOOL_OUTCOME_UNKNOWN_TEXT,
 } from './repair.ts'
-export type { SystemSurfaceNode, SessionSurface, SurfaceFoldReplacement, SurfaceFoldResult, SessionMessageProjection, SessionMessageProjectionContext } from './surface.ts'
+export type {
+  SystemSurfaceNode, SessionSurface, SurfaceFoldReplacement, SurfaceFoldResult, SurfaceResumeState, SessionMessageProjection,
+  SessionMessageProjectionContext,
+} from './surface.ts'
 export { deriveEventMessage, foldSurface, isAppendSurfaceEvent, isReplacementSurfaceEvent, isSurfaceEvent, isSurfaceEligibleType } from './surface.ts'
 export { canonicalHeader, foldRequestHeader, headerEquals } from './request-header.ts'
 export { KNOWN_SESSION_EVENT_TYPES } from './known-event-types.ts'
@@ -293,6 +296,48 @@ function snapshotAppend(
   return { type, data: dataSnapshot, surface }
 }
 
+/**
+ * Validate one seed event at its absolute sequence and return the instance a log retains.
+ * The seed is a persistence/replay boundary. Only event identities already owned and frozen by this module may cross
+ * it without another lossless-JSON snapshot.
+ */
+function acceptSeedEvent(source: SessionEvent, seq: number, mode: SessionSeedMode): SessionEvent {
+  const shared = mode === 'snapshot' && shareableSessionEvents.has(source)
+  const snapshot = validateSeedEvent(source, seq, shared ? 'shared-frozen' : mode)
+  const accepted = mode === 'snapshot' && !shared ? deepFreeze(snapshot) : snapshot
+  if (mode === 'snapshot' || (mode === 'shared-frozen' && Object.isFrozen(accepted))) {
+    shareableSessionEvents.add(accepted)
+  }
+  return accepted
+}
+
+/**
+ * State a live Session exports at one cut so a later restore can load only the trailing window of its log.
+ * JSON-safe; written beside the Session's projection checkpoint.
+ */
+export interface SessionResumeState {
+  /** Format of this record; a restore rejects any other value. */
+  readonly version: 1
+  /** Last event the state includes. */
+  readonly throughSeq: SessionSeq
+  /** Surface fold through {@link throughSeq}. */
+  readonly surface: SurfaceResumeState
+  /** Request header in force after {@link throughSeq}; absent before the first `request/header`. */
+  readonly requestHeader?: EpochHeader
+  /** Route metadata after {@link throughSeq}; absent before the first `request/context`. */
+  readonly requestContext?: RequestContext
+  /** Header starting the current tool declaration series; absent before the first `request/header`. */
+  readonly toolSeriesSeq?: SessionSeq
+}
+
+/** Events below a window restore's floor, read on demand. */
+export interface SessionPrefix {
+  /** Events from sequence 0 up to the window floor, exclusive. */
+  readonly events: readonly SessionEvent[]
+  /** Aliasing state carried from the read that produced them. */
+  readonly eventState: SessionSeedEventState
+}
+
 /** Construct and validate one live event from detached inputs. */
 function createAppendEvent(snapshot: ReturnType<typeof snapshotAppend>, seq: SessionSeq): SessionEvent {
   const { type, data, surface } = snapshot
@@ -310,7 +355,12 @@ function createAppendEvent(snapshot: ReturnType<typeof snapshotAppend>, seq: Ses
  * @typert object
  */
 export class Session {
+  /** Resident events; `log[0]` is the event at sequence {@link base}. */
   private log: SessionEvent[] = []
+  /** Sequence of the first resident event; 0 unless the Session was restored from a window. */
+  private base = SessionLogOffset(0)
+  /** Synchronous reader of the events below {@link base}, consumed by the first read that reaches them. */
+  private loadPrefix: (() => SessionPrefix) | undefined
   private batchPublication: SessionEvent | undefined
   /** Single incremental owner of surface acceptance and projection state. */
   private readonly surfaceManager: SurfaceManager
@@ -414,6 +464,51 @@ export class Session {
     )
   }
 
+  /**
+   * Restore an unseeded detached session from the trailing window of its stored log and the resume state its live
+   * Session exported at a checkpoint. The window must start at or below {@link resumeWindowFloor} of that state and
+   * end at the stored log end. Events below the window stay on disk: the first read that reaches them calls
+   * `loadPrefix` synchronously and keeps the complete log resident from then on. Window events are validated like a
+   * restored seed; events after the resume state's cut are also folded through the surface.
+   * @param id - restored session identity.
+   * @param window - contiguous stored events from the window floor to the log end.
+   * @param header - independently owned storage metadata of an unseeded Session.
+   * @param eventState - aliasing state carried from the operation that produced the window.
+   * @param resume - state exported by {@link resumeState} at a cut inside the window.
+   * @param loadPrefix - synchronous reader of the stored events below the window.
+   * @param projections - pure interpreters for plugin-owned message changes.
+   * @returns a restored detached session.
+   * @throws when the header is seeded, the window does not cover the resume state, or validation fails.
+   */
+  static fromWindow(
+    id: SessionId,
+    window: readonly SessionEvent[],
+    header: SessionHeader,
+    eventState: SessionSeedEventState,
+    resume: SessionResumeState,
+    loadPrefix: () => SessionPrefix,
+    projections?: readonly SessionMessageProjection[],
+  ): Session {
+    const base = window[0]?.seq
+    if (base === undefined) throw new Error('session window restore requires at least one event')
+    if (base > Session.resumeWindowFloor(resume) || resume.throughSeq > base + window.length - 1) {
+      throw new Error(`session window starting at seq ${base} does not cover its resume state`)
+    }
+    return new Session(id, window, header, eventState, SessionLogOffset(0), projections, {
+      base: SessionLogOffset(base), resume, loadPrefix,
+    })
+  }
+
+  /**
+   * Lowest sequence a window restore must load for one resume state: every current surface node, the start of the
+   * current tool declaration series, and every event after the state's cut.
+   * @param resume - state exported by {@link resumeState}.
+   * @returns the first sequence the window must contain.
+   */
+  static resumeWindowFloor(resume: SessionResumeState): SessionLogOffset {
+    return SessionLogOffset(Math.min(resume.throughSeq + 1, resume.toolSeriesSeq ?? 0, ...resume.surface.nodes))
+  }
+
   private constructor(
     id: SessionId,
     seed?: readonly SessionEvent[],
@@ -421,8 +516,13 @@ export class Session {
     mode: SessionSeedMode = 'snapshot',
     suppliedInheritedEventCount?: SessionLogOffset,
     projections: readonly SessionMessageProjection[] = [],
+    window?: { readonly base: SessionLogOffset; readonly resume: SessionResumeState; readonly loadPrefix: () => SessionPrefix },
   ) {
-    this.surfaceManager = new SurfaceManager(this.log, SessionLogOffset(0), projections)
+    if (window !== undefined) {
+      this.base = window.base
+      this.loadPrefix = window.loadPrefix
+    }
+    this.surfaceManager = new SurfaceManager(this.log, this.base, projections, window?.resume.surface)
     const restoredHeader = mode === 'snapshot' ? undefined : validateRestoredSessionHeader(id, header)
     if (seed !== undefined) {
       // Validate the seed to the SAME invariants `append` enforces, so a
@@ -433,24 +533,20 @@ export class Session {
       // a bad seed would surface only later as a backend rejection or a silent
       // divergence between the live log and disk.
       for (const [index, source] of seed.entries()) {
-        // The seed is a persistence/replay boundary. Only event identities
-        // already owned and frozen by this module may cross it without another
-        // lossless-JSON snapshot.
-        const shared = mode === 'snapshot' && shareableSessionEvents.has(source)
-        const snapshot = validateSeedEvent(source, index, shared ? 'shared-frozen' : mode)
-        replaySurfaceEvent(snapshot, index, this.surfaceManager)
-        const accepted = mode === 'snapshot' && !shared ? deepFreeze(snapshot) : snapshot
-        if (mode === 'snapshot' || (mode === 'shared-frozen' && Object.isFrozen(accepted))) {
-          shareableSessionEvents.add(accepted)
-        }
+        const seq = this.base + index
+        const accepted = acceptSeedEvent(source, seq, mode)
+        // A window restore imports the surface through the resume cut, so only later events are folded.
+        if (window === undefined || seq > window.resume.throughSeq) replaySurfaceEvent(accepted, seq, this.surfaceManager)
         this.log.push(accepted)
       }
     }
     const checkedHeader = restoredHeader ?? snapshotSessionHeader(id, header)
-    const checkedInheritedEventCount = validateInheritedCut(
-      checkedHeader, seed !== undefined, suppliedInheritedEventCount, this.log, mode,
-    )
-    this.firstLiveSeq = SessionLogOffset(this.log.length)
+    if (window !== undefined && checkedHeader.isSeeded) throw new Error('a seeded session cannot be restored from a window')
+    const checkedInheritedEventCount = window === undefined
+      ? validateInheritedCut(checkedHeader, seed !== undefined, suppliedInheritedEventCount, this.log, mode)
+      : SessionLogOffset(0)
+    if (window !== undefined) this.seedWindowFolds(window.resume)
+    this.firstLiveSeq = SessionLogOffset(this.base + this.log.length)
     this.header = checkedHeader
     const inheritedEventCount = checkedInheritedEventCount
     this.inheritedEventCount = inheritedEventCount
@@ -476,7 +572,70 @@ export class Session {
    * @returns the accepted event, or undefined when the log does not contain it.
    */
   eventAt(seq: SessionSeq): SessionEvent | undefined {
-    return this.log[seq]
+    if (seq < this.base) this.materializePrefix()
+    return this.log[seq - this.base]
+  }
+
+  /**
+   * Make the events below a window restore's floor resident. Reads the prefix synchronously, validates it like a
+   * restored seed, and prepends it to the same log array; the surface state already includes it.
+   * @throws when the prefix read fails or does not end directly below the window.
+   */
+  private materializePrefix(): void {
+    // Callers reach here only for a sequence below a positive base, which only a window restore sets with its reader.
+    const prefix = (this.loadPrefix as () => SessionPrefix)()
+    if (prefix.events.length !== this.base) {
+      throw new Error(`session "${this.id}" prefix read returned ${prefix.events.length} events; expected ${this.base}`)
+    }
+    const accepted = prefix.events.map((source, seq) => acceptSeedEvent(source, seq, prefix.eventState))
+    const window = this.log.splice(0)
+    for (const event of accepted) this.log.push(event)
+    for (const event of window) this.log.push(event)
+    this.base = SessionLogOffset(0)
+    this.loadPrefix = undefined
+    this.eventsSnapshot = undefined
+    this.surfaceManager.rebase(this.base)
+  }
+
+  /**
+   * Whether every event is resident, as after any restore other than a window restore that no read has reached
+   * below its floor yet.
+   * @returns false while events below the window floor remain on disk.
+   */
+  get complete(): boolean {
+    return this.base === 0
+  }
+
+  /**
+   * Export the state a later window restore needs, through the last committed event.
+   * @returns a detached JSON-safe record.
+   * @throws when the log is empty.
+   */
+  resumeState(): SessionResumeState {
+    if (this.seq === 0) throw new Error(`session "${this.id}" has no events to resume from`)
+    const requestHeader = this.requestHeader()
+    const requestContext = this.requestContext()
+    this.toolHistory()
+    const toolSeriesSeq = this.toolHistoryProjection.seriesSeq
+    return structuredClone({
+      version: 1,
+      throughSeq: SessionSeq(this.seq - 1),
+      surface: this.surfaceManager.exportState(),
+      ...requestHeader === undefined ? {} : { requestHeader },
+      ...requestContext === undefined ? {} : { requestContext },
+      ...toolSeriesSeq === undefined ? {} : { toolSeriesSeq },
+    })
+  }
+
+  /** Start the incremental folds of a window restore at its resume state instead of the log start. */
+  private seedWindowFolds(resume: SessionResumeState): void {
+    const after = resume.throughSeq + 1
+    this.headerFold = resume.requestHeader === undefined ? undefined : deepFreeze(structuredClone(resume.requestHeader))
+    this.headerFoldSeq = after
+    this.contextFold = resume.requestContext === undefined ? undefined : deepFreeze(structuredClone(resume.requestContext))
+    this.contextFoldSeq = after
+    // The series header resets every tool-history field, so folding from it reproduces the complete fold.
+    this.toolHistorySeq = resume.toolSeriesSeq ?? 0
   }
 
   /**
@@ -493,11 +652,12 @@ export class Session {
     fromSeq: SessionLogOffset = SessionLogOffset(0),
     toSeqExclusive: SessionLogOffset = this.seq,
   ): readonly SessionEvent[] {
-    if (fromSeq === 0 && toSeqExclusive === this.log.length) {
+    if (fromSeq < this.base) this.materializePrefix()
+    if (fromSeq === 0 && toSeqExclusive === this.seq) {
       this.eventsSnapshot ??= Object.freeze([...this.log])
       return this.eventsSnapshot
     }
-    return Object.freeze(this.log.slice(fromSeq, toSeqExclusive))
+    return Object.freeze(this.log.slice(fromSeq - this.base, Math.max(fromSeq, toSeqExclusive) - this.base))
   }
 
   /**
@@ -522,7 +682,7 @@ export class Session {
 
   /** The next event's sequence number — always the log length (the `seq = log.length` contiguity contract). */
   get seq(): SessionLogOffset {
-    return SessionLogOffset(this.log.length)
+    return SessionLogOffset(this.base + this.log.length)
   }
 
   /** Current event while synchronously notifying a batch's observers. */
@@ -598,7 +758,7 @@ export class Session {
     const snapshot = snapshotAppend(type, data, opts[0], `session event "${type}"`)
     // Payload getters can detach the Session while the snapshots are read.
     const entry = this.publicationEntry()
-    const event = createAppendEvent(snapshot, SessionSeq(this.log.length))
+    const event = createAppendEvent(snapshot, SessionSeq(this.seq))
     this.commit(event, entry)
     return event
   }
@@ -620,7 +780,7 @@ export class Session {
     })
     // Payload getters may append to or detach the Session.
     const entry = this.publicationEntry()
-    const startSeq = this.log.length
+    const startSeq = this.seq
     const events = snapshots.map((snapshot, index) => createAppendEvent(snapshot, SessionSeq(startSeq + index)))
     const acceptSurface = this.surfaceManager.prepareBatch(events)
     if (entry !== undefined) entry.appending = true
@@ -668,7 +828,7 @@ export class Session {
     const entry = this.publicationEntry()
     const record: unknown = deepFreeze({
       type,
-      seq: SessionSeq(this.log.length),
+      seq: SessionSeq(this.seq),
       time: Date.now(),
       data: dataSnapshot,
       ignorable: true,
@@ -739,13 +899,13 @@ export class Session {
    * @returns the folded header, or undefined when no header event exists yet.
    */
   requestHeader(): EpochHeader | undefined {
-    if (this.headerFoldSeq < this.log.length) {
+    if (this.headerFoldSeq < this.seq) {
       // Frozen on update: the fold is session state exposed by reference — a
       // consumer mutating it in place (instead of building a replacement)
       // would desync every later comparison against the log, so mutation
       // throws instead.
-      this.headerFold = deepFreeze(foldRequestHeader(this.log.slice(this.headerFoldSeq), this.headerFold))
-      this.headerFoldSeq = this.log.length
+      this.headerFold = deepFreeze(foldRequestHeader(this.log.slice(this.headerFoldSeq - this.base), this.headerFold))
+      this.headerFoldSeq = this.seq
     }
     return this.headerFold
   }
@@ -760,11 +920,11 @@ export class Session {
    * @returns the latest immutable route metadata.
    */
   requestContext(): RequestContext | undefined {
-    if (this.contextFoldSeq < this.log.length) {
-      for (const event of this.log.slice(this.contextFoldSeq)) {
+    if (this.contextFoldSeq < this.seq) {
+      for (const event of this.log.slice(this.contextFoldSeq - this.base)) {
         if (event.type === 'request/context') this.contextFold = deepFreeze({ ...event.data })
       }
-      this.contextFoldSeq = this.log.length
+      this.contextFoldSeq = this.seq
     }
     return this.contextFold
   }
@@ -780,8 +940,9 @@ export class Session {
    * @returns an immutable snapshot for LLM request projection, including historical addition definitions.
    */
   toolHistory(): ToolHistory {
-    for (const event of this.log.slice(this.toolHistorySeq)) this.toolHistoryProjection.apply(event)
-    this.toolHistorySeq = this.log.length
+    // A window restore starts at or below the series header, so this fold never reaches below the window.
+    for (const event of this.log.slice(this.toolHistorySeq - this.base)) this.toolHistoryProjection.apply(event)
+    this.toolHistorySeq = this.seq
     return this.toolHistoryProjection.snapshot()
   }
 
@@ -823,7 +984,7 @@ export class Session {
       // Surface sequences are built from this.log — seq is always a valid
       // index by construction. The non-null assertion expresses that invariant.
       // oxlint-disable-next-line typescript/no-non-null-assertion
-      const msg = this.deriveEventMessage(this.log[seq]!)
+      const msg = this.deriveEventMessage(this.log[seq - this.base]!)
       // A surface node is one of the five message-producing types, but an
       // empty-content assistant/message (a max-tokens step that hosts only
       // usage) derives to null and must not enter the transcript.

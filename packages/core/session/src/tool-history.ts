@@ -62,6 +62,15 @@ export class ToolHistoryProjection {
   }
 
   /**
+   * Header that starts the current declaration series. Every field is reset there, so folding from this header
+   * reproduces the complete fold.
+   * @returns its sequence, or undefined before the first header.
+   */
+  get seriesSeq(): SessionSeq | undefined {
+    return this.baselineSeq
+  }
+
+  /**
    * Read an immutable snapshot; subsequent events do not mutate it.
    * @returns initial declarations and historically resolved additions for the current series.
    */
