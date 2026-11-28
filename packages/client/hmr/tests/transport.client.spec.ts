@@ -75,17 +75,6 @@ it('forwards the baseline and increments to the entry controller while access al
   const signal = new AbortController().signal
   expect(await collect(options.open(signal))).toEqual(['frame'])
   expect(h.follow).toHaveBeenCalledWith(signal)
-  // An endpoint the Host withdrew while reloading reconnects; any other failure stays as it is.
-  for (const code of ['gateway/invocation-unavailable', 'gateway/service-unavailable']) {
-    h.follow.mockImplementationOnce(() => { throw Object.assign(new Error('withdrawn'), { code }) })
-    await expect(collect(options.open(signal))).rejects.toMatchObject({ code: 'gateway/carrier-lost' })
-  }
-  const denied = Object.assign(new Error('denied'), { code: 'gateway/forbidden' })
-  h.follow.mockImplementationOnce(() => { throw denied })
-  await expect(collect(options.open(signal))).rejects.toBe(denied)
-  const plain = new Error('plain')
-  h.follow.mockImplementationOnce(() => { throw plain })
-  await expect(collect(options.open(signal))).rejects.toBe(plain)
   // A normal generation end reconnects rather than ending the logical stream.
   expect(options.ended().code).toBe('gateway/carrier-lost')
   h.stream.push(1, baseline)

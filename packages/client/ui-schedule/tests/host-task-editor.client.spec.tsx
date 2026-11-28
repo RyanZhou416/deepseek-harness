@@ -527,7 +527,7 @@ describe('Host task editor on the existing manager', () => {
     expect(h.props.hostActions.loadNewSessionInterval).toHaveBeenCalledOnce()
   })
 
-  it('offers no message-level cancellation for a queued task sharing a batch receipt and points to its conversation', () => {
+  it('keeps a queued task editable, holds only Run now, and offers no message-level cancellation for a shared batch receipt', async () => {
     const queued = { ...task, executionActive: true as const, lastDelivery: {
       scheduledAt: task.scheduledAt, deliveredAt: task.scheduledAt, targetSessionId: targetSession,
       messageId: 'shared-batch' as NonNullable<ScheduleCatalogEntry['lastDelivery']>['messageId'],
@@ -538,9 +538,19 @@ describe('Host task editor on the existing manager', () => {
     expect(within(detail).getByRole('status').textContent).toBe(en['host.executionActive'])
     fireEvent.click(within(detail).getByRole('button', { name: t('detail.openSessionTitle', { title: 'Report conversation' }) }))
     expect(h.props.onOpenSession).toHaveBeenCalledExactlyOnceWith(targetSession)
+    expect(within(detail).getByRole('button', { name: en['host.pause'] }).hasAttribute('disabled')).toBe(false)
+    const name = within(detail).getByRole('textbox', { name: en['detail.name'] })
+    expect(name.closest('fieldset')!.disabled).toBe(false)
+    fireEvent.change(name, { target: { value: 'Renamed while queued' } })
+    await act(async () => { fireEvent.click(within(detail).getByRole('button', { name: en['rule.save'] })) })
+    expect(h.props.hostActions.edit).toHaveBeenCalledWith(expect.objectContaining({
+      id: task.id, action: 'update', patch: expect.objectContaining({ title: 'Renamed while queued' }),
+    }))
     fireEvent.click(screen.getByRole('button', { name: en['detail.more'] }))
-    expect(screen.getAllByRole('menuitem').map(item => item.textContent)).toEqual([en['host.run'], en['delete.action']])
-    expect(screen.getAllByRole('menuitem').every(item => item.hasAttribute('disabled') || item.getAttribute('aria-disabled') === 'true')).toBe(true)
+    const [runNow, remove] = screen.getAllByRole('menuitem')
+    expect([runNow?.textContent, remove?.textContent]).toEqual([en['host.run'], en['delete.action']])
+    expect(runNow?.hasAttribute('disabled') === true || runNow?.getAttribute('aria-disabled') === 'true').toBe(true)
+    expect(remove?.hasAttribute('disabled') === true || remove?.getAttribute('aria-disabled') === 'true').toBe(false)
   })
 
   it.each([
@@ -1029,7 +1039,6 @@ describe('Host task actions', () => {
   })
 
   it.each([
-    { name: 'a running execution', entry: { ...task, executionActive: true as const }, filter: undefined, label: en['host.pause'] },
     { name: 'an ended task', entry: { ...task, status: 'ended' as const }, filter: en['status.ended'], label: en['host.resume'] },
   ])('keeps the toggle natively disabled for $name', ({ entry, filter, label }) => {
     mount([entry])

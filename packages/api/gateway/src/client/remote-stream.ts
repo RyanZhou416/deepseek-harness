@@ -2,7 +2,21 @@
 
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
-import { isRemoteStreamCarrierFailure, type RemoteStreamCarrierFailure } from './stream-client.ts'
+import { isRemoteStreamCarrierFailure, RemoteStreamCarrierError, type RemoteStreamCarrierFailure } from './stream-client.ts'
+
+/**
+ * Gateway failures a Host answers while the service behind an endpoint restarts (a profile change or plugin reload)
+ * with the socket still open. A stream reopens through them with backoff instead of ending.
+ */
+const SERVICE_RESTARTING: ReadonlySet<string> = new Set(['gateway/service-unavailable', 'gateway/invocation-unavailable'])
+/** First wait before reopening through a restarting service; doubles per attempt up to {@link RESTART_RETRY_MAX_MS}. */
+const RESTART_RETRY_FIRST_MS = 250
+const RESTART_RETRY_MAX_MS = 5_000
+/** Total wait after which a service that never returns ends the stream. */
+const RESTART_RETRY_WINDOW_MS = 120_000
+
+/** A carrier failure that marks a restarting service, which retries with backoff on an open socket. */
+class ServiceRestartingError extends RemoteStreamCarrierError {}
 
 /** One item annotated with the physical Remote-stream generation that delivered it. */
 export interface RemoteStreamItem<Item> {
@@ -97,6 +111,8 @@ export class RemoteStream<Item> implements AsyncIterable<RemoteStreamItem<Item>>
 
   private async * read(): AsyncGenerator<RemoteStreamItem<Item>> {
     let attempt = 0
+    // Time already spent waiting for a restarting service since the last accepted opening.
+    let restartWaitMs = 0
     let generation = 0
     let observedRevision = this.revision
     try {
@@ -123,6 +139,7 @@ export class RemoteStream<Item> implements AsyncIterable<RemoteStreamItem<Item>>
                 if (this.generationAbort !== generationAbort || revision !== this.revision) return
                 accepted = true
                 attempt = 0
+                restartWaitMs = 0
               },
             }
           }
@@ -132,12 +149,14 @@ export class RemoteStream<Item> implements AsyncIterable<RemoteStreamItem<Item>>
         } catch (error) {
           if (isAborted(this.lifetime.signal)) return
           if (revision !== this.revision) continue
-          if (!isRemoteStreamCarrierFailure(error)) throw terminalStreamFailure(error)
-          this.options.carrierFailed?.(error)
+          const failure = isRemoteStreamCarrierFailure(error) ? error : serviceRestarting(error)
+          if (failure === undefined) throw terminalStreamFailure(error)
+          this.options.carrierFailed?.(failure)
           if (revision !== this.revision) continue
           attempt++
+          if (!(failure instanceof ServiceRestartingError)) restartWaitMs = 0
           try {
-            await waitForRemoteStreamRetry(this.connection, error, attempt, signal)
+            restartWaitMs = await waitForRemoteStreamRetry(this.connection, failure, attempt, signal, restartWaitMs)
           } catch (retryError) {
             if (isAborted(this.lifetime.signal)) return
             if (revision !== this.revision) continue
@@ -160,15 +179,39 @@ export class RemoteStream<Item> implements AsyncIterable<RemoteStreamItem<Item>>
   }
 }
 
+/**
+ * Classify a Gateway answer for a restarting service as a retryable carrier failure.
+ * @param error - one generation's failure.
+ * @returns the carrier failure, or undefined for any other failure.
+ */
+function serviceRestarting(error: unknown): ServiceRestartingError | undefined {
+  const code = remoteErrorOf(error)?.code
+  if (code === undefined || !SERVICE_RESTARTING.has(code)) return undefined
+  return new ServiceRestartingError(`Remote service restarting (${code})`, { cause: error })
+}
+
+/**
+ * Wait before reopening one generation. On an open socket an ordinary carrier failure retries once at once; a
+ * restarting service retries with backoff until {@link RESTART_RETRY_WINDOW_MS} of waiting has passed. Without a
+ * socket the wait lasts until the Connection has a generation again.
+ * @returns the restart wait accumulated after this wait.
+ */
 async function waitForRemoteStreamRetry(
   connection: Pick<ConnectionHandle, 'generation'>,
   error: RemoteStreamCarrierFailure,
   attempt: number,
   signal: AbortSignal,
-): Promise<void> {
+  restartWaitMs: number,
+): Promise<number> {
   signal.throwIfAborted()
   if (connection.generation.getSnapshot() !== undefined) {
-    if (attempt === 1) return
+    if (error instanceof ServiceRestartingError) {
+      if (restartWaitMs >= RESTART_RETRY_WINDOW_MS) throw error.cause
+      const delay = Math.min(RESTART_RETRY_FIRST_MS * 2 ** (attempt - 1), RESTART_RETRY_MAX_MS)
+      await abortableDelay(delay, signal)
+      return restartWaitMs + delay
+    }
+    if (attempt === 1) return restartWaitMs
     throw error
   }
   await new Promise<void>((resolve, reject) => {
@@ -196,6 +239,22 @@ async function waitForRemoteStreamRetry(
     signal.addEventListener('abort', aborted, { once: true })
     if (signal.aborted) aborted()
     else inspect()
+  })
+  return restartWaitMs
+}
+
+/** Resolve after `ms`, or reject when `signal` aborts first. */
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const aborted = (): void => {
+      clearTimeout(timer)
+      reject(new Error('Remote stream retry aborted', { cause: signal.reason }))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', aborted)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', aborted, { once: true })
   })
 }
 

@@ -2198,6 +2198,15 @@ The cold opening now takes about 2.0–2.2 s with the main thread mostly idle af
 **Preservation rule.** Keep stored projection pages behind running openings and bounded, keep the selected-key fold, keep the retry baseline reuse, keep the retention delay restated with the base row's values, and keep the Sidebar's own release out of the error log.
 
 **Focused verification.** `node_modules/.bin/vitest run packages/api/session-controller/tests/fold-slots.host.spec.ts`, `packages/api/session-controller/tests/subagent-catalog.host.spec.ts` (`folds only the paged key ...`), `packages/api/session-controller/tests/session-history-paging.host.spec.ts` (`grows a follow opening ...`, `reads the baseline again when the log grows between window reads`), `packages/session-query/session-query/tests/observation.spec.ts` (`computes only the selected keys ...`), `packages/session-query/session-query/tests/window-read.spec.ts`, and `packages/client/ui-sidebar-right/tests/session-views.client.spec.ts` (`does not report its own release ...`).
+### Remote streams reopen through a restarting Host Service
+
+A profile or plugin change restarts Host Services such as `sessionController`. While one restarts, the Gateway answers a stream opening with `gateway/service-unavailable` or `gateway/invocation-unavailable` on the still-open socket. `RemoteStream` treated that answer as terminal, so the Session control stream, read reminders and other followed state stopped updating until a page reload: Stop and queue edits then acted on stale state, which showed as messages that could not be cancelled and queued messages that could not be removed. Reproduced on a loopback Host by editing a watched overlay row of `sessionController`; the page logged `control stream failed: ... active Service "sessionController" is unavailable`. `RemoteStream` now reopens through those answers with backoff (250 ms doubling to 5 s, 120 s in total), and `client-hmr` dropped its own one-shot wrapper for the same answers.
+
+Scheduled tasks whose delivery is queued or running in a reused Session stay editable; only Run now, which the Host refuses, stays disabled.
+
+**Preservation rule.** Keep the restart retry in `RemoteStream` and the editable queued task detail.
+
+**Focused verification.** `node_modules/.bin/vitest run packages/api/gateway/tests/control-retry.client.spec.ts packages/client/hmr packages/client/ui-schedule/tests/host-task-editor.client.spec.tsx`.
 ### Prompt latency and Host stalls around large Sessions
 
 Measured on the real home copy with a loopback mock model, opening 0.2 MB, 121 MB and 731 MB Sessions and sending a prompt 4.5 s later, idle and with 12 Sessions streaming. The browser main thread stayed free (no long task in any idle window, under 300 ms during an opening); the stalls were on the Host:

@@ -152,6 +152,62 @@ describe('RemoteStream', () => {
     expect(new RemoteStreamCarrierError('socket lost').code).toBe('gateway/carrier-lost')
   })
 
+  it('reopens through a restarting service with backoff on an open socket and reports the restart as a carrier failure', async () => {
+    vi.useFakeTimers()
+    try {
+      const restarting = (code: 'gateway/service-unavailable' | 'gateway/invocation-unavailable') =>
+        new RemoteError(code, 'service restarting', { endpoint: 'session/control' } as never)
+      const carrierFailed = vi.fn<(error: RemoteStreamCarrierFailure) => void>()
+      const stream = supervisor(hostSource(true).connection, [
+        { values: ['first'], terminal: new RemoteStreamCarrierError('service disposed its stream') },
+        { terminal: restarting('gateway/service-unavailable') },
+        { terminal: restarting('gateway/invocation-unavailable') },
+        { terminal: restarting('gateway/service-unavailable') },
+        { values: ['after restart'], hold: true },
+      ], carrierFailed)
+      const iterator = stream[Symbol.asyncIterator]()
+      const first = await iterator.next()
+      if (first.done) throw new Error('fixture generation ended early')
+      first.value.accept()
+      const next = iterator.next()
+      // The first restart answer is the second failure of the opening, so the waits are 500, 1,000 and 2,000 ms.
+      await vi.advanceTimersByTimeAsync(500 + 1_000 + 2_000)
+      await expect(next).resolves.toMatchObject({ done: false, value: { generation: 5, value: 'after restart' } })
+      expect(carrierFailed).toHaveBeenCalledTimes(4)
+      expect(carrierFailed.mock.calls[1]?.[0]).toMatchObject({ code: 'gateway/carrier-lost', cause: { code: 'gateway/service-unavailable' } })
+      await stream.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('ends with the service failure once a restarting service stays away past the retry window', async () => {
+    vi.useFakeTimers()
+    try {
+      const failure = new RemoteError('gateway/service-unavailable', 'service never returned', { endpoint: 'session/control' } as never)
+      const stream = supervisor(hostSource(true).connection, Array.from({ length: 40 }, () => ({ terminal: failure })))
+      const next = stream[Symbol.asyncIterator]().next()
+      const settled = expect(next).rejects.toBe(failure)
+      await vi.advanceTimersByTimeAsync(130_000)
+      await settled
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('stops a restart wait when the logical stream is disposed', async () => {
+    vi.useFakeTimers()
+    try {
+      const failure = new RemoteError('gateway/service-unavailable', 'restarting', { endpoint: 'session/control' } as never)
+      const stream = supervisor(hostSource(true).connection, [{ terminal: failure }, { values: ['unreached'] }])
+      const next = stream[Symbol.asyncIterator]().next()
+      await vi.advanceTimersByTimeAsync(10)
+      await stream.dispose()
+      await expect(next).resolves.toMatchObject({ done: true })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
   it('terminates on a Host RemoteError even when it carries the carrier code', async () => {
     const hostFailure = new RemoteError('gateway/carrier-lost' as never, 'host reused the carrier code', {} as never)
     const carrierFailed = vi.fn<(error: RemoteStreamCarrierFailure) => void>()

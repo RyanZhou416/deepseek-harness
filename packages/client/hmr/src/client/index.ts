@@ -1,6 +1,6 @@
 /** Remote-stream transport for page-owned client entry reconciliation, rebuilt code replacement, and synced configuration. */
 import type { Context } from '@deepseek-ai/cordis'
-import { RemoteSnapshotStream, RemoteStreamCarrierError, type RemoteStreamCarrierFailure } from '@deepseek-ai/dsh-api-gateway/client'
+import { RemoteSnapshotStream, type RemoteStreamCarrierFailure } from '@deepseek-ai/dsh-api-gateway/client'
 import type {} from '@deepseek-ai/dsh-api-remote-access/client'
 import type {} from '@deepseek-ai/dsh-client-modules/client'
 // This package mounts its own namespace, so the channel does not depend on the api-remotes assembly being replaceable.
@@ -16,26 +16,6 @@ export const name = 'client-hmr'
 export const inject = ['modules', 'remote', 'remoteAccess']
 
 const CARRIER_LOST: RemoteStreamCarrierFailure['code'] = 'gateway/carrier-lost'
-/** Remote failures a Host reload produces while it withdraws `pluginEvents` with the socket still open. */
-const RELOADING: ReadonlySet<string> = new Set(['gateway/invocation-unavailable', 'gateway/service-unavailable'])
-
-/**
- * Open one generation, reporting an endpoint the Host has withdrawn while it reloads as a carrier loss, so the stream
- * reconnects instead of ending.
- * @param open - opens the generation's frames.
- * @yields the generation's frames.
- */
-async function *reconnectWhileReloading(open: () => AsyncIterable<PluginsEventFrame>): AsyncIterable<PluginsEventFrame> {
-  try {
-    yield * open()
-  } catch (error) {
-    if (error instanceof Error && 'code' in error && RELOADING.has(String(error.code))) {
-      throw new RemoteStreamCarrierError('Plugin events are unavailable while the Host reloads', { cause: error })
-    }
-    throw error
-  }
-}
-
 /** The generated `pluginEvents` client method this plugin calls. */
 interface PluginEventsNamespace {
   follow(signal: AbortSignal): AsyncIterable<PluginsEventFrame>
@@ -64,7 +44,8 @@ function followPluginEvents(ctx: Context, sinks: PluginEventSinks): () => Promis
   if (namespace === undefined) throw new Error('client-hmr: the mounted pluginEvents namespace is not registered')
   const stream = ctx.remote.$stream<PluginsEventFrame>({
     name: 'Plugin events',
-    open: signal => reconnectWhileReloading(() => namespace.follow(signal)),
+    // The Gateway stream reopens through a Host reload that withdraws the endpoint with the socket still open.
+    open: signal => namespace.follow(signal),
     // A Host-side end (the service restarting) reconnects rather than ending the logical stream.
     ended: (): RemoteStreamCarrierFailure => Object.assign(new Error('Plugin events stream ended'), { code: CARRIER_LOST }),
   })

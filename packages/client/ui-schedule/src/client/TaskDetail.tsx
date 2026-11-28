@@ -327,7 +327,7 @@ function TaskDetailView(props: TaskDetailProps): ReactNode {
         <div className={css.detailActions}>
           {task !== undefined && <><Tooltip label={t(task.status === 'active' ? 'host.pause' : 'host.resume')} side="bottom" delayMs={500} portal>
             {/* Native disabling while busy would flash the not-allowed cursor and dimmed icon for the length of the request. */}
-            <span><Button size="sm" className={css.detailIconButton} disabled={dirty || executionActive || task.status === 'ended' || !props.authoritative}
+            <span><Button size="sm" className={css.detailIconButton} disabled={dirty || task.status === 'ended' || !props.authoritative}
               aria-disabled={busy || undefined} aria-label={t(task.status === 'active' ? 'host.pause' : 'host.resume')}
               onClick={() => { void setActive(task) }}>
               {task.status === 'active' ? <IconPauseOutlineRegular /> : <IconPlayOutlineRegular />}
@@ -342,7 +342,7 @@ function TaskDetailView(props: TaskDetailProps): ReactNode {
               disabledReason={deliveryFloor && !runHeld
                 ? t('host.runAfterInterval', { time: formatAvailableAt(floorEndsAt, t('time.locale'), now) }) : undefined}
               onSelect={() => { void run(task.id) }}>{t('host.run')}</MenuItemButton>
-            <MenuItemButton disabled={busy || dirty || executionActive || !props.authoritative}
+            <MenuItemButton disabled={busy || dirty || !props.authoritative}
               onSelect={() => {
                 // The dialog returns focus to the control that held it on open, not to the removed menu row.
                 moreRef.current?.focus()
@@ -388,7 +388,7 @@ function TaskDetailView(props: TaskDetailProps): ReactNode {
           </div> : failure === 'host.executionPending' ? <p className={css.detailNotice} role="status">{t(failure)}</p>
             : failure !== null && <p className={css.saveFailure} role="alert">{t(failure)}</p>}
           <TaskEditorFields draft={draft} onChange={setDraft}
-            disabled={pending || executionActive || deletingTask} held={actionHold}
+            disabled={pending || deletingTask} held={actionHold}
             projects={projects} original={base} t={t} />
           {draft.target === 'new'
             && <NewSessionLimit load={hostActions.loadNewSessionInterval} t={t} />}
@@ -415,7 +415,7 @@ function TaskDetailView(props: TaskDetailProps): ReactNode {
         <Button disabled={nativeHold || task !== undefined && !dirty && failure === null} aria-disabled={actionHold || undefined}
           onClick={() => { if (actionHold) return; reset(); if (task === undefined) onClose?.() }}>{t('rule.cancel')}</Button>
         <Button variant="primary" disabled={busy || !dirty || !valid || failure === 'host.conflict'
-          || task !== undefined && (!props.authoritative || executionActive)}
+          || task !== undefined && !props.authoritative}
         onClick={() => { void save() }}>{t(saving ? task === undefined ? 'host.creating' : 'rule.saving' : task === undefined ? 'host.create' : 'rule.save')}</Button>
       </footer>}
     </aside>
