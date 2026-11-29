@@ -50,7 +50,9 @@ import {
 import { ensureDurableDirectoryWin32, publishNewFileWin32 } from './win32.ts'
 import { verifyCurrentGenerationInWorker } from './migration-verifier.ts'
 import { prepareCatalogFacts } from './catalog-migration.ts'
-import { readJsonlIndexedWindow, readJsonlPrefixSync, readJsonlTailWindow, windowEventLimit } from './window.ts'
+import { readJsonlFrameTableTail, readJsonlIndexedWindow, readJsonlPrefixSync, readJsonlTailWindow, windowEventLimit } from './window.ts'
+import { FrameTables } from './frame-table.ts'
+import type { ZstdFrameRange } from './zstd.ts'
 import { WindowIndexMemo } from './window-index-memo.ts'
 import {
   JsonlGenerationSourceChangedError,
@@ -107,6 +109,8 @@ export const JsonlCompressionSchema: z<JsonlCompression> = z.union([
 
 /** Default maximum listing filesystem operations in flight per backend. */
 const DEFAULT_LIST_CONCURRENCY = 3
+/** Default smallest generation that gets a persisted frame table. */
+export const DEFAULT_FRAME_TABLE_MIN_BYTES = 4 * 1024 * 1024
 
 /** The most one listing's directory discovery may reuse without a fresh readdir. */
 const PROJECT_LISTING_CACHE_LIMIT = 64
@@ -132,6 +136,12 @@ export interface Config {
    * skip excluded Session directories share the other. Defaults to 3.
    */
   listConcurrency?: number
+  /**
+   * Smallest Zstandard generation, in bytes, for which a complete read persists a frame table beside it, so later
+   * trailing windows read only the table and the newest frames. Zero persists one for every generation. Defaults to
+   * 4 MiB.
+   */
+  frameTableMinBytes?: number
 }
 
 /** Logical header paired with the catalog's selected physical-generation classification. */
@@ -445,6 +455,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
   private readonly coldLogMemoTimers = new Map<SessionId, NodeJS.Timeout>()
   /** Bounded parsed-index memo shared by this backend's warm backwards window pages. */
   private readonly windowIndexMemo = new WindowIndexMemo()
+  private readonly frameTables = new FrameTables()
   /**
    * Generation headers observed by the latest complete listing, keyed by
    * source path and guarded by the stat-derived revision, so a listing reads
@@ -509,6 +520,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
     this.assertUsableRoot()
     ctx.effect(() => () => {
       this.windowIndexMemo.dispose()
+      this.frameTables.dispose()
       for (const timer of this.coldLogMemoTimers.values()) clearTimeout(timer)
       this.coldLogMemoTimers.clear()
       this.coldLogMemo.clear()
@@ -641,21 +653,28 @@ export class JsonlSessionPersistence extends SessionPersistence {
       }
       await this.assertStoredIdentity(path, SESSION_FORMAT_VERSION, meta, id, signal)
       if (meta.isSeeded) return undefined
-      const source = await readStableJsonlFile(path, signal)
-      // A longer log than the hint moves the window start; widen once per observed shortfall.
-      let maxEvents = endHint - fromSeq
-      let window: Awaited<ReturnType<typeof readJsonlTailWindow>>
-      for (let attempt = 0; ; attempt++) {
-        window = await readJsonlTailWindow(source.bytes, this.compression, headerValue, headerLine, maxEvents, signal)
-        const first = window?.events[0]?.seq
-        if (window === undefined || first === undefined || attempt === 3) return undefined
-        // A log that ends at or before the window start has nothing to serve from it.
-        if (first + window.events.length <= fromSeq) return undefined
-        if (first <= fromSeq) break
-        maxEvents += first - fromSeq
+      let events: readonly SessionEvent[] | undefined
+      if (this.compression === 'zstd') {
+        const tabled = await readJsonlFrameTableTail(this.frameTables, path, headerValue, headerLine, () => fromSeq, signal)
+        events = tabled?.events
       }
-      const events = window.events.slice(fromSeq - (window.events[0] as SessionEvent).seq)
-      const adopted = await adoptStoredEventsCooperatively(meta, events, this.locate(meta), signal)
+      if (events === undefined) {
+        const source = await readStableJsonlFile(path, signal)
+        // A longer log than the hint moves the window start; widen once per observed shortfall.
+        let maxEvents = endHint - fromSeq
+        let window: Awaited<ReturnType<typeof readJsonlTailWindow>>
+        for (let attempt = 0; ; attempt++) {
+          window = await readJsonlTailWindow(source.bytes, this.compression, headerValue, headerLine, maxEvents, signal)
+          const first = window?.events[0]?.seq
+          if (window === undefined || first === undefined || attempt === 3) return undefined
+          // A log that ends at or before the window start has nothing to serve from it.
+          if (first + window.events.length <= fromSeq) return undefined
+          if (first <= fromSeq) break
+          maxEvents += first - fromSeq
+        }
+        events = window.events.slice(fromSeq - (window.events[0] as SessionEvent).seq)
+      }
+      const adopted = await adoptStoredEventsCooperatively(meta, [...events], this.locate(meta), signal)
       const end = fromSeq + adopted.events.length
       const handle = this.tracker.adopt(new JsonlSessionHandle(this, id, meta, 'write', {
         cursor: end,
@@ -990,6 +1009,22 @@ export class JsonlSessionPersistence extends SessionPersistence {
         hasMore: indexed.hasMore,
       }
     }
+    if (this.compression === 'zstd') {
+      const tabled = await readJsonlFrameTableTail(
+        this.frameTables, path, headerValue, headerLine, total => Math.max(0, total - maxEvents), signal,
+      )
+      if (tabled !== undefined) {
+        const adopted = await adoptStoredEventsCooperatively(meta, [...tabled.events], this.locate(meta), signal)
+        return {
+          header: meta,
+          inheritedEventCount: SessionLogOffset(0),
+          events: adopted.events,
+          // A table serves only a non-empty window through the generation end.
+          cursor: (adopted.events.at(-1) as SessionEvent).seq,
+          hasMore: tabled.hasMore,
+        }
+      }
+    }
     const source = await readStableJsonlFile(path, signal)
     signal?.throwIfAborted()
     let window: Awaited<ReturnType<typeof readJsonlTailWindow>>
@@ -1320,6 +1355,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
       events: SessionEvent[]
       tornTruncateTo: number | undefined
       recoveredTail: SessionEvent[]
+      frameRows?: { readonly frames: readonly ZstdFrameRange[]; readonly rows: readonly number[] }
     }
     try {
       if (this.compression === 'zstd') {
@@ -1354,7 +1390,12 @@ export class JsonlSessionPersistence extends SessionPersistence {
     signal?.throwIfAborted()
     assertStoredId(expectedId, parsed.meta)
     const location = this.locate(parsed.meta)
-    const { events, ...rest } = parsed
+    const { events, frameRows, ...rest } = parsed
+    // The complete read already counted every frame's rows; later trailing windows read only the table and the tail.
+    if (frameRows !== undefined && !parsed.meta.isSeeded
+      && buffer.length >= (this.config.frameTableMinBytes ?? DEFAULT_FRAME_TABLE_MIN_BYTES)) {
+      void this.frameTables.persistDecoded(path, buffer.length, frameRows.frames, frameRows.rows)
+    }
     const frozen = await adoptStoredEventsCooperatively(parsed.meta, events, location, signal)
     const stored: CurrentStoredLog = {
       status: 'current',
@@ -1519,6 +1560,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
     events: SessionEvent[]
     tornTruncateTo: number | undefined
     recoveredTail: SessionEvent[]
+    frameRows?: { readonly frames: readonly ZstdFrameRange[]; readonly rows: readonly number[] }
   }> {
     signal?.throwIfAborted()
     const { frames, tornStart } = scanZstdFrames(buffer)
@@ -1538,8 +1580,14 @@ export class JsonlSessionPersistence extends SessionPersistence {
       const scanner = new SessionLogScanner(headerFrame.value)
 
       let remainingFrames = frames.length - 1
+      // Rows per frame for the persisted frame table, header frame first. A complete frame that ends inside a row
+      // fails the committed-bytes check below, so a returned count is always whole rows.
+      const rows: number[] = [0]
       for (const plaintext of decodedFrames) {
         signal?.throwIfAborted()
+        let count = 0
+        for (let newline = plaintext.indexOf(0x0A); newline !== -1; newline = plaintext.indexOf(0x0A, newline + 1)) count += 1
+        rows.push(count)
         scanner.write(plaintext)
         remainingFrames -= 1
         if (remainingFrames > 0 && performance.now() >= yieldDeadline) {
@@ -1561,6 +1609,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
           events: prefix.events,
           tornTruncateTo: undefined,
           recoveredTail: [],
+          frameRows: { frames, rows },
         }
       }
       // A torn final frame's append never resolved, but complete JSONL records
@@ -2455,6 +2504,7 @@ export const Config: z<Config> = z.object({
   compression: JsonlCompressionSchema,
   coldLogMemoRetentionMs: z.natural().max(2_147_483_647).default(DEFAULT_COLD_LOG_MEMO_RETENTION_MS),
   listConcurrency: z.natural().min(1).default(DEFAULT_LIST_CONCURRENCY),
+  frameTableMinBytes: z.natural().default(DEFAULT_FRAME_TABLE_MIN_BYTES),
 })
 
 /**

@@ -21,6 +21,7 @@ import {
   type JsonlWindowIndex, type JsonlWindowIndexFrame, type JsonlWindowIndexSource, type LoadedWindowIndex,
 } from './window-index.ts'
 import type { WindowIndexMemo } from './window-index-memo.ts'
+import type { FrameTables } from './frame-table.ts'
 import { createZstdFrameDecoder, decompressZstdFrame, scanZstdFrames } from './zstd.ts'
 
 /** Default trailing event bound for one history window. */
@@ -375,6 +376,35 @@ async function loadIndexedSource(
   if (rebuilt === undefined) return undefined
   await memo.set(sourcePath, rebuilt.source, rebuilt)
   return { index: rebuilt, cached: false }
+}
+
+/**
+ * Read the trailing events of a Zstandard generation through its persisted frame table, reading only the table's
+ * records, the bytes appended since the table was written, and the selected frames.
+ * @param tables - the backend's frame tables.
+ * @param sourcePath - selected current-generation file path.
+ * @param headerValue - parsed physical header of the same revision.
+ * @param headerLine - exact header record text the table must reproduce.
+ * @param startRowOf - first window row for a generation of the given row count.
+ * @param signal - optional cancellation.
+ * @returns the validated window through the generation end, or `undefined` when no table serves it.
+ */
+export async function readJsonlFrameTableTail(
+  tables: FrameTables,
+  sourcePath: string,
+  headerValue: unknown,
+  headerLine: string,
+  startRowOf: (totalRows: number) => number,
+  signal?: AbortSignal,
+): Promise<JsonlIndexedWindow | undefined> {
+  const tail = await tables.tail(sourcePath, headerLine, startRowOf, signal)
+  if (tail === undefined) return undefined
+  const first = tail.frames[0] as JsonlWindowIndexFrame
+  const bytes = await readGenerationRange(sourcePath, first.offset, tail.sizeBytes, signal)
+  if (bytes === undefined) return undefined
+  const current = await readWindowIndexSource(sourcePath, signal)
+  if (current?.sizeBytes !== tail.sizeBytes) return undefined
+  return decodeIndexedFrames(selectedPlains(bytes, first, tail.frames, 'zstd', signal), tail.startRow, tail.totalRows, headerValue, 0, signal)
 }
 
 /** Select, read, and decode one backwards window from an accepted index. */
