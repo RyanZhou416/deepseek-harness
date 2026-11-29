@@ -1,0 +1,18 @@
+{
+  "events-without-reset:packages/extensions/cordis-client-runner:dynamicCordisRunner.getClientCode": "Read while answering one Host cordis/request-run; a request missed while disconnected is settled by the Host itself, and the Client keeps no state from the read.",
+  "events-without-reset:packages/extensions/cordis-client-runner:dynamicCordisRunner.resolveRequestRun": "Answer to one Host cordis/request-run; the Host settles an unanswered request on its own, so nothing goes stale when the event is missed.",
+  "stale-read:packages/client/ui-file-actions:workspaceFiles.readBytes": "Read when a file context-menu action runs; the bytes are used once and not retained.",
+  "stale-read:packages/client/ui-file-actions:workspaceFiles.stat": "Read each time a file context menu opens; the result enables that menu only.",
+  "stale-read:packages/client/ui-reference:fileReferences.list": "Read per typed mention query; each keystroke reads again.",
+  "stale-read:packages/client/ui-reference:sessionReferenceResolver.candidates": "Read per typed mention query; each keystroke reads again.",
+  "stale-read:packages/client/ui-reference:workspaceFiles.stat": "Read when a reference is resolved for insertion; not retained.",
+  "stale-read:packages/client/ui-sidebar-files:workspaceFiles.list": "Directory nodes re-list on every workspace change-feed notice, and the feed sends a refresh notice after each reopen (packages/api/workspace-files change-feed).",
+  "stale-read:packages/client/ui-sidebar-files:workspaceFiles.search": "Read per search query.",
+  "stale-read:packages/experimental/deepseek-chat-import:deepseekChatImport.limits": "Read at the start of each import.",
+  "stream-gives-up:packages/api/remote-access/src/client/mount.ts": "Reached only on a terminal stream failure (an end before the opening snapshot or a non-carrier error); carrier losses and restarting services reopen, and the Host waits for pending reloads before answering an open.",
+  "stream-gives-up:packages/experimental/inspector/src/client/plugin.ts": "Experimental developer tool; the bootstrap is read again on every connection/reset.",
+  "unsupervised-stream:packages/experimental/client-ui-forge:forgePanel.follow": "Wrapped by createPanelSource, which reopens on connection/reset, on page visibility, and on the panel reconnect action, and shows the panel as disconnected meanwhile.",
+  "write-without-refresh:packages/client/file-upload:fileUploads.upload": "Returns the uploaded attachment reference to its caller; no Host state is shown from it.",
+  "write-without-refresh:packages/client/ui-file-actions:session.openWorkspacePath": "Opens an external application; changes no Host state the Client shows.",
+  "write-without-refresh:packages/client/ui-open-in-app:session.openWorkspacePath": "Opens an external application; changes no Host state the Client shows."
+}

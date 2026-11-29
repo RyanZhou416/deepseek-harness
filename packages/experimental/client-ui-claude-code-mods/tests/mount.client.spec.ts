@@ -47,6 +47,27 @@ function stream() {
   return handle
 }
 
+/** A supervised-stream double: a `gateway/carrier-lost` failure reopens, any other end or failure is terminal. */
+function superviseStream<Item>(options: { open: (signal: AbortSignal) => AsyncIterable<Item>; ended: (accepted: boolean) => Error }) {
+  const lifetime = new AbortController()
+  return {
+    dispose: async () => { lifetime.abort() },
+    async *[Symbol.asyncIterator]() {
+      for (;;) {
+        let accepted = false
+        try {
+          for await (const value of options.open(lifetime.signal)) yield { value, accept: () => { accepted = true } }
+        } catch (error) {
+          if ((error as { code?: unknown }).code === 'gateway/carrier-lost' && !lifetime.signal.aborted) continue
+          throw error
+        }
+        if (lifetime.signal.aborted) return
+        throw options.ended(accepted)
+      }
+    },
+  }
+}
+
 async function fixture() {
   const ctx = new Context()
   const unmount = vi.fn(async () => {})
@@ -56,11 +77,14 @@ async function fixture() {
       expect(contribution).toBe(REMOTE)
       return unmount
     }
+    $stream = superviseStream
   }
   new Remote()
   const streams = new Map<string, ReturnType<typeof stream>>()
-  const watchBand = vi.fn((sessionId: SessionId) => {
+  const watchBand = vi.fn((sessionId: SessionId, signal: AbortSignal) => {
     const handle = stream()
+    // Aborting the opening signal ends the generated stream, as the Remote carrier does.
+    signal.addEventListener('abort', () => { handle.dispose() }, { once: true })
     streams.set(sessionId, handle)
     return handle
   })
@@ -146,6 +170,20 @@ it('presses through the Remote, applies the returned drawing, and surfaces a ref
   expect(f.pressBand).toHaveBeenCalledWith('s1', 2, 'a0')
   expect(band.hooks.band.getSnapshot()).toEqual({ generation: 3, tree: null })
   await expect(band.press(3, 'a9')).rejects.toThrow('no action a9')
+  await f.dispose()
+})
+
+it('reopens the watch after a carrier loss and keeps feeding the same store', async () => {
+  const f = await fixture()
+  const band = f.injected('s1').hooks.band
+  f.streams.get('s1')?.push({ generation: 1, tree: null })
+  await vi.waitFor(() => { expect(band.getSnapshot()).toEqual({ generation: 1, tree: null }) })
+  f.streams.get('s1')?.fail(Object.assign(new Error('socket closed'), { code: 'gateway/carrier-lost' }))
+  await vi.waitFor(() => { expect(f.watchBand).toHaveBeenCalledTimes(2) })
+  f.streams.get('s1')?.push({ generation: 5, tree: ['after reconnect'] })
+  await vi.waitFor(() => { expect(band.getSnapshot()).toEqual({ generation: 5, tree: ['after reconnect'] }) })
+  expect(f.injected('s1').hooks.band).toBe(band)
+  expect(f.warn).not.toHaveBeenCalled()
   await f.dispose()
 })
 

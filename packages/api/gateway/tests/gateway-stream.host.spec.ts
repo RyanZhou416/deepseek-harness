@@ -423,6 +423,7 @@ describe('Typert Remote streams', () => {
       streamOutboxBytes: 1_048_576,
       websocketCompression: 'deflate',
       websocketCompressionThreshold: 1_024,
+      loaderSettleWaitMs: 30_000,
     })
     expect(TypertGatewayService.Config({
       websocketHeartbeatIntervalMs: MAX_TIMER_DELAY_MS,
@@ -430,13 +431,18 @@ describe('Typert Remote streams', () => {
       streamOutboxBytes: 1,
       websocketCompression: 'none',
       websocketCompressionThreshold: 0,
+      loaderSettleWaitMs: 0,
     })).toEqual({
       websocketHeartbeatIntervalMs: MAX_TIMER_DELAY_MS,
       streamInboxBytes: 1,
       streamOutboxBytes: 1,
       websocketCompression: 'none',
       websocketCompressionThreshold: 0,
+      loaderSettleWaitMs: 0,
     })
+    for (const loaderSettleWaitMs of [-1, 1.5, MAX_TIMER_DELAY_MS + 1]) {
+      expect(() => TypertGatewayService.Config({ loaderSettleWaitMs })).toThrow()
+    }
     for (const websocketCompressionThreshold of [-1, 1.5]) {
       expect(() => TypertGatewayService.Config({ websocketCompressionThreshold })).toThrow()
     }

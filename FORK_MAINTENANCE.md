@@ -2198,6 +2198,24 @@ The cold opening now takes about 2.0–2.2 s with the main thread mostly idle af
 **Preservation rule.** Keep stored projection pages behind running openings and bounded, keep the selected-key fold, keep the retry baseline reuse, keep the retention delay restated with the base row's values, and keep the Sidebar's own release out of the error log.
 
 **Focused verification.** `node_modules/.bin/vitest run packages/api/session-controller/tests/fold-slots.host.spec.ts`, `packages/api/session-controller/tests/subagent-catalog.host.spec.ts` (`folds only the paged key ...`), `packages/api/session-controller/tests/session-history-paging.host.spec.ts` (`grows a follow opening ...`, `reads the baseline again when the log grows between window reads`), `packages/session-query/session-query/tests/observation.spec.ts` (`computes only the selected keys ...`), `packages/session-query/session-query/tests/window-read.spec.ts`, and `packages/client/ui-sidebar-right/tests/session-views.client.spec.ts` (`does not report its own release ...`).
+### Persisted frame table for trailing windows
+
+A trailing window (the newest `readWindow` and the resume `openWindow`) used to read the whole generation file to find its last frames: 0.5–0.7 s for a 752 MB Session. A complete read of a Zstandard generation of at least `frameTableMinBytes` (default 4 MiB) now writes `<generation>.frames` (fixed 24-byte records: frame byte range, first row, row count); trailing windows binary-search it, extend it over appended frames by reading only those bytes, and read only the selected frames. Measured on a copy of the 752 MB Session: newest 2000-event window 514 ms → 50 ms, `openWindow` of the last 5000 events 127 ms; the table is 8.3 MB.
+
+**Preservation rule.** The table is a cache: never serve rows from it without the seeded strict decoder, and keep every disagreement (header frame, last frame, bounds) deleting the table and falling back to the full read.
+
+**Focused verification.** `node_modules/.bin/vitest run packages/session/session-persistence-jsonl/tests/frame-table.spec.ts packages/session/session-persistence-jsonl/tests/window-open.spec.ts`.
+
+### Client state stays current without polling
+
+Client state follows the Host through four paths, and `scripts/verify-client-sync.ts` (gate `client-sync`) checks every Remote call in Client sources against them with a TypeScript call graph: a read must be reached from `connection/reset`, a supervised stream, polling, or a render path (`stale-read`, `events-without-reset`); a generated stream must run inside `$stream`/`RemoteSnapshotStream`/`RemoteJournalStream` (`unsupervised-stream`); a write must be followed by a read or live in a package with an event, stream, reset, or Session projection (`write-without-refresh`); a stream failure must not ask for a page reload (`stream-gives-up`). Reviewed exceptions with their reasons live in `scripts/verify-client-sync.allow.json`; a new finding or a stale entry fails the gate.
+
+- The Host Gateway waits for pending loader work (a plugin reload or profile change, up to `loaderSettleWaitMs`, default 30 s) before answering `gateway/service-unavailable` or `gateway/invocation-unavailable`, so a read or write issued while a plugin reloads reaches the reloaded Service instead of leaving the control showing an error. A call while the loader is idle still fails at once.
+- `claude-code-mods` `watchBand` now runs as a supervised stream, so a carrier loss reopens it instead of leaving the band stale.
+
+**Preservation rule.** Keep `verify-client-sync` in the hygiene gates; add an allowlist entry only with the reason the value cannot go stale.
+
+**Focused verification.** `node_modules/.bin/tsx scripts/verify-client-sync.ts`, `node_modules/.bin/vitest run scripts/verify-client-sync.spec.ts packages/api/gateway/tests/gateway.host.spec.ts -t loader`.
 ### On-demand Session resume (window restore)
 
 Resuming a stored Session read, validated, and replayed its complete log (127 MB zstd / 329 MB plain: 4.3 s before the first prompt was accepted), although the model-visible surface started 1.6% from the end. The fork adds the pieces for restoring from a trailing window:

@@ -591,6 +591,59 @@ describe('TypertGatewayService', () => {
     }), 'gateway/service-unavailable')
   })
 
+  it('waits for pending loader work before reporting an unavailable Service, and fails at once when the loader is idle', async () => {
+    const { ctx, serviceFiber } = await setup()
+    registerAgentLookup(ctx, { id: 'agent-1' })
+    registerStrict(ctx, [createDescriptor()])
+    const tasks: Promise<unknown>[] = []
+    const settled = Promise.withResolvers<undefined>()
+    ctx.provide('loader', {
+      getTasks: () => tasks,
+      await: async () => { while (tasks.length > 0) { await Promise.allSettled(tasks); tasks.splice(0) } },
+    } as never)
+    await serviceFiber.dispose()
+    const call = () => ctx.typertGateway.invoke({
+      peer: ownerPeer(ctx), namespace: 'goals', method: 'create', args: { agentId: 'agent-1', request: { title: 'ship' } },
+    })
+    // Idle loader: the missing Service fails at once.
+    await expectCode(call(), 'gateway/service-unavailable')
+    // A reload in progress restores the Service before the call resolves it again.
+    let restored: ReturnType<Context['plugin']> | undefined
+    tasks.push(settled.promise.then(async () => { restored = ctx.plugin(GoalService); await restored }))
+    const pending = call()
+    settled.resolve(undefined)
+    await expect(pending).resolves.toBeDefined()
+    // A reload that leaves the Service missing reports it once the loader settles.
+    await restored?.dispose()
+    tasks.push(Promise.resolve())
+    await expectCode(call(), 'gateway/service-unavailable')
+    // A cancelled call stops waiting.
+    const never = Promise.withResolvers<undefined>()
+    tasks.push(never.promise)
+    const controller = new AbortController()
+    const cancelled = ctx.typertGateway.invoke({
+      peer: ownerPeer(ctx), namespace: 'goals', method: 'create', args: { agentId: 'agent-1', request: { title: 'ship' } },
+      signal: controller.signal,
+    })
+    setTimeout(() => { controller.abort() }, 10)
+    await expectCode(cancelled, 'gateway/service-unavailable')
+    never.resolve(undefined)
+  })
+
+  it('stops waiting for loader work at the configured bound', async () => {
+    const ctx = new Context()
+    await ctx.plugin(TypertRegistry)
+    await ctx.plugin(RemoteAccessService)
+    await ctx.plugin(TypertGatewayService, { loaderSettleWaitMs: 20 })
+    registerAgentLookup(ctx, { id: 'agent-1' })
+    registerStrict(ctx, [createDescriptor()])
+    const never = Promise.withResolvers<undefined>()
+    ctx.provide('loader', { getTasks: () => [never.promise], await: () => never.promise } as never)
+    await expectCode(ctx.typertGateway.invoke({
+      peer: ownerPeer(ctx), namespace: 'goals', method: 'create', args: { agentId: 'agent-1', request: { title: 'ship' } },
+    }), 'gateway/service-unavailable')
+    never.resolve(undefined)
+  })
   it('re-reads and contains Context providers', async () => {
     const { ctx } = await setup()
     const scoped = ctx.extend()

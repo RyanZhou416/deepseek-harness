@@ -35,7 +35,7 @@ kind: "package-reference"
 <details>
 <summary>维护者细节 — 点击展开</summary>
 
-浏览器入口导入生成的 Remote 贡献并交给 `mountModsBand`，后者通过 `ctx.remote.$mount()` 挂载该贡献并注册一个 `conversation.input.dock` 条目。条目的 `inject` 为每个会话保持一条 `watchBand` 流，置于一个小型可观察存储之后，由槽位渲染器暴露为 `useBand`；`press` 以横幅绘制时的代数调用 `pressBand`，并应用其返回的快照。销毁时结束每条流与 Remote 挂载。[`Band.tsx`](src/client/Band.tsx) 渲染序列化的树：`Box` 为带 `data-direction`、`data-border` 以及来自属性的内边距与间距的 flex 容器，`Text` 为携带 `data-color`、`data-bold`、`data-dim`、`data-italic`、`data-underline` 的 span，`Button` 为没有动作 id 或按下进行中时禁用的按钮。
+浏览器入口导入生成的 Remote 贡献并交给 `mountModsBand`，后者通过 `ctx.remote.$mount()` 挂载该贡献并注册一个 `conversation.input.dock` 条目。条目的 `inject` 为每个会话保持一条受监督的 `watchBand` 流（`ctx.remote.$stream`），置于一个小型可观察存储之后，由槽位渲染器暴露为 `useBand`；载体断开或 Host 服务重启时会重新打开，下一份完整快照会替换存储内容，而被 Host 结束或彻底失败的流会被丢弃，下一个订阅者会重新打开一条；`press` 以横幅绘制时的代数调用 `pressBand`，并应用其返回的快照。销毁时结束每条流与 Remote 挂载。[`Band.tsx`](src/client/Band.tsx) 渲染序列化的树：`Box` 为带 `data-direction`、`data-border` 以及来自属性的内边距与间距的 flex 容器，`Text` 为携带 `data-color`、`data-bold`、`data-dim`、`data-italic`、`data-underline` 的 span，`Button` 为没有动作 id 或按下进行中时禁用的按钮。
 
 </details>
 

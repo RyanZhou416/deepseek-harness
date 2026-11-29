@@ -248,7 +248,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-api-gateway`
 
 - `inject`: `typert` · `remoteAccess`
-- `source`: [`packages/api/gateway/src/index.ts:160`](../packages/api/gateway/src/index.ts)
+- `source`: [`packages/api/gateway/src/index.ts:164`](../packages/api/gateway/src/index.ts)
 
 ```ts config-catalog
 /** Gateway transport configuration. */
@@ -270,6 +270,12 @@ export interface Config {
    * frames such as Assistant chunks compress to a few bytes. @default 1024
    */
   readonly websocketCompressionThreshold?: number
+  /**
+   * Longest time, in milliseconds, one call or stream open waits for pending loader work (a plugin reload or profile
+   * change) when its Service or endpoint is unavailable, before it fails with that error. A call arriving while the
+   * loader is idle fails at once. `0` disables the wait. @default 30000
+   */
+  readonly loaderSettleWaitMs?: number
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-api-gateway -->
@@ -3930,7 +3936,7 @@ export type SessionLogCompressionLevel = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9
 
 ## `@deepseek-ai/dsh-session-persistence-jsonl`
 
-- `source`: [`packages/session/session-persistence-jsonl/src/index.ts:115`](../packages/session/session-persistence-jsonl/src/index.ts)
+- `source`: [`packages/session/session-persistence-jsonl/src/index.ts:119`](../packages/session/session-persistence-jsonl/src/index.ts)
 
 ```ts config-catalog
 /** Plugin config for the JSONL backend's root, physical encoding, and listing concurrency. */
@@ -3954,6 +3960,12 @@ export interface Config {
    * skip excluded Session directories share the other. Defaults to 3.
    */
   listConcurrency?: number
+  /**
+   * Smallest Zstandard generation, in bytes, for which a complete read persists a frame table beside it, so later
+   * trailing windows read only the table and the newest frames. Zero persists one for every generation. Defaults to
+   * 4 MiB.
+   */
+  frameTableMinBytes?: number
 }
 
 /** Physical encoding selected for JSONL session artifacts. */

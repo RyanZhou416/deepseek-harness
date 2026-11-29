@@ -150,6 +150,10 @@ const DEFAULT_STREAM_INBOX_BYTES = 262_144
 const DEFAULT_STREAM_OUTBOX_BYTES = 1_048_576
 /** Frames below 1 KiB stay uncompressed unless a deployment lowers the threshold. */
 const DEFAULT_WEBSOCKET_COMPRESSION_THRESHOLD = 1024
+/** A reload rarely takes longer; a Service still missing after it is reported unavailable. */
+const DEFAULT_LOADER_SETTLE_WAIT_MS = 30_000
+/** Gateway failures that a pending reload can turn into a resolvable Service or endpoint. */
+const RELOAD_RESOLVABLE: ReadonlySet<string> = new Set(['gateway/service-unavailable', 'gateway/invocation-unavailable'])
 const EMPTY_ASYNC_ITERABLE: AsyncIterable<never> = {
   [Symbol.asyncIterator]: () => ({ next: () => Promise.resolve({ value: undefined, done: true }) }),
 }
@@ -175,9 +179,16 @@ export interface Config {
    * frames such as Assistant chunks compress to a few bytes. @default 1024
    */
   readonly websocketCompressionThreshold?: number
+  /**
+   * Longest time, in milliseconds, one call or stream open waits for pending loader work (a plugin reload or profile
+   * change) when its Service or endpoint is unavailable, before it fails with that error. A call arriving while the
+   * loader is idle fails at once. `0` disables the wait. @default 30000
+   */
+  readonly loaderSettleWaitMs?: number
 }
 
 interface ResolvedConfig extends Config {
+  readonly loaderSettleWaitMs: number
   readonly websocketHeartbeatIntervalMs: number
   readonly streamInboxBytes: number
   readonly streamOutboxBytes: number
@@ -235,6 +246,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
     streamOutboxBytes: z.number().step(1).min(1).default(DEFAULT_STREAM_OUTBOX_BYTES),
     websocketCompression: z.union([z.const('none'), z.const('deflate')]).default('deflate'),
     websocketCompressionThreshold: z.natural().default(DEFAULT_WEBSOCKET_COMPRESSION_THRESHOLD),
+    loaderSettleWaitMs: z.natural().max(MAX_TIMER_DELAY_MS).default(DEFAULT_LOADER_SETTLE_WAIT_MS),
   })
 
   /** Carrier adapter shared by the WebSocket mux and local Host transports. */
@@ -245,6 +257,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
   }
 
   private srcClaims: ReadonlySet<string> | undefined
+  private readonly loaderSettleWaitMs: number
   private remoteEvents: RegisteredRemoteEventSource | undefined
   private readonly remoteEventClients = new Map<RemoteEventClientId, RemoteEventClient>()
   private readonly pendingRemoteEvents = new Map<RemoteEventId, PendingRemoteEvent>()
@@ -259,6 +272,7 @@ export class TypertGatewayService extends Service implements TypertGateway {
   constructor(ctx: Context, config: Config) {
     super(ctx, 'typertGateway')
     const resolved = config as ResolvedConfig
+    this.loaderSettleWaitMs = resolved.loaderSettleWaitMs
     ctx.on('internal/service', () => {
       this.srcClaims = undefined
     })
@@ -777,8 +791,51 @@ export class TypertGatewayService extends Service implements TypertGateway {
     }
   }
 
-  /** `control` fails the logical stream when an uplink item is rejected; unary calls hand over an inert one. */
+  /**
+   * Resolve one call; while the loader has pending work, a Service or endpoint it may restore is waited for instead of
+   * failing, so a call made during a plugin reload reaches the reloaded Service. Resolution invokes nothing, so a
+   * repeated resolution has no effect beyond the one that succeeds.
+   */
   private async prepareInvocation(
+    request: InvokeRemoteRequest,
+    control: AbortController,
+  ): Promise<PreparedInvocation> {
+    const deadline = performance.now() + this.loaderSettleWaitMs
+    for (;;) {
+      try {
+        return await this.prepareInvocationOnce(request, control)
+      } catch (error) {
+        const code = remoteErrorOf(error)?.code
+        if (code === undefined || !RELOAD_RESOLVABLE.has(code) || !await this.awaitLoaderSettled(deadline, request.signal)) throw error
+      }
+    }
+  }
+
+  /**
+   * Wait for the loader's pending entry work to finish.
+   * @param deadline - `performance.now()` value after which no wait starts or continues.
+   * @param signal - the call's cancellation.
+   * @returns true after pending work settled; false when the loader is idle, absent, or the deadline passed.
+   */
+  private async awaitLoaderSettled(deadline: number, signal: AbortSignal | undefined): Promise<boolean> {
+    const loader = this.ctx.get('loader')
+    const remaining = deadline - performance.now()
+    if (loader === undefined || remaining <= 0 || loader.getTasks().length === 0 || signal?.aborted === true) return false
+    const { promise: stopped, resolve: stop } = Promise.withResolvers<boolean>()
+    const timer = setTimeout(() => { stop(false) }, remaining)
+    const onAbort = (): void => { stop(false) }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    try {
+      // A failed reload still settles the loader; the next resolution reports what it left.
+      return await Promise.race([Promise.allSettled([loader.await()]).then(() => true), stopped])
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
+  }
+
+  /** `control` fails the logical stream when an uplink item is rejected; unary calls hand over an inert one. */
+  private async prepareInvocationOnce(
     request: InvokeRemoteRequest,
     control: AbortController,
   ): Promise<PreparedInvocation> {

@@ -48,19 +48,32 @@ class BandStore {
 }
 
 /**
- * Keep one session's band store fed from the Host's `watchBand` stream until
- * disposed or until the stream ends; `onEnd` runs then, so the next
- * subscriber opens a fresh stream instead of reading a stale store.
+ * Keep one session's band store fed from the Host's `watchBand` stream until disposed or until the Host ends it.
+ * Every frame is a complete snapshot, so a carrier loss or a restarting Host service reopens the stream and the next
+ * frame replaces whatever changed meanwhile. `onEnd` runs after the Host ends the stream or it fails for good, so the
+ * next subscriber opens a fresh stream instead of reading a stale store.
  */
 function watchSession(ctx: Context, sessionId: SessionId, onEnd: () => void): { store: BandStore; dispose: () => void } {
   const store = new BandStore()
-  const controller = new AbortController()
-  const handle = ctx.remote.claudeCodeMods.watchBand(sessionId, controller.signal)
+  let disposed = false
+  let hostEnded = false
+  const stream = ctx.remote.$stream<SurfaceSnapshot>({
+    name: `claude-code-mods band of ${sessionId}`,
+    open: signal => ctx.remote.claudeCodeMods.watchBand(sessionId, signal),
+    ended: () => {
+      hostEnded = true
+      return new Error(`claude-code-mods band of ${sessionId} ended`)
+    },
+  })
   void (async () => {
     try {
-      for await (const snapshot of handle) store.set(snapshot)
+      for await (const item of stream) {
+        store.set(item.value)
+        item.accept()
+      }
     } catch (error: unknown) {
-      if (!controller.signal.aborted) ctx.logger.warn(`claude-code-mods band: watch of ${sessionId} ended: ${messageOf(error)}`)
+      // A stream the Host closes is dropped without a report, like one this owner disposed.
+      if (!disposed && !hostEnded) ctx.logger.warn(`claude-code-mods band: watch of ${sessionId} ended: ${messageOf(error)}`)
     } finally {
       onEnd()
     }
@@ -68,8 +81,8 @@ function watchSession(ctx: Context, sessionId: SessionId, onEnd: () => void): { 
   return {
     store,
     dispose: () => {
-      controller.abort()
-      handle.dispose()
+      disposed = true
+      void stream.dispose()
     },
   }
 }
