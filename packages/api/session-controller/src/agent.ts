@@ -15,6 +15,9 @@ import { SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-ses
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-typert-registry'
 
+/** The parts of a Session observation a resume reads: its header and projection values. */
+type ResumeObservation = Pick<SessionObservation, 'header' | 'projections'>
+
 /** Cold Session identity absent from persistence. */
 export class ApiSessionNotFound extends Error {}
 
@@ -472,6 +475,8 @@ export class ApiSessionAgentController {
   private async resume(sessionId: SessionId, supplied?: SessionObservation): Promise<Agent> {
     if (supplied !== undefined) return this.resumeObserved(sessionId, supplied)
     try {
+      const checkpointed = await this.checkpointObservation(sessionId)
+      if (checkpointed !== undefined) return await this.resumeObserved(sessionId, checkpointed)
       using observation = await this.ctx.sessionQuery.observeSession(sessionId)
       return await this.resumeObserved(sessionId, observation)
     } catch (error: unknown) {
@@ -483,9 +488,28 @@ export class ApiSessionAgentController {
     }
   }
 
+  /**
+   * Read the header and agent preset of a stored Session without its log when the log ends at the cut of its last
+   * checkpoint, so the checkpoint values are exact. A log that continues past that cut, or a checkpoint without a
+   * resume row or a preset value, needs the complete observation.
+   * @param sessionId - the stored Session to resume.
+   * @returns the header and checkpoint values, or `undefined`.
+   */
+  private async checkpointObservation(sessionId: SessionId): Promise<ResumeObservation | undefined> {
+    const plan = this.ctx.get('sessionProjectionCache')?.windowResume(sessionId)
+    if (plan === undefined) return undefined
+    const metadata = await this.ctx.sessionQuery.observeSessionMetadata(sessionId, { projectionKeys: ['agentPreset'] })
+    const projections = metadata.projections
+    if (projections === undefined || projections.asOfSeq !== plan.resume.throughSeq
+      || !Object.hasOwn(projections.values, 'agentPreset')) return undefined
+    const tail = await this.ctx.sessionQuery.readWindow(sessionId, { maxEvents: 1 })
+    if (tail?.window.cursor !== plan.resume.throughSeq) return undefined
+    return { header: metadata.header, projections }
+  }
+
   private async resumeObserved(
     sessionId: SessionId,
-    observation: SessionObservation,
+    observation: ResumeObservation,
   ): Promise<Agent> {
     if (observation.header.id !== sessionId || observation.header.cwd === undefined) {
       throw new ApiSessionNotFound(`session "${sessionId}" not found`)
@@ -667,7 +691,7 @@ export class ApiSessionAgentController {
    * @param observation - exact Session observation carrying its projection snapshot.
    * @returns the current preset, or undefined when the capability is absent.
    */
-  presetForObservation(observation: SessionObservation): string | undefined {
+  presetForObservation(observation: ResumeObservation): string | undefined {
     if (observation.projections === undefined) {
       throw new Error('api-session: Agent activation requires a projected Session observation')
     }

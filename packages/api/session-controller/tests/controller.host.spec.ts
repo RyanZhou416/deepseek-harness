@@ -323,6 +323,43 @@ describe('SessionController facade', () => {
     return { ctx, sessionId, open, apiError, abort, waiting: iterator.next() }
   }
 
+  it.each([
+    ['an exact checkpoint', {}, false],
+    ['no resume plan', { plan: false }, true],
+    ['a log past the checkpoint', { cursor: 7 }, true],
+    ['a checkpoint without the preset value', { values: {} }, true],
+    ['projection values at another cut', { asOfSeq: 4 }, true],
+  ] as const)('reads the resume header and preset from %s', async (_, variant, complete) => {
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx)
+    await mountAgentLoopTestHarness(ctx)
+    const sessionId = brandString<SessionId>('checkpoint-observation')
+    const header: SessionHeader = {
+      version: SESSION_FORMAT_VERSION, id: sessionId, createdAt: 1, cwd: '/workspace', isSeeded: false,
+    }
+    ctx.provide('sessionPersistence', testSessionPersistence(ctx, {
+      list: () => Promise.resolve([header]),
+      inspect: () => Promise.resolve({ meta: header, inheritedEventCount: SessionLogOffset(0), events: [] }),
+      open: () => Promise.reject(new Error('activation probe')),
+    }) as never)
+    const controller = await createSessionTestController(ctx, defaults)
+    const throughSeq = 5
+    ctx.provide('sessionProjectionCache', {
+      windowResume: () => 'plan' in variant ? undefined : { resume: { throughSeq }, floor: 0, matches: () => true },
+    } as never)
+    const metadata = vi.spyOn(ctx.sessionQuery, 'observeSessionMetadata').mockResolvedValue({
+      header, projections: { asOfSeq: 'asOfSeq' in variant ? variant.asOfSeq : throughSeq, values: 'values' in variant ? variant.values : { agentPreset: null } },
+    } as never)
+    vi.spyOn(ctx.sessionQuery, 'readWindow').mockResolvedValue({
+      window: { header, inheritedEventCount: SessionLogOffset(0), events: [], cursor: 'cursor' in variant ? variant.cursor : throughSeq, hasMore: false },
+    } as never)
+    const observe = vi.spyOn(ctx.sessionQuery, 'observeSession')
+    const result = await controller.resolveAgent(sessionId)
+    expect('error' in result && result.error.message).toContain('activation probe')
+    expect(observe).toHaveBeenCalledTimes(complete ? 1 : 0)
+    expect(metadata).toHaveBeenCalledTimes('plan' in variant ? 0 : 1)
+  })
   it('resumes the Agent after delivering a window-first opening of a large stored Session', async () => {
     const f = await windowActivationFixture(0)
     await vi.waitFor(() => { expect(f.apiError).toHaveBeenCalledWith(f.sessionId, expect.stringContaining('activation probe')) })

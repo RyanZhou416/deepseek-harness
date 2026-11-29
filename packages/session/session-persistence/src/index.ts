@@ -345,7 +345,11 @@ export abstract class SessionPersistence extends Service {
    * @param options - optional cancellation.
    * @returns the handle, the window, and a synchronous reader of the earlier events, or `undefined`.
    */
-  openWindow?(id: SessionId, request: SessionWindowOpenRequest, options?: SessionPersistenceOpenOptions): Promise<SessionWindowOpen | undefined>
+  openWindow?(
+    id: SessionId,
+    request: SessionWindowOpenRequest,
+    options?: SessionPersistenceOpenOptions,
+  ): Promise<SessionWindowOpen | undefined>
 }
 
 /** First sequence and expected end of a {@link SessionPersistence.openWindow} read. */

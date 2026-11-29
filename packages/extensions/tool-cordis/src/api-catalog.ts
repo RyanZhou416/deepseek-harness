@@ -3677,6 +3677,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         parameters: [{ name: 'id', description: 'the stored session to read.' }, { name: 'request', description: 'optional cancellation, upper bound, and backwards cursor.' }],
         returns: 'the contiguous window, or `undefined` when the backend cannot serve one.',
       },
+      {
+        signature: 'openWindow?( id: SessionId, request: SessionWindowOpenRequest, options?: SessionPersistenceOpenOptions, ): Promise<SessionWindowOpen | undefined>',
+        description: 'Open the write handle of an unseeded current-format Session and read only its events from `fromSeq` to the log end, as a resume that already holds the state of the earlier events requires.\n\nOptional capability. An implementation returns `undefined`, holding no write claim, whenever only the complete `open` can serve the Session: a seeded header, an older format, a torn tail, a log that ends before `fromSeq`, or any read it cannot validate. The handle serves reads at or after `fromSeq` from the window and every append like a handle from `open`.',
+        parameters: [{ name: 'id', description: 'the stored session to open.' }, { name: 'request', description: 'first sequence to read and an estimate of the log end.' }, { name: 'options', description: 'optional cancellation.' }],
+        returns: 'the handle, the window, and a synchronous reader of the earlier events, or `undefined`.',
+      },
     ],
   },
   {
@@ -3703,9 +3709,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'a title-only block at the stored title row\'s watermark, or `undefined` when the record is current, newer, unrelated, missing, or incompatible with the title unit.',
       },
       {
-        signature: 'hydratePrepared( session: Session, events: readonly SessionEvent[], ): ProjectionSnapshot',
+        signature: 'hydratePrepared( session: Session, events: readonly SessionEvent[], baseSeq: SessionLogOffset = SessionLogOffset(0), ): ProjectionSnapshot',
         description: 'Hydrate projection cells for an already-prepared Session without another persistence read. The cache seeds matching rows; the supplied exact log advances every unit to the observation cut. No checkpoint is written because the logical observation may contain recovery events not yet durable.',
-        parameters: [{ name: 'session', description: 'exact unpublished Session retained by persistence.' }, { name: 'events', description: 'exact logical event prefix represented by the observation.' }],
+        parameters: [{ name: 'session', description: 'exact unpublished Session retained by persistence.' }, { name: 'events', description: 'exact logical event prefix represented by the observation.' }, { name: 'baseSeq', description: 'sequence of the first supplied event; a window restore folds from the stored rows and throws when a live unit has no usable row.' }],
         returns: 'all projection values at the event cut.',
       },
       {
@@ -3713,6 +3719,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Durably checkpoint one live session NOW (all mandatory points call this; tests and carriers may too). The registry cut is snapshotted at this boundary (states are live references), then the session\'s record is replaced on the domain\'s write chain. NOT fail-soft — callers on the fail-soft paths contain it.',
         parameters: [{ name: 'session', description: 'the live session to checkpoint.' }],
         returns: 'resolution after durability and event emission.',
+      },
+      {
+        signature: 'windowResume(id: SessionId): WindowResumePlan | undefined',
+        description: 'Plan a window restore of one Session from its stored record: the resume state its live Session last wrote and the lowest sequence from which every registered unit and that state can be restored. No log is read.',
+        parameters: [{ name: 'id', description: 'the Session to resume.' }],
+        returns: 'the plan, or `undefined` when the record has no usable resume row.',
       },
       {
         signature: 'coldSnapshot( meta: SessionHeader, inheritedEventCount: SessionLogOffset, events: readonly SessionEvent[], ): ProjectionSnapshot',
@@ -9736,7 +9748,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'RestoredSessionOptions',
-    declaration: 'export interface RestoredSessionOptions {\n    readonly seed: SessionEvent[];\n    readonly meta: SessionHeader;\n    readonly inheritedEventCount: SessionLogOffset;\n    readonly eventState: SessionSeedEventState;\n}',
+    declaration: 'export interface RestoredSessionOptions {\n    readonly seed: SessionEvent[];\n    readonly meta: SessionHeader;\n    readonly inheritedEventCount: SessionLogOffset;\n    readonly eventState: SessionSeedEventState;\n    readonly window?: {\n        readonly resume: SessionResumeState;\n        readonly loadPrefix: () => SessionPrefix;\n    };\n}',
   },
   {
     name: 'RestoredWorktree',
@@ -9960,7 +9972,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'Session',
-    declaration: 'export class Session {\n    get surface(): SessionSurface;\n    readonly header: SessionHeader;\n    readonly inheritedEventCount: SessionLogOffset;\n    get id(): SessionId;\n    readonly firstLiveSeq: SessionLogOffset;\n    readonly firstLifecycleSeq: SessionLogOffset;\n    static create(id: SessionId, seed?: readonly SessionEvent[], header?: SessionHeader, inheritedEventCount?: SessionLogOffset, projections?: readonly SessionMessageProjection[]): Session;\n    static fromRestore(id: SessionId, seed: readonly SessionEvent[], header: SessionHeader, inheritedEventCount: SessionLogOffset, eventState: SessionSeedEventState, projections?: readonly SessionMessageProjection[]): Session;\n    eventAt(seq: SessionSeq): SessionEvent | undefined;\n    snapshotEvents(fromSeq: SessionLogOffset = SessionLogOffset(0), toSeqExclusive: SessionLogOffset = this.seq): readonly SessionEvent[];\n    ownEvents(): readonly SessionEvent[];\n    isOwnSeq(seq: SessionSeq): boolean;\n    get seq(): SessionLogOffset;\n    get currentBatchPublication(): SessionEvent | undefined;\n    append(inputs: readonly SessionEventInput[]): readonly SessionEvent[];\n    append<T extends SessionEventType>(type: T, data: SessionEventMap[T], ...opts: T extends SurfaceEventType ? [\n        opts: SurfaceIntent<T>\n    ] : [\n    ]): SessionEvent<T>;\n    requestHeader(): EpochHeader | undefined;\n    requestContext(): RequestContext | undefined;\n    toolHistory(): ToolHistory;\n    deriveMessages(): Message[];\n    deriveEventMessage(event:  /* …truncated — full shape in source */',
+    declaration: 'export class Session {\n    get surface(): SessionSurface;\n    readonly header: SessionHeader;\n    readonly inheritedEventCount: SessionLogOffset;\n    get id(): SessionId;\n    readonly firstLiveSeq: SessionLogOffset;\n    readonly firstLifecycleSeq: SessionLogOffset;\n    static create(id: SessionId, seed?: readonly SessionEvent[], header?: SessionHeader, inheritedEventCount?: SessionLogOffset, projections?: readonly SessionMessageProjection[]): Session;\n    static fromRestore(id: SessionId, seed: readonly SessionEvent[], header: SessionHeader, inheritedEventCount: SessionLogOffset, eventState: SessionSeedEventState, projections?: readonly SessionMessageProjection[]): Session;\n    static fromWindow(id: SessionId, window: readonly SessionEvent[], header: SessionHeader, eventState: SessionSeedEventState, resume: SessionResumeState, loadPrefix: () => SessionPrefix, projections?: readonly SessionMessageProjection[]): Session;\n    static resumeWindowFloor(resume: SessionResumeState): SessionLogOffset;\n    eventAt(seq: SessionSeq): SessionEvent | undefined;\n    get complete(): boolean;\n    get firstResidentSeq(): SessionLogOffset;\n    resumeState(): SessionResumeState;\n    snapshotEvents(fromSeq: SessionLogOffset = SessionLogOffset(0), toSeqExclusive: SessionLogOffset = this.seq): readonly SessionEvent[];\n    ownEvents(): readonly SessionEvent[];\n    isOwnSeq(seq: SessionSeq): boolean;\n    get seq(): SessionLogOffset;\n    get currentBatchPublication(): SessionEvent | undefined;\n    ap /* …truncated — full shape in source */',
   },
   {
     name: 'SessionAccess',
@@ -10073,10 +10085,6 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionEventFrame',
     declaration: 'export type SessionEventFrame = {\n    readonly type: \'ready\';\n} | SessionEventEntry;',
-  },
-  {
-    name: 'SessionEventInput',
-    declaration: 'export type SessionEventInput = {\n    [K in SessionEventType]: readonly [\n        type: K,\n        data: SessionEventMap[K],\n        ...opts: K extends SurfaceEventType ? [\n            opts: SurfaceIntent<K>\n        ] : [\n        ]\n    ];\n}[SessionEventType];',
   },
   {
     name: 'SessionEventMap',
@@ -10355,6 +10363,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SessionPersistenceStatOptions {\n    readonly signal?: AbortSignal;\n}',
   },
   {
+    name: 'SessionPrefix',
+    declaration: 'export interface SessionPrefix {\n    readonly events: readonly SessionEvent[];\n    readonly eventState: SessionSeedEventState;\n}',
+  },
+  {
     name: 'SessionProjectionBaseline',
     declaration: 'export interface SessionProjectionBaseline {\n    readonly asOfSeq: number;\n    readonly values: SessionProjectionValues;\n}',
   },
@@ -10485,6 +10497,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionResultRange',
     declaration: 'export interface SessionResultRange {\n    from?: number;\n    to?: number;\n}',
+  },
+  {
+    name: 'SessionResumeState',
+    declaration: 'export interface SessionResumeState {\n    readonly version: 1;\n    readonly throughSeq: SessionSeq;\n    readonly surface: SurfaceResumeState;\n    readonly requestHeader?: EpochHeader;\n    readonly requestContext?: RequestContext;\n    readonly toolSeriesSeq?: SessionSeq;\n}',
   },
   {
     name: 'SessionSearchCursor',
@@ -10645,6 +10661,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionWindow',
     declaration: 'export interface SessionWindow {\n    readonly header: SessionHeader;\n    readonly inheritedEventCount: SessionLogOffset;\n    readonly events: readonly SessionEvent[];\n    readonly cursor: number;\n    readonly hasMore: boolean;\n}',
+  },
+  {
+    name: 'SessionWindowOpen',
+    declaration: 'export interface SessionWindowOpen {\n    readonly handle: SessionHandle;\n    readonly window: SessionHandleReadResult;\n    readonly readPrefix: () => SessionHandleReadResult;\n}',
+  },
+  {
+    name: 'SessionWindowOpenRequest',
+    declaration: 'export interface SessionWindowOpenRequest {\n    readonly fromSeq: number;\n    readonly endHint: number;\n}',
   },
   {
     name: 'SessionWindowRead',
@@ -11169,6 +11193,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SurfaceOp',
     declaration: 'export type SurfaceOp = \'append\' | {\n    op: \'replace\';\n    startSeq: SessionSeq;\n    endSeq: SessionSeq;\n};',
+  },
+  {
+    name: 'SurfaceResumeState',
+    declaration: 'export interface SurfaceResumeState {\n    readonly throughSeq: SessionSeq;\n    readonly nodes: readonly SessionSeq[];\n    readonly replaceGeneration: number;\n    readonly contentGeneration: number;\n    readonly projectedMessages: readonly (readonly [\n        SessionSeq,\n        Message\n    ])[];\n    readonly projectionTypes: readonly string[];\n}',
   },
   {
     name: 'SurfaceSnapshot',
@@ -11997,6 +12025,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'WeeklyScheduleRecord',
     declaration: 'export interface WeeklyScheduleRecord {\n    readonly id: ScheduleId;\n    readonly kind: \'weekly\';\n    readonly title: string;\n    readonly prompt: string;\n    readonly time: string;\n    readonly timeZone: string;\n    readonly weekdays: number[];\n    readonly scheduledAt: string;\n}',
+  },
+  {
+    name: 'WindowResumePlan',
+    declaration: 'export interface WindowResumePlan {\n    readonly resume: SessionResumeState;\n    readonly floor: SessionLogOffset;\n    matches(header: SessionHeader, inheritedEventCount: SessionLogOffset): boolean;\n}',
   },
   {
     name: 'WorkflowAgentEndInfo',

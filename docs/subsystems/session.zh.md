@@ -558,6 +558,38 @@ declare class Session {
     projections?: readonly SessionMessageProjection[],
     ): Session;
   /**
+   * Restore an unseeded detached session from the trailing window of its stored log and the resume state its live
+   * Session exported at a checkpoint. The window must start at or below {@link resumeWindowFloor} of that state and
+   * end at the stored log end. Events below the window stay on disk: the first read that reaches them calls
+   * `loadPrefix` synchronously and keeps the complete log resident from then on. Window events are validated like a
+   * restored seed; events after the resume state's cut are also folded through the surface.
+   * @param id - restored session identity.
+   * @param window - contiguous stored events from the window floor to the log end.
+   * @param header - independently owned storage metadata of an unseeded Session.
+   * @param eventState - aliasing state carried from the operation that produced the window.
+   * @param resume - state exported by {@link resumeState} at a cut inside the window.
+   * @param loadPrefix - synchronous reader of the stored events below the window.
+   * @param projections - pure interpreters for plugin-owned message changes.
+   * @returns a restored detached session.
+   * @throws when the header is seeded, the window does not cover the resume state, or validation fails.
+   */
+  static fromWindow(
+    id: SessionId,
+    window: readonly SessionEvent[],
+    header: SessionHeader,
+    eventState: SessionSeedEventState,
+    resume: SessionResumeState,
+    loadPrefix: () => SessionPrefix,
+    projections?: readonly SessionMessageProjection[],
+  ): Session;
+  /**
+   * Lowest sequence a window restore must load for one resume state: every current surface node, the start of the
+   * current tool declaration series, and every event after the state's cut.
+   * @param resume - state exported by {@link resumeState}.
+   * @returns the first sequence the window must contain.
+   */
+  static resumeWindowFloor(resume: SessionResumeState): SessionLogOffset;
+  /**
    * Return the immutable event stored at one exact sequence number.
    * @deprecated Existing logic may remain unmigrated for now, but new calls are prohibited.
    * See the [Agent Note](../../../../.agents/notes/implemented/architecture/2026-09-09-deprecate-synchronous-session-event-reads.md).
@@ -565,6 +597,24 @@ declare class Session {
    * @returns the accepted event, or undefined when the log does not contain it.
    */
   eventAt(seq: SessionSeq): SessionEvent | undefined;
+  /**
+   * Whether every event is resident, as after any restore other than a window restore that no read has reached
+   * below its floor yet.
+   * @returns false while events below the window floor remain on disk.
+   */
+  get complete(): boolean;
+  /**
+   * Sequence of the first event held in memory: 0 unless a window restore has not loaded its earlier events. Reads
+   * from this sequence on never load them.
+   * @returns the first resident sequence.
+   */
+  get firstResidentSeq(): SessionLogOffset;
+  /**
+   * Export the state a later window restore needs, through the last committed event.
+   * @returns a detached JSON-safe record.
+   * @throws when the log is empty.
+   */
+  resumeState(): SessionResumeState;
   /**
    * Materialize an immutable snapshot of a half-open event sequence range.
    * A full current snapshot is reused until the next append; every previously

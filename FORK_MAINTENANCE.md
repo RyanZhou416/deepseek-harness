@@ -2198,6 +2198,21 @@ The cold opening now takes about 2.0–2.2 s with the main thread mostly idle af
 **Preservation rule.** Keep stored projection pages behind running openings and bounded, keep the selected-key fold, keep the retry baseline reuse, keep the retention delay restated with the base row's values, and keep the Sidebar's own release out of the error log.
 
 **Focused verification.** `node_modules/.bin/vitest run packages/api/session-controller/tests/fold-slots.host.spec.ts`, `packages/api/session-controller/tests/subagent-catalog.host.spec.ts` (`folds only the paged key ...`), `packages/api/session-controller/tests/session-history-paging.host.spec.ts` (`grows a follow opening ...`, `reads the baseline again when the log grows between window reads`), `packages/session-query/session-query/tests/observation.spec.ts` (`computes only the selected keys ...`), `packages/session-query/session-query/tests/window-read.spec.ts`, and `packages/client/ui-sidebar-right/tests/session-views.client.spec.ts` (`does not report its own release ...`).
+### On-demand Session resume (window restore)
+
+Resuming a stored Session read, validated, and replayed its complete log (127 MB zstd / 329 MB plain: 4.3 s before the first prompt was accepted), although the model-visible surface started 1.6% from the end. The fork adds the pieces for restoring from a trailing window:
+
+- `Session.resumeState()` / `Session.fromWindow()` (`core/session`): restore from the events at or after the resume floor plus the exported surface, header, route, and tool-series state; any read below the window loads the complete log synchronously, so results never differ from a complete restore.
+- `SessionPersistence.openWindow()` (JSONL): write handle with only the trailing events read; declines every unusual log (seeded, historical, torn tail, short).
+- The projection cache stores the resume state as a `$resume` row with each live checkpoint; `windowResume(id)` plans the restore.
+- `agent-loop` uses it when `windowResumeMinEvents` > 0. **Default 0 (off):** token-meter's cold price replay still reads the whole log on the first step, which would load it synchronously and cost more than the complete read.
+- Already active: resume reads the header and Agent preset from the checkpoint instead of observing the complete log when the log ends at the checkpoint cut, and `session-title.get` reads a `titleSnapshot` unit instead of scanning the log.
+
+Verified offline on 28 real Sessions (read-only copies): 46 window restores equal to complete restores in derived messages, surface, request header, route, and tool history, with no read below the window.
+
+**Preservation rule.** Keep `fromWindow` equivalent to `fromRestore`; enable `windowResumeMinEvents` only after every reader on the first turn stays inside the window (token-meter remains).
+
+**Focused verification.** `node_modules/.bin/vitest run packages/core/session/tests/window-restore.spec.ts packages/session/session-persistence-jsonl/tests/window-open.spec.ts packages/core/agent-loop/tests/window-resume.spec.ts packages/session/session-projection-cache`.
 ### Remote streams reopen through a restarting Host Service
 
 A profile or plugin change restarts Host Services such as `sessionController`. While one restarts, the Gateway answers a stream opening with `gateway/service-unavailable` or `gateway/invocation-unavailable` on the still-open socket. `RemoteStream` treated that answer as terminal, so the Session control stream, read reminders and other followed state stopped updating until a page reload: Stop and queue edits then acted on stale state, which showed as messages that could not be cancelled and queued messages that could not be removed. Reproduced on a loopback Host by editing a watched overlay row of `sessionController`; the page logged `control stream failed: ... active Service "sessionController" is unavailable`. `RemoteStream` now reopens through those answers with backoff (250 ms doubling to 5 s, 120 s in total), and `client-hmr` dropped its own one-shot wrapper for the same answers.

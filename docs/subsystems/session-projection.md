@@ -332,9 +332,11 @@ cachedPredecessorTitle(meta: SessionHeader): ProjectionSnapshot | undefined
  * because the logical observation may contain recovery events not yet durable.
  * @param session - exact unpublished Session retained by persistence.
  * @param events - exact logical event prefix represented by the observation.
+ * @param baseSeq - sequence of the first supplied event; a window restore folds from the stored rows and throws
+ *   when a live unit has no usable row.
  * @returns all projection values at the event cut.
  */
-hydratePrepared( session: Session, events: readonly SessionEvent[], ): ProjectionSnapshot
+hydratePrepared( session: Session, events: readonly SessionEvent[], baseSeq: SessionLogOffset = SessionLogOffset(0), ): ProjectionSnapshot
 
 /**
  * Durably checkpoint one live session NOW (all mandatory points call
@@ -346,6 +348,14 @@ hydratePrepared( session: Session, events: readonly SessionEvent[], ): Projectio
  * @returns resolution after durability and event emission.
  */
 async write(session: Session): Promise<void>
+
+/**
+ * Plan a window restore of one Session from its stored record: the resume state its live Session last wrote and the
+ * lowest sequence from which every registered unit and that state can be restored. No log is read.
+ * @param id - the Session to resume.
+ * @returns the plan, or `undefined` when the record has no usable resume row.
+ */
+windowResume(id: SessionId): WindowResumePlan | undefined
 
 /**
  * Cold-read one session's projections from its complete log. Each unit is
@@ -363,7 +373,7 @@ async write(session: Session): Promise<void>
 coldSnapshot( meta: SessionHeader, inheritedEventCount: SessionLogOffset, events: readonly SessionEvent[], ): ProjectionSnapshot
 ```
 
-Types: [Session](session.md) · [SessionEvent](session.md) · [SessionHeader](persistence.md) · [SessionLogOffset](session.md)
+Types: [Session](session.md) · [SessionEvent](session.md) · [SessionHeader](persistence.md) · [SessionId](core.md) · [SessionLogOffset](session.md)
 
 Source: [`packages/session/session-projection-cache/src/index.ts`](../../packages/session/session-projection-cache/src/index.ts)
 

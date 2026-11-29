@@ -31,6 +31,23 @@ function appendTitle(session: Session, title: string): SessionSeqType {
   }).seq
 }
 
+describe('title snapshot unit', () => {
+  it('serves the latest title event from a checkpoint and refuses a malformed stored source', async () => {
+    const { ctx, session } = await harness(true)
+    appendTitle(session, 'Checkpointed title')
+    const rows = ctx.sessionProjections.checkpoint(session)
+    const row = rows.titleSnapshot!
+    expect(row.val).toMatchObject({ title: 'Checkpointed title', source: { kind: 'fallback' } })
+    const restored = ctx.sessionProjections.restore(rows, [], SessionLogOffset(session.seq), session.header, SessionLogOffset(0))
+    expect(restored.checkpoint.titleSnapshot?.val).toEqual(row.val)
+    for (const source of [null, 'fallback', {}]) {
+      expect(() => ctx.sessionProjections.restore(
+        { ...rows, titleSnapshot: { ...row, val: { ...(row.val as object), source } } },
+        [], SessionLogOffset(session.seq), session.header, SessionLogOffset(0),
+      )).toThrow()
+    }
+  })
+})
 describe('title projection unit', () => {
   it('serves null before the first title event', async () => {
     const { ctx, session } = await harness(true)

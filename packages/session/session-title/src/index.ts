@@ -216,6 +216,17 @@ function titleSnapshotFromState(state: TitleProjection): SessionTitleSnapshot {
 
 const EMPTY_TITLE_INPUT: TitleInputState = { first: null, count: 0, lastSeq: null }
 
+const titleSeqSchema = zod.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).transform(SessionSeq)
+/** The latest `session/title` event as a checkpointed unit state, so reads need not scan the log. */
+const titleSnapshotStateSchema: ZodType<TitleProjection | null> = zod.object({
+  title: zod.string(),
+  messageSeqs: zod.array(titleSeqSchema),
+  source: zod.custom<TitleProjection['source']>(value =>
+    typeof value === 'object' && value !== null && typeof (value as { kind?: unknown }).kind === 'string'),
+  eventSeq: titleSeqSchema,
+  updatedAt: zod.number(),
+}).nullable()
+
 const sessionTitleUserMessageSchema: ZodType<SessionTitleUserMessage> = zod.object({
   seq: zod.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).transform(SessionSeq),
   text: zod.string(),
@@ -305,6 +316,7 @@ export class SessionTitleService extends Service {
   })
 
   private titleInputProjectionHandle!: ProjectionHandle<TitleInputState>
+  private titleSnapshotProjectionHandle!: ProjectionHandle<TitleProjection | null>
   private readonly config: ResolvedConfig
   private readonly ownerFiber: Fiber
   private registration: ProviderRegistration | undefined
@@ -368,6 +380,22 @@ export class SessionTitleService extends Service {
 
     await ctx.sessionProjections.register(titleProjectionDefinition)
 
+    this.titleSnapshotProjectionHandle = await ctx.sessionProjections.register<'titleSnapshot', TitleProjection | null>({
+      key: 'titleSnapshot',
+      stateVersion: 1,
+      stateSchema: titleSnapshotStateSchema,
+      init: () => null,
+      apply: (state, event) => event.type === 'session/title'
+        ? {
+          title: event.data.title,
+          messageSeqs: event.data.messageSeqs,
+          source: event.data.source,
+          eventSeq: event.seq,
+          updatedAt: event.time,
+        }
+        : state,
+    })
+
     this.titleInputProjectionHandle = await ctx.sessionProjections.register<'titleInput', TitleInputState>({
       key: 'titleInput',
       stateVersion: 3,
@@ -391,8 +419,8 @@ export class SessionTitleService extends Service {
    * @returns latest title snapshot, or `undefined` before eligible input.
    */
   get(session: Session): SessionTitleSnapshot | undefined {
-    // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-    return foldSessionTitle(session.snapshotEvents())
+    const state = this.titleSnapshotProjectionHandle.stateOf(session)
+    return state === null ? undefined : titleSnapshotFromState(state)
   }
 
   /**

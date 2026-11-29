@@ -269,6 +269,16 @@ interface RestoredSessionOptions {
   readonly inheritedEventCount: SessionLogOffset
   /** Aliasing state carried from the operation that produced the seed. */
   readonly eventState: SessionSeedEventState
+  /**
+   * Restore from a trailing window: `seed` holds the stored events from the window floor to the log end, and
+   * `inheritedEventCount` is 0. See {@link Session.fromWindow}.
+   */
+  readonly window?: {
+    /** State exported by `Session.resumeState` at a cut inside the window. */
+    readonly resume: SessionResumeState
+    /** Synchronous reader of the stored events below the window. */
+    readonly loadPrefix: () => SessionPrefix
+  }
 }
 ```
 
@@ -496,6 +506,21 @@ async listHeaders(options?: SessionPersistenceListOptions): Promise<readonly Ses
  * @returns the contiguous window, or `undefined` when the backend cannot serve one.
  */
 readWindow?(id: SessionId, request?: SessionWindowRequest): Promise<SessionWindow | undefined>
+
+/**
+ * Open the write handle of an unseeded current-format Session and read only its events from `fromSeq` to the log
+ * end, as a resume that already holds the state of the earlier events requires.
+ *
+ * Optional capability. An implementation returns `undefined`, holding no write claim, whenever only the complete
+ * `open` can serve the Session: a seeded header, an older format, a torn tail, a log that ends before `fromSeq`, or
+ * any read it cannot validate. The handle serves reads at or after `fromSeq` from the window and every append like a
+ * handle from `open`.
+ * @param id - the stored session to open.
+ * @param request - first sequence to read and an estimate of the log end.
+ * @param options - optional cancellation.
+ * @returns the handle, the window, and a synchronous reader of the earlier events, or `undefined`.
+ */
+openWindow?( id: SessionId, request: SessionWindowOpenRequest, options?: SessionPersistenceOpenOptions, ): Promise<SessionWindowOpen | undefined>
 ```
 
 Types: [SessionId](core.zh.md)

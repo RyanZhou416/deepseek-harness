@@ -142,6 +142,11 @@ export interface Config {
    * omission defaults to {@link DEFAULT_MAX_PARALLEL_TOOL_CALLS}.
    */
   maxParallelToolCalls: Volatile<number>
+  /**
+   * Stored events from which a resume loads only the trailing window its checkpoint names instead of the complete log.
+   * The window must also be at most half the log; smaller or other logs use the complete read. `0` disables it.
+   */
+  windowResumeMinEvents: number
   /** Agents created or resumed at plugin startup; a resumed agent records its configured route as the Session's model selection. */
   agents: (AgentOptions & {
     /** Stable config label used in logs and as the fresh combined-id prefix. */
@@ -3983,7 +3988,7 @@ export interface Config extends JsonlConfigOptions {
 ## `@deepseek-ai/dsh-session-projection-cache`
 
 - `inject`: `storageDomain` · `sessionProjections` · `sessions`
-- `source`: [`packages/session/session-projection-cache/src/index.ts:99`](../packages/session/session-projection-cache/src/index.ts)
+- `source`: [`packages/session/session-projection-cache/src/index.ts:119`](../packages/session/session-projection-cache/src/index.ts)
 
 ```ts config-catalog
 /**

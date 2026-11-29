@@ -581,6 +581,15 @@ export class Session {
   }
 
   /**
+   * Sequence of the first event held in memory: 0 unless a window restore has not loaded its earlier events. Reads
+   * from this sequence on never load them.
+   * @returns the first resident sequence.
+   */
+  get firstResidentSeq(): SessionLogOffset {
+    return this.base
+  }
+
+  /**
    * Export the state a later window restore needs, through the last committed event.
    * @returns a detached JSON-safe record.
    * @throws when the log is empty.

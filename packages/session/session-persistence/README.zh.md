@@ -53,6 +53,8 @@ await ctx.sessionPersistence.flush()                           // backend-wide d
 
 后端还可以提供可选的 `readWindow(id, { beforeSeq?, maxEvents?, signal? })` 能力。它返回一个 `SessionWindow`——存储的 header、其精确继承数量、一段连续的持久事件、最后一个被表示的 `cursor`，以及是否仍有更早事件——而无需实体化完整 Session。`beforeSeq` 让窗口在该 seq 之前结束（省略则读取最新窗口），`maxEvents` 在后端默认值与上限内约束结果。窗口是用于打开历史与向后分页的只读优化：后端校验所选记录及其连续 `seq`，而非完整日志的跨事件关系，因此恢复、写入与导出仍使用 `open` 加完整读取。后端如何服务窗口由其自身存储设计决定：随产品交付的 JSONL 后端在每个当前 generation 旁持久化可重建的解码索引，并只读取所选段来应答 `beforeSeq`；没有此类索引的后端则对该请求返回 `undefined`。没有该能力的后端省略它，无法建立已校验窗口的后端返回 `undefined`；两种情况下消费方都必须回退到完整读取路径，而不是把缺失的窗口当作空历史。
 
+可选的 `openWindow(id, { fromSeq, endHint }, options?)` 能力为非 seeded 的当前格式 Session 打开写句柄，同时只读取从 `fromSeq` 到日志末尾的事件。它返回句柄、该窗口以及读取更早事件的同步 `readPrefix()`；只要只有 `open` 能服务该 Session，它就返回 `undefined` 且不持有写声明。`fromSeq` 及之后的读取和所有追加与 `open` 得到的句柄行为相同。
+
 每一次日志读写都流经返回的 `SessionHandle`；不存在按 id 寻址的 append 或 load 方法。`handle.read(offset?, length?)` 返回 `{ eventState, events }`：外层 slice 属于调用方，`eventState` 则区分由调用方独占的 `detached` 事件图与可能同时位于后端缓存中的 `shared-frozen` 事件图。该状态由生成方确定，即使切片为空也会保留。两种状态都能直接接管而无需复制；需要可变事件的消费方必须先克隆事件。读取绝不包含撕裂尾部，同一句柄上的重复读取绝不会观察到比先前读取更旧的状态，写句柄也能读到自己成功的 append。`handle.append(events)` 追加一个连续批次，其第一个 `seq` 等于已存储 next-seq；完成时的持久化是尽力而为的——批次被接受、有序，并对同一后端实例上的读取可见，只有完成的 `flush` 才承诺它在崩溃后依然存在（交付的 JSONL 后端恰好会立即持久化每个批次）。`handle.flush()` 是持久性屏障，同时把空的已创建会话实体化，使其可被持久列出。`handle.close()` 幂等且不可取消：读句柄释放本地资源；写句柄完成待处理的持久化并释放写所有权。一旦某次 `append` 或 `flush` 完成，其后在同一后端实例上开始的读取——无论经由任何句柄，还是经由 `stat`/`list`——至少能观察到该前缀。
 
 ### 所有权与可见性

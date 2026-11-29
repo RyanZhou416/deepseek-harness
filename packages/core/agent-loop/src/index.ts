@@ -794,18 +794,24 @@ export class AgentLoop extends Service implements AgentFactory {
   ): Promise<{ stored: StoredSession; preparation: SessionPreparation } | undefined> {
     const cache = this.runtime.ctx.get('sessionProjectionCache')
     const minEvents = this.config.windowResumeMinEvents
-    const plan = minEvents === 0 || persistence.openWindow === undefined ? undefined : cache?.windowResume(id)
-    if (cache === undefined || plan === undefined) return undefined
+    const openWindow = persistence.openWindow?.bind(persistence)
+    const plan = minEvents === 0 || openWindow === undefined ? undefined : cache?.windowResume(id)
+    if (cache === undefined || plan === undefined || openWindow === undefined) return undefined
     const endHint = plan.resume.throughSeq + 1
     if (endHint < minEvents || plan.floor * 2 < endHint) return undefined
     const opened = await raceAbortCall(
-      () => persistence.openWindow!(id, { fromSeq: plan.floor, endHint }, { signal }),
+      () => openWindow(id, { fromSeq: plan.floor, endHint }, { signal }),
       signal,
       id,
       (abandoned) => { void abandoned?.handle.close() },
     )
     if (opened === undefined) return undefined
     let preparation: SessionPreparation | undefined
+    const declineWindow = async (): Promise<undefined> => {
+      preparation?.[Symbol.dispose]()
+      await opened.handle.close()
+      return undefined
+    }
     try {
       const { handle, window } = opened
       if (!plan.matches(handle.header, handle.inheritedEventCount)) return await declineWindow()
@@ -828,12 +834,6 @@ export class AgentLoop extends Service implements AgentFactory {
     } catch (error: unknown) {
       this.runtime.ctx.logger.warn(`agent "${id}": window resume declined, reading the complete log: ${errorChain(error)}`)
       return await declineWindow()
-    }
-
-    async function declineWindow(): Promise<undefined> {
-      preparation?.[Symbol.dispose]()
-      await opened!.handle.close()
-      return undefined
     }
   }
 
@@ -871,33 +871,33 @@ export class AgentLoop extends Service implements AgentFactory {
             stored = windowed.stored
             await this.appendUnstoredSuffix(stored, preparation.session)
           } else {
-          handle = await raceAbortCall(
-            () => persistence.open(id, 'write', { signal: fused }),
-            fused,
-            id,
-            (abandoned) => { void abandoned.close() },
-          )
-          // Semantic crash repair is the agent layer's job: persistence hands
-          // back the physically valid log; an interrupted final turn receives
-          // synthetic closers (missing tool errors, step/end, turn/end) that
-          // are appended through the same handle as an ordinary batch.
-          const coldRead = await handle.read(0, undefined, { signal: fused })
-          fused.throwIfAborted()
-          const persisted = coldRead.events
-          const closers = interruptedTurnClosers(persisted)
-          if (closers.length > 0) await handle.append(closers)
-          const seed = [...persisted, ...closers]
-          preparation = SessionPreparation.create(this.runtime.ctx.sessions.prepare(id, {
-            seed,
-            meta: structuredClone(handle.header),
-            inheritedEventCount: handle.inheritedEventCount,
-            eventState: coldRead.eventState,
-          }))
-          // Without checkpoint cells, the Agent's first projection read folds
-          // every unit over the whole log synchronously on the event loop.
-          this.runtime.ctx.get('sessionProjectionCache')?.hydratePrepared(preparation.session, seed)
-          stored = { handle, storedCount: persisted.length + closers.length }
-          await this.appendUnstoredSuffix(stored, preparation.session)
+            handle = await raceAbortCall(
+              () => persistence.open(id, 'write', { signal: fused }),
+              fused,
+              id,
+              (abandoned) => { void abandoned.close() },
+            )
+            // Semantic crash repair is the agent layer's job: persistence hands
+            // back the physically valid log; an interrupted final turn receives
+            // synthetic closers (missing tool errors, step/end, turn/end) that
+            // are appended through the same handle as an ordinary batch.
+            const coldRead = await handle.read(0, undefined, { signal: fused })
+            fused.throwIfAborted()
+            const persisted = coldRead.events
+            const closers = interruptedTurnClosers(persisted)
+            if (closers.length > 0) await handle.append(closers)
+            const seed = [...persisted, ...closers]
+            preparation = SessionPreparation.create(this.runtime.ctx.sessions.prepare(id, {
+              seed,
+              meta: structuredClone(handle.header),
+              inheritedEventCount: handle.inheritedEventCount,
+              eventState: coldRead.eventState,
+            }))
+            // Without checkpoint cells, the Agent's first projection read folds
+            // every unit over the whole log synchronously on the event loop.
+            this.runtime.ctx.get('sessionProjectionCache')?.hydratePrepared(preparation.session, seed)
+            stored = { handle, storedCount: persisted.length + closers.length }
+            await this.appendUnstoredSuffix(stored, preparation.session)
           }
         } finally {
           await unfollowOwner()

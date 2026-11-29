@@ -351,6 +351,8 @@ export class SessionProjectionCache extends Service {
    * because the logical observation may contain recovery events not yet durable.
    * @param session - exact unpublished Session retained by persistence.
    * @param events - exact logical event prefix represented by the observation.
+   * @param baseSeq - sequence of the first supplied event; a window restore folds from the stored rows and throws
+   *   when a live unit has no usable row.
    * @returns all projection values at the event cut.
    */
   hydratePrepared(

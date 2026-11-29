@@ -583,6 +583,20 @@ describe('Session file uploads', () => {
     expect(followup).not.toHaveBeenCalled()
   })
 
+  it('recovers acceptance from a pending inbox message admitted below a window restore without reading below it', async () => {
+    const { controller, agent, followup } = await uploadHarness()
+    const message = createUserMessage({ content: [{ type: 'text', text: 'accepted' }], source: USER_SOURCE })
+    const unidentified = createUserMessage({ content: [{ type: 'text', text: 'scheduled' }], source: { kind: 'user' } })
+    agent.session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [message] })
+    agent.session.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [unidentified] })
+    agent.inbox.append('next-turn', message)
+    agent.inbox.append('next-step', unidentified)
+    vi.spyOn(agent.session, 'firstResidentSeq', 'get').mockReturnValue(agent.session.seq)
+    const read = vi.spyOn(agent.session, 'snapshotEvents')
+    await expect(controller.prompt(promptRequest([{ type: 'text', text: 'retry' }]), USER_SOURCE)).resolves.toEqual({ accepted: true })
+    expect(followup).not.toHaveBeenCalled()
+    expect(read.mock.calls.every(([from]) => from === agent.session.seq)).toBe(true)
+  })
   it.each(['queue', 'steer'] as const)('accepts concurrent %s retries only once after asynchronous preparation', async (mode) => {
     const { ctx, controller, agent, followup } = await uploadHarness()
     const entered = Promise.withResolvers<undefined>()

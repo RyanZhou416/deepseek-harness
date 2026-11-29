@@ -35,6 +35,8 @@ kind: "package-reference"
 
 独立的 `Session.create()` 和 `Session.fromRestore()` 实例接受事件和插件记录，但不发送 `session/event`。`SessionStore` 通过 `prepare()` 或 `enter()` 接管实例；此后只有实例仍在 Store 中且同步 `session/created` 宣告已完成时才能写入。创建监听器只能读取，并能看到全部已有历史；独立实例进入 Store 时不会把已有历史重放为 `session/event`。宣告失败或移除后仍禁止写入。只有开始过 `session/created` 宣告的实例在移除时发出 `session/disposed`，宣告失败也不例外；进入 Store 但从未宣告的实例不发出这两个通知。
 
+`session.resumeState()` 在当前切点导出后续恢复所需的 JSON 记录：surface 折叠、当前生效的请求头与路由元数据，以及当前工具声明系列的起点。`Session.fromWindow()` 用该记录加上 `Session.resumeWindowFloor(state)` 及之后的存储事件恢复一个非 seeded 的 Session；记录中的 surface 直接导入，只折叠之后的窗口事件。这样的 Session 把更早的事件留在磁盘上：`complete` 为 false，`firstResidentSeq` 给出内存中的第一个事件。第一次读到其之前的 `eventAt()` 或 `snapshotEvents()` 会调用恢复时提供的同步前缀读取器，此后完整日志常驻内存，因此任何读取都返回与完整恢复相同的结果。`parseSessionResumeState()` 校验存储的记录。
+
 ```text
 const session = ctx.sessions.create(sessionId, { meta: { cwd: '/workspace' } })
 ctx.sessions.get(sessionId)      // the live session

@@ -129,7 +129,7 @@ export class SessionCommandController {
       throw new RemoteError('gateway/bad-request', 'invalid last-message edit', {})
     }
     const agent = await this.resolveAgent(request.sessionId)
-    if (this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
+    if (this.hasPromptRequest(agent, request.requestId)) return { accepted: true }
     const selection = agent.model.current()
     if (selection === undefined || !routeServed(this.ctx, selection.provider)) {
       throw new RemoteError('session/model-unavailable', 'select an available model before editing',
@@ -367,7 +367,7 @@ export class SessionCommandController {
    */
   async prompt(request: SessionPromptRequest, source: MessageSource): Promise<SessionPromptValue> {
     const agent = await this.resolveAgent(request.sessionId)
-    if (this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
+    if (this.hasPromptRequest(agent, request.requestId)) return { accepted: true }
     if (request.content.length === 0) {
       try {
         return await agent.runMaintenance(() => {
@@ -392,7 +392,7 @@ export class SessionCommandController {
     const hasImage = admission.content.some(part => part.type === 'image')
     const admit = async (): Promise<SessionPromptValue> => {
       try {
-        if (this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
+        if (this.hasPromptRequest(agent, request.requestId)) return { accepted: true }
         if (hasImage) {
           const current = agent.model.current()
           if (current !== undefined) {
@@ -407,7 +407,7 @@ export class SessionCommandController {
           }
         }
         const content = await this.ctx.attachments.admitPromptContent(admission.content)
-        if (this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
+        if (this.hasPromptRequest(agent, request.requestId)) return { accepted: true }
         const message: UserMessage = createUserMessage({ content, source })
         if (this.ctx.agents.get(agent.id) !== agent) {
           throw new RemoteError(
@@ -421,7 +421,7 @@ export class SessionCommandController {
         else agent.followup(message)
         binding.commit()
       } catch (error) {
-        if (this.hasPromptRequest(agent.session, request.requestId)) return { accepted: true }
+        if (this.hasPromptRequest(agent, request.requestId)) return { accepted: true }
         if (remoteErrorOf(error) !== undefined) throw error
         if (error instanceof AttachmentError) {
           throw new RemoteError('session/attachment-invalid', error.message, { reason: error.code })
@@ -433,12 +433,24 @@ export class SessionCommandController {
     return hasImage ? this.agents.serializeImageAdmission(agent, admit) : admit()
   }
 
-  /** Recover first input acceptance, including claimed or removed messages, from unseen log entries. */
-  private hasPromptRequest(session: Session, requestId: SessionRequestId): boolean {
+  /**
+   * Recover first input acceptance, including claimed or removed messages, from unseen log entries. A Session restored
+   * from a trailing window is scanned from its first resident event, and its still-pending inbox messages are checked
+   * too: a request accepted earlier than that was consumed before the compaction that set the window, so no client
+   * still retries it.
+   */
+  private hasPromptRequest(agent: Agent, requestId: SessionRequestId): boolean {
+    const session = agent.session
     let receipts = this.promptReceipts.get(session)
     if (receipts === undefined) {
-      receipts = { offset: SessionLogOffset(0), messages: new Set(), requests: new Set() }
+      receipts = { offset: session.firstResidentSeq, messages: new Set(), requests: new Set() }
       this.promptReceipts.set(session, receipts)
+      if (receipts.offset > 0) {
+        for (const message of [...agent.inbox.nextTurn, ...agent.inbox.nextStep]) {
+          const source = message.source
+          if ((source.kind === 'user' || source.kind === 'retry') && 'rpcId' in source) receipts.requests.add(source.rpcId)
+        }
+      }
     }
     if (receipts.offset !== session.seq) {
       // oxlint-disable-next-line typescript/no-deprecated -- Existing prompt retry history read, retained for acceptance recovery.

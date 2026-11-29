@@ -136,7 +136,9 @@ function cacheOf(ctx: Context, captured: Stored, overrides: {
     ctx.sessionProjections.hydrate(session, overrides.hydrateRows ?? rows, events, baseSeq))
   const windowResume = vi.fn(() => ({
     resume,
-    floor: SessionLogOffset(Math.min(Session.resumeWindowFloor(resume), ctx.sessionProjections.restoreFloor(rows) ?? Number.MAX_SAFE_INTEGER)),
+    floor: SessionLogOffset(Math.min(
+      Session.resumeWindowFloor(resume), ctx.sessionProjections.restoreFloor(rows) ?? Number.MAX_SAFE_INTEGER,
+    )),
     matches: (_header: SessionHeader, _inherited: SessionLogOffset) => overrides.matches ?? true,
   }))
   ctx.provide('sessionProjectionCache', { hydratePrepared, windowResume } as never)
@@ -220,10 +222,13 @@ describe('window resume', () => {
   it('reads the complete log when the window is more than half the log, has no turn start, or the backend declines', async () => {
     const captured = await stored()
     const early = { ...captured.resume, toolSeriesSeq: SessionSeq(1) }
-    const late = { ...captured.resume, toolSeriesSeq: SessionSeq(captured.resume.throughSeq), surface: { ...captured.resume.surface, nodes: [] } }
+    const late = {
+      ...captured.resume, toolSeriesSeq: SessionSeq(captured.resume.throughSeq), surface: { ...captured.resume.surface, nodes: [] },
+    }
     for (const resume of [early, late, { ...captured.resume, throughSeq: SessionSeq(captured.events.length + 50) }]) {
       const ctx = await mount(captured.root, 10)
-      cacheOf(ctx, captured, { resume, rows: Object.fromEntries(Object.entries(captured.rows).map(([key, row]) => [key, { ...row, seq: resume.throughSeq }])) })
+      const rows = Object.fromEntries(Object.entries(captured.rows).map(([key, row]) => [key, { ...row, seq: resume.throughSeq }]))
+      cacheOf(ctx, captured, { resume, rows })
       vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
       const handle = await ctx.agents.resume({ resumeSessionId: captured.id })
       expect(handle.agent.session.complete).toBe(true)
