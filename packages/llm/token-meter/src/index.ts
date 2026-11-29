@@ -7,6 +7,7 @@
 import { Context, Service } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-compaction-image-offload/projection'
 import z from '@deepseek-ai/schemastery'
+import { z as zod } from 'zod'
 import type { LlmImageRequestPricing, LlmRuntime, Message, TokenUsage } from '@deepseek-ai/dsh-llm'
 import { deepFreeze } from '@deepseek-ai/dsh-util-values'
 import type {
@@ -46,12 +47,37 @@ export type * from './types.ts'
 interface ReplayState {
   consumedEvents: SessionLogOffsetType
   surface: MeterSurfaceNode[]
-  header: { seq: SessionSeqType | null; value: EpochHeader } | undefined
-  anchorHeader: { seq: SessionSeqType | null; value: EpochHeader } | undefined
+  header: { seq: SessionSeqType; value: EpochHeader } | undefined
+  anchorHeader: { seq: SessionSeqType; value: EpochHeader } | undefined
   anchorNodes: readonly MeterSurfaceNode[]
   /** Preserve synchronous construction-time reads before registration completes. */
   pendingMeasurement: MeasurementState
 }
+
+/** Checkpoint extension that stores {@link ReplayState} prices, so a restore replays only later events. */
+const PRICE_EXTENSION = 'tokenMeter'
+const PRICE_EXTENSION_VERSION = 1
+
+const seqField = zod.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).transform(SessionSeq)
+const isPlainObject = (value: unknown): boolean => typeof value === 'object' && value !== null && !Array.isArray(value)
+const surfaceNodeSchema = zod.object({
+  seq: seqField,
+  heuristicTokens: zod.number(),
+  imageStructuralTokens: zod.number(),
+  fileStructuralTokens: zod.number(),
+  images: zod.array(zod.custom<MeterSurfaceNode['images'][number]>(isPlainObject)).readonly(),
+  files: zod.array(zod.custom<MeterSurfaceNode['files'][number]>(isPlainObject)).readonly(),
+}).strict()
+/**
+ * Stored prices at one checkpoint cut. Headers are stored by the sequence of their `request/header` event, and the
+ * pre-assistant view as a surface prefix length when it still is one.
+ */
+const storedPricesSchema = zod.object({
+  surface: zod.array(surfaceNodeSchema),
+  anchor: zod.union([zod.object({ prefix: zod.number().int().nonnegative() }).strict(), zod.object({ nodes: zod.array(surfaceNodeSchema) }).strict()]),
+  headerSeq: seqField.nullable(),
+  anchorHeaderSeq: seqField.nullable(),
+}).strict()
 
 /** Sum disjoint provider usage buckets without double-counting reasoning output. */
 function usageTokens(usage: TokenUsage): number {
@@ -106,6 +132,10 @@ export class TokenMeter extends Service {
     await ctx.sessionProjections.register(tokenUsageProjectionDefinition)
     this.contextPressureProjectionHandle = await ctx.sessionProjections.register(contextPressureProjectionDefinition)
     await ctx.sessionProjections.register(contextBreakdownProjectionDefinition)
+    ctx.effect(() => ctx.sessionProjections.registerCheckpointExtension(PRICE_EXTENSION, {
+      version: PRICE_EXTENSION_VERSION,
+      export: session => this._exportPrices(session),
+    }), 'tokenMeter.checkpointExtension')
 
     // Readers catch up independently, while eager observation bounds ordinary
     // read latency without creating state for sessions no consumer has read.
@@ -230,6 +260,8 @@ export class TokenMeter extends Service {
   /** Catch rebuildable prices up to the current durable tail. */
   private _sync(session: Session, useProjection = true): { prices: ReplayState; measurement: MeasurementState } {
     let state = this.states.get(session)
+    if (state === undefined && useProjection) state = this._seedPrices(session)
+    if (state !== undefined && !this.states.has(session)) this.states.set(session, state)
     if (state === undefined) {
       state = {
         consumedEvents: SessionLogOffset(0),
@@ -268,6 +300,54 @@ export class TokenMeter extends Service {
     }
     // An initialized registration supplies `projected`; earlier reads keep the same pure fold locally.
     return { prices: state, measurement: projected ?? state.pendingMeasurement }
+  }
+
+  /**
+   * Export the current prices for a checkpoint, referencing headers by the sequence of their event.
+   * @returns the stored form.
+   */
+  private _exportPrices(session: Session): zod.input<typeof storedPricesSchema> {
+    const { prices } = this._sync(session)
+    const prefix = prices.anchorNodes.length <= prices.surface.length
+      && prices.anchorNodes.every((node, index) => node === prices.surface[index])
+    return {
+      surface: prices.surface,
+      anchor: prefix ? { prefix: prices.anchorNodes.length } : { nodes: [...prices.anchorNodes] },
+      headerSeq: prices.header?.seq ?? null,
+      anchorHeaderSeq: prices.anchorHeader?.seq ?? null,
+    }
+  }
+
+  /**
+   * Seed prices from the checkpoint the Session was restored from, so only later events are replayed. Any value that
+   * fails validation, a cut outside the log, or a header reference that is not a `request/header` event seeds nothing.
+   * @returns the seeded state, or `undefined` to replay from the log start.
+   */
+  private _seedPrices(session: Session): ReplayState | undefined {
+    if (this.measurementProjectionHandle === undefined) return undefined
+    const stored = this.ctx.sessionProjections.checkpointExtensionOf(session, PRICE_EXTENSION)
+    if (stored === undefined || stored.seq < 0 || stored.seq >= session.seq) return undefined
+    const parsed = storedPricesSchema.safeParse(stored.value)
+    if (!parsed.success) return undefined
+    const { surface, anchor, headerSeq, anchorHeaderSeq } = parsed.data
+    const headerAt = (seq: SessionSeqType | null): ReplayState['header'] | null => {
+      if (seq === null) return undefined
+      // oxlint-disable-next-line typescript/no-deprecated -- One indexed read of a header the stored prices reference.
+      const event = session.eventAt(seq)
+      return event?.type === 'request/header' ? { seq, value: canonicalHeader(event.data.header) } : null
+    }
+    const header = headerAt(headerSeq)
+    const anchorHeader = headerAt(anchorHeaderSeq)
+    if (header === null || anchorHeader === null) return undefined
+    if ('prefix' in anchor && anchor.prefix > surface.length) return undefined
+    return {
+      consumedEvents: SessionLogOffset(stored.seq + 1),
+      surface,
+      header,
+      anchorHeader,
+      anchorNodes: 'prefix' in anchor ? surface.slice(0, anchor.prefix) : anchor.nodes,
+      pendingMeasurement: measurementProjectionDefinition.init(),
+    }
   }
 
   /** Update only discardable positional prices and the pre-assistant view. */

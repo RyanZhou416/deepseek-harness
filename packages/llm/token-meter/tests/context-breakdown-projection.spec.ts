@@ -490,7 +490,8 @@ describe('contextBreakdown session projection', () => {
       expect(restored.snapshot.values.contextBreakdown).toEqual({
         systemTokens: 8, toolsTokens: staleValue.toolsTokens, messageTokens: 9,
       })
-      expect(restored.checkpoint).toEqual(current)
+      const { '$ext:tokenMeter': _prices, ...unitRows } = current
+      expect(restored.checkpoint).toEqual(unitRows)
       expect(restored.checkpoint['contextBreakdown']?.ver).toBe(7)
     } finally {
       await ctx.fiber.dispose()

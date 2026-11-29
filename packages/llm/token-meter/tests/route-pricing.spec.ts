@@ -1,5 +1,5 @@
 import { imageOffloadProjection } from '@deepseek-ai/dsh-compaction-image-offload/projection'
-import { describe, expect, it, onTestFinished } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import {
   LlmRuntime, LlmAdapter, createMessage, createToolResultMessage, createUserMessage, projectFilesToText, type ToolCallId,
@@ -8,7 +8,7 @@ import type { GenerateOptions, LlmImageRequestPricing, Message, StreamChunk, Tok
 import type { AttachmentId } from '@deepseek-ai/dsh-attachment/types'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
-import { Session, type SessionId, canonicalHeader } from '@deepseek-ai/dsh-session'
+import { Session, type SessionId, SessionLogOffset, canonicalHeader } from '@deepseek-ai/dsh-session'
 import type { EpochHeader } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
@@ -297,5 +297,80 @@ describe('request projection pricing', () => {
     }))
     expect(measurement.nodes[0]!.tokens)
       .toBe(imageFree + VISUAL_TOKENS + estimateContent([{ type: 'text', text: HANDLE_TEXT }]))
+  })
+})
+
+describe('checkpointed prices', () => {
+  type CheckpointSource = Extract<UserMessage['source'], { readonly kind: 'compact-checkpoint' }>
+
+  /** Replace every surface node but the last with one summary, the way a compaction does. */
+  function compact(session: Session, label: string): void {
+    const nodes = session.surface.nodes
+    const source: CheckpointSource = { kind: 'compact-checkpoint', compactionId: label as CheckpointSource['compactionId'] }
+    session.append('user/message', createUserMessage({ content: [{ type: 'text', text: `summary ${label}` }], source }), {
+      surfaceOp: { op: 'replace', startSeq: nodes[0]!, endSeq: nodes.at(-2)! }, sourceEventSeqs: nodes.slice(0, -1),
+    })
+  }
+
+  /** Restore `source` from its events with the checkpoint taken at `cut`, and measure it cold. */
+  function restoredMeasure(ctx: Context, source: Session, rows: ReturnType<Context['sessionProjections']['checkpoint']>, cut: number) {
+    const events = source.snapshotEvents()
+    const restored = Session.fromRestore(source.id, events, source.header, SessionLogOffset(0), 'shared-frozen', [imageOffloadProjection])
+    ctx.sessionProjections.hydrate(restored, JSON.parse(JSON.stringify(rows)), events.slice(cut), SessionLogOffset(cut))
+    const read = vi.spyOn(restored, 'eventAt')
+    const measured = ctx.tokenMeter.measure(restored)
+    return { measured, reads: read.mock.calls.map(([seq]) => seq) }
+  }
+
+  it.each([
+    ['an anchor that is a surface prefix', false],
+    ['an anchor that a later replacement made a non-prefix', true],
+  ])('seeds from %s and measures like a complete replay, replaying only events after the cut', async (_, replaceAfterAnchor) => {
+    const { ctx, meter, session } = await harness(model => model === 'vision' ? fixedPricing : undefined)
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', imageMessage('first'), { surfaceOp: 'append' })
+    appendSuccessfulCall(session, header('vision'), { inputTokens: 5_000, outputTokens: 10 })
+    const offloaded = session.append('user/message', imageMessage('offloaded'), { surfaceOp: 'append' }).seq
+    session.append('image/offload', { targets: [{ seq: offloaded, imageIndexes: [0] }] })
+    session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'more' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+    if (replaceAfterAnchor) compact(session, 'after-anchor')
+    meter.measure(session)
+    const rows = ctx.sessionProjections.checkpoint(session)
+    const cut = session.seq
+    // Later events, including a header change and a replacement, replay onto the seeded prices.
+    session.append('user/message', imageMessage('later'), { surfaceOp: 'append' })
+    session.append('request/header', { header: header('text-only'), reason: 'change' })
+    compact(session, 'after-cut')
+    const expected = meter.measure(session)
+    const { measured, reads } = restoredMeasure(ctx, session, rows, cut)
+    expect(measured).toEqual({ ...expected, logRevision: expected.logRevision + 1 })
+    expect(reads.every(seq => seq >= cut - 8)).toBe(true)
+  })
+
+  it.each([
+    ['a missing row', (rows: Record<string, { ver: number; seq: number; val: unknown }>) => { delete rows['$ext:tokenMeter'] }],
+    ['an older row version', (rows: Record<string, { ver: number; seq: number; val: unknown }>) => { rows['$ext:tokenMeter']!.ver = 0 }],
+    ['a cut past the log end', (rows: Record<string, { ver: number; seq: number; val: unknown }>) => { rows['$ext:tokenMeter']!.seq = 10_000 }],
+    ['a malformed value', (rows: Record<string, { ver: number; seq: number; val: unknown }>) => { rows['$ext:tokenMeter']!.val = { surface: 'x' } }],
+    ['a header reference that is not a header', (rows: Record<string, { ver: number; seq: number; val: unknown }>) => {
+      (rows['$ext:tokenMeter']!.val as { headerSeq: number }).headerSeq = 1
+    }],
+    ['an anchor header reference that is not a header', (rows: Record<string, { ver: number; seq: number; val: unknown }>) => {
+      (rows['$ext:tokenMeter']!.val as { anchorHeaderSeq: number }).anchorHeaderSeq = 1
+    }],
+    ['an anchor prefix longer than the surface', (rows: Record<string, { ver: number; seq: number; val: unknown }>) => {
+      (rows['$ext:tokenMeter']!.val as { anchor: unknown }).anchor = { prefix: 99 }
+    }],
+  ])('replays from the log start after %s', async (_, corrupt) => {
+    const { ctx, meter, session } = await harness(() => undefined)
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', imageMessage('first'), { surfaceOp: 'append' })
+    appendSuccessfulCall(session, header('plain'), { inputTokens: 900, outputTokens: 10 })
+    const expected = meter.measure(session)
+    const rows = JSON.parse(JSON.stringify(ctx.sessionProjections.checkpoint(session))) as Record<string, { ver: number; seq: number; val: unknown }>
+    corrupt(rows)
+    const { measured, reads } = restoredMeasure(ctx, session, rows as never, session.seq)
+    expect(measured).toEqual({ ...expected, logRevision: expected.logRevision + 1 })
+    expect(reads).toContain(0)
   })
 })

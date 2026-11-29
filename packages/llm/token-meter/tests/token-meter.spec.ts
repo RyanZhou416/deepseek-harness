@@ -140,12 +140,13 @@ describe('TokenMeter configuration and registration', () => {
     const session = ctx.sessions.create()
     const rows = ctx.sessionProjections.checkpoint(session)
     expect(Object.keys(rows).sort())
-      .toEqual(['contextBreakdown', 'contextPressure', 'tokenMeasurement', 'tokenUsage'])
+      .toEqual(['$ext:tokenMeter', 'contextBreakdown', 'contextPressure', 'tokenMeasurement', 'tokenUsage'])
     await fiber.dispose()
     expect(ctx.get('tokenMeter')).toBeUndefined()
     session.append('turn/start', { turn: 1 })
-    // The released units keep their last rows and fold no event after the unload.
-    expect(ctx.sessionProjections.checkpoint(session)).toEqual(rows)
+    // The released units keep their last rows and fold no event after the unload; the price extension is gone.
+    const { '$ext:tokenMeter': _prices, ...unitRows } = rows
+    expect(ctx.sessionProjections.checkpoint(session)).toEqual(unitRows)
     expect(ctx.sessionProjections.checkpoint(ctx.sessions.create())).toEqual({})
     await ctx.fiber.dispose()
   })

@@ -36,7 +36,7 @@ function answer(session: Session) {
 }
 
 describe('measurement recovery facts', () => {
-  it('restores an open step from JSON and folds only the suffix; cold prices may read the prefix', async () => {
+  it('restores an open step from JSON and folds only the suffix; cold prices seed from the checkpoint', async () => {
     const ctx = await harness()
     const session = prefix()
     ctx.tokenMeter.measure(session)
@@ -54,7 +54,8 @@ describe('measurement recovery facts', () => {
     const read = vi.spyOn(restored, 'eventAt')
     onTestFinished(() => { read.mockRestore() })
     expect(ctx.tokenMeter.measure(restored)).toEqual({ ...expected, logRevision: restored.seq })
-    expect(read).toHaveBeenCalledWith(0)
+    // Prices replay only the events after the checkpoint cut; the one read is the referenced request header.
+    expect(read.mock.calls.every(([seq]) => seq >= cut - 3)).toBe(true)
     expect(apply.mock.calls.map(([, event]) => event.type)).toEqual(['session/end-seed'])
     read.mockClear()
     expect(ctx.tokenMeter.measure(restored)).toEqual({ ...expected, logRevision: restored.seq })

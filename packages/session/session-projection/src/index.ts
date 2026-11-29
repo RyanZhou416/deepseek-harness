@@ -231,6 +231,32 @@ export interface ProjectionCheckpointRow {
 /** Checkpoint rows keyed by projection key (one session's persisted cache value). */
 export type ProjectionCheckpoint = Record<string, ProjectionCheckpointRow>
 
+/** Prefix of the checkpoint rows that hold {@link CheckpointExtension} values instead of unit states. */
+const EXTENSION_ROW_PREFIX = '$ext:'
+
+/**
+ * State a plugin keeps outside the projection fold but stores with each checkpoint, so a restore can seed it at the
+ * checkpoint cut and fold only the later events itself.
+ */
+export interface CheckpointExtension {
+  /** Format of the exported value; rows written with another version are not served. */
+  readonly version: number
+  /**
+   * Export the plugin's state through the Session's last committed event.
+   * @param session - the Session being checkpointed.
+   * @returns a plain JSON value, or `undefined` to store no row.
+   */
+  export(session: Session): unknown
+}
+
+/** One stored {@link CheckpointExtension} value and the last event it includes. */
+export interface CheckpointExtensionState {
+  /** Last event the value includes. */
+  readonly seq: SessionSeqCursor
+  /** The exported value as stored; validate it before use. */
+  readonly value: unknown
+}
+
 /** Type-erased unit view the drive machinery works with (the registration contract already proved the typed form). */
 interface ErasedDefinition {
   key: string
@@ -306,6 +332,9 @@ function cursorBefore(offset: SessionLogOffset): SessionSeqCursor {
  */
 export class SessionProjectionRegistry extends Service {
   private readonly registrations = new Map<string, Registration>()
+  private readonly extensions = new Map<string, CheckpointExtension>()
+  /** Extension rows of the checkpoint each Session was hydrated from. */
+  private readonly hydratedExtensions = new WeakMap<Session, ProjectionCheckpoint>()
   /** Stable summary key set; dropped whenever the key table changes. */
   private summaryKeySet: ReadonlySet<Extract<keyof SessionProjectionMap, string>> | undefined
   /** Stable live key set; dropped whenever the key table changes. */
@@ -742,6 +771,19 @@ export class SessionProjectionRegistry extends Service {
    */
   checkpoint(session: Session): ProjectionCheckpoint {
     const rows: ProjectionCheckpoint = {}
+    for (const [key, extension] of this.extensions) {
+      let value: unknown
+      try {
+        value = extension.export(session)
+      } catch (error: unknown) {
+        // A failed export only drops its row: a later restore rebuilds that plugin state from the log.
+        this.ctx.logger.warn(`session projection: checkpoint extension "${key}" failed: ${String(error)}`)
+        continue
+      }
+      if (value !== undefined) {
+        rows[EXTENSION_ROW_PREFIX + key] = { ver: extension.version, seq: cursorBefore(session.seq), val: structuredClone(value) }
+      }
+    }
     for (const registration of this.registrations.values()) {
       const cell = registration.refs === 0
         ? registration.cells.get(session)
@@ -754,6 +796,34 @@ export class SessionProjectionRegistry extends Service {
       }
     }
     return rows
+  }
+
+  /**
+   * Store a plugin's state with every checkpoint of every Session.
+   * @param key - extension identity, unique among registered extensions.
+   * @param extension - exported format version and exporter.
+   * @returns the disposer that stops storing it.
+   * @throws when another extension uses `key`.
+   */
+  registerCheckpointExtension(key: string, extension: CheckpointExtension): () => void {
+    if (this.extensions.has(key)) throw new Error(`checkpoint extension "${key}" is already registered`)
+    this.extensions.set(key, extension)
+    return () => {
+      if (this.extensions.get(key) === extension) this.extensions.delete(key)
+    }
+  }
+
+  /**
+   * The value a registered extension stored in the checkpoint this Session was hydrated from.
+   * @param session - a Session prepared through {@link hydrate}.
+   * @param key - extension identity.
+   * @returns the stored value of the extension's current version, or `undefined`.
+   */
+  checkpointExtensionOf(session: Session, key: string): CheckpointExtensionState | undefined {
+    const extension = this.extensions.get(key)
+    const row = this.hydratedExtensions.get(session)?.[EXTENSION_ROW_PREFIX + key]
+    if (extension === undefined || row === undefined || row.ver !== extension.version) return undefined
+    return { seq: row.seq, value: row.val }
   }
 
   /**
@@ -913,6 +983,8 @@ export class SessionProjectionRegistry extends Service {
     events: readonly SessionEvent[],
     baseSeq: SessionLogOffset,
   ): ProjectionSnapshot {
+    const extensionRows = Object.entries(checkpoint).filter(([key]) => key.startsWith(EXTENSION_ROW_PREFIX))
+    if (extensionRows.length > 0) this.hydratedExtensions.set(session, Object.fromEntries(extensionRows))
     const endSeq: SessionSeqCursor = events.at(-1)?.seq ?? cursorBefore(baseSeq)
     let complete = true
     for (const registration of this.registrations.values()) {
