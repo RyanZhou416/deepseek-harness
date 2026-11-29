@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createDeveloperMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { deepFreeze } from '@deepseek-ai/dsh-util-values'
 import type { ContentBlock, MessageSource, ToolSchema } from '@deepseek-ai/dsh-llm'
-import { deriveEventMessage, Session, type SessionId, SessionLogOffset, SessionSeq } from '../src/index.ts'
+import { Context } from '@deepseek-ai/cordis'
+import SessionStore, { deriveEventMessage, parseSessionResumeState, Session, type SessionId, SessionLogOffset, SessionSeq } from '../src/index.ts'
 import type { SessionEvent, SessionMessageProjection, SessionResumeState } from '../src/index.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 
@@ -201,6 +202,56 @@ describe('Session window restore', () => {
     const complete = Session.fromRestore(session.id, events, session.header, SessionLogOffset(0), 'shared-frozen', projections)
     expect(windowed.complete).toBe(true)
     expect(observed(windowed)).toEqual(observed(complete))
+  })
+
+  it('accepts a stored resume state round trip and refuses malformed fields', () => {
+    const stored = JSON.parse(JSON.stringify(history().resumeState())) as Record<string, unknown>
+    expect(parseSessionResumeState(stored)).toEqual(stored)
+    const surface = stored.surface as Record<string, unknown>
+    const variants: unknown[] = [
+      null, [], { ...stored, version: 2 }, { ...stored, throughSeq: -1 }, { ...stored, extra: () => {} },
+      { ...stored, surface: null },
+      { ...stored, surface: { ...surface, nodes: 'x' } },
+      { ...stored, surface: { ...surface, nodes: [1.5] } },
+      { ...stored, surface: { ...surface, replaceGeneration: -1 } },
+      { ...stored, surface: { ...surface, contentGeneration: 'x' } },
+      { ...stored, surface: { ...surface, projectedMessages: {} } },
+      { ...stored, surface: { ...surface, projectedMessages: [[1]] } },
+      { ...stored, surface: { ...surface, projectedMessages: [[1, { role: 'user' }]] } },
+      { ...stored, surface: { ...surface, projectionTypes: 'x' } },
+      { ...stored, surface: { ...surface, projectionTypes: [1] } },
+      { ...stored, surface: { ...surface, throughSeq: 0 } },
+      { ...stored, surface: { ...surface, nodes: [Number(stored.throughSeq) + 1] } },
+      { ...stored, requestHeader: { tools: [] } },
+      { ...stored, requestContext: { provider: 'p' } },
+      { ...stored, toolSeriesSeq: Number(stored.throughSeq) + 1 },
+    ]
+    for (const variant of variants) expect(parseSessionResumeState(variant)).toBeUndefined()
+    const minimal = JSON.parse(JSON.stringify(Session.create(brandString<SessionId>('minimal'), [], undefined, undefined, projections)
+      .resumeState())) as Record<string, unknown>
+    expect(parseSessionResumeState(minimal)).toEqual(minimal)
+  })
+
+  it('prepares a store-owned Session from a window', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    const unregister = ctx.sessions.registerMessageProjection(projection)
+    try {
+      const source = history()
+      const resume = source.resumeState()
+      const events = source.snapshotEvents()
+      const floor = Session.resumeWindowFloor(resume)
+      const prepared = ctx.sessions.prepare(source.id, {
+        seed: [...events.slice(floor)], meta: source.header, inheritedEventCount: SessionLogOffset(0), eventState: 'shared-frozen',
+        window: { resume, loadPrefix: () => ({ events: events.slice(0, floor), eventState: 'shared-frozen' }) },
+      })
+      const complete = Session.fromRestore(source.id, events, source.header, SessionLogOffset(0), 'shared-frozen', projections)
+      expect(prepared.complete).toBe(false)
+      expect(observed(prepared)).toEqual(observed(complete))
+    } finally {
+      await unregister()
+      await ctx.fiber.dispose()
+    }
   })
 
   it('rejects windows that do not cover the resume state, seeded headers, empty logs, and short prefix reads', () => {

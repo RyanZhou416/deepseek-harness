@@ -14,9 +14,9 @@ import type { Scoped } from '@deepseek-ai/dsh-scope'
 import type { Message } from '@deepseek-ai/dsh-llm'
 import { SessionLogOffset, SessionSeq } from './types.ts'
 import type { TypertLookup } from '@deepseek-ai/dsh-typert-protocol'
-import type { CreateSessionOptions, EpochHeader, PluginRecord, PluginRecordMap, PluginRecordType, PrepareSessionOptions, RequestContext, SessionEvent, SessionEventInput, SessionEventMap, SessionEventType, SessionHeader, SessionId, SessionSeedEventState, SurfaceIntent, SurfaceEventType } from './types.ts'
+import type { CreateSessionOptions, EpochHeader, PluginRecord, PluginRecordMap, PluginRecordType, PrepareSessionOptions, SessionPrefix, SessionResumeState, RequestContext, SessionEvent, SessionEventInput, SessionEventMap, SessionEventType, SessionHeader, SessionId, SessionSeedEventState, SurfaceIntent, SurfaceEventType } from './types.ts'
 import { SurfaceManager, validateSessionEventData, validateSurfaceMetadata } from './surface.ts'
-import type { SessionSurface, SessionMessageProjection, SurfaceResumeState } from './surface.ts'
+import type { SessionSurface, SessionMessageProjection } from './surface.ts'
 import { foldRequestHeader } from './request-header.ts'
 import { ToolHistoryProjection } from './tool-history.ts'
 import {
@@ -34,6 +34,7 @@ export { buildForkSeed } from './fork.ts'
 export { SessionForkError } from './fork-error.ts'
 export type { SessionForkErrorCode } from './fork-error.ts'
 export * from './types.ts'
+export { parseSessionResumeState } from './resume-state.ts'
 export { SessionPreparation } from './preparation.ts'
 export type { SessionPreparationOptions } from './preparation.ts'
 export type { AssistantMessage, DeveloperMessage, SystemMessage, ToolResultMessage, UserMessage } from '@deepseek-ai/dsh-llm'
@@ -309,33 +310,6 @@ function acceptSeedEvent(source: SessionEvent, seq: number, mode: SessionSeedMod
     shareableSessionEvents.add(accepted)
   }
   return accepted
-}
-
-/**
- * State a live Session exports at one cut so a later restore can load only the trailing window of its log.
- * JSON-safe; written beside the Session's projection checkpoint.
- */
-export interface SessionResumeState {
-  /** Format of this record; a restore rejects any other value. */
-  readonly version: 1
-  /** Last event the state includes. */
-  readonly throughSeq: SessionSeq
-  /** Surface fold through {@link throughSeq}. */
-  readonly surface: SurfaceResumeState
-  /** Request header in force after {@link throughSeq}; absent before the first `request/header`. */
-  readonly requestHeader?: EpochHeader
-  /** Route metadata after {@link throughSeq}; absent before the first `request/context`. */
-  readonly requestContext?: RequestContext
-  /** Header starting the current tool declaration series; absent before the first `request/header`. */
-  readonly toolSeriesSeq?: SessionSeq
-}
-
-/** Events below a window restore's floor, read on demand. */
-export interface SessionPrefix {
-  /** Events from sequence 0 up to the window floor, exclusive. */
-  readonly events: readonly SessionEvent[]
-  /** Aliasing state carried from the read that produced them. */
-  readonly eventState: SessionSeedEventState
 }
 
 /** Construct and validate one live event from detached inputs. */
@@ -1123,14 +1097,11 @@ export class SessionStore extends Service {
       switch (eventState) {
         case 'detached':
         case 'shared-frozen': {
-          const session = Session.fromRestore(
-            sessionId,
-            options.seed,
-            options.meta,
-            options.inheritedEventCount,
-            eventState,
-            this.projections,
-          )
+          const session = options.window === undefined
+            ? Session.fromRestore(sessionId, options.seed, options.meta, options.inheritedEventCount, eventState, this.projections)
+            : Session.fromWindow(
+              sessionId, options.seed, options.meta, eventState, options.window.resume, options.window.loadPrefix, this.projections,
+            )
           attachments.set(session, null)
           return session
         }

@@ -19,12 +19,12 @@
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { isJsonValue, snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
-import { SessionLogOffset } from '@deepseek-ai/dsh-session'
+import { parseSessionResumeState, Session, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import type {
-  Session,
   SessionEvent,
   SessionHeader,
   SessionId,
+  SessionResumeState,
 } from '@deepseek-ai/dsh-session'
 import type {
   ProjectionCheckpoint,
@@ -79,6 +79,26 @@ export const DEFAULT_COMPACTION_START_DELAY_MS = 10_000
  * package's projection-map declaration.
  */
 const LIST_HINT_KEYS = ['title', 'sessionListMetadata'] as const
+
+/** Checkpoint row holding the live Session's {@link SessionResumeState}; no projection unit uses this key. */
+const RESUME_ROW = '$resume'
+/** Version of the {@link RESUME_ROW} record. */
+const RESUME_ROW_VERSION = 1
+
+/** A window restore that one stored record supports. */
+export interface WindowResumePlan {
+  /** State the live Session exported at its last checkpoint. */
+  readonly resume: SessionResumeState
+  /** Lowest sequence the restored window must contain. */
+  readonly floor: SessionLogOffset
+  /**
+   * Whether the opened log is the lifecycle this record was written for.
+   * @param header - header of the opened log.
+   * @param inheritedEventCount - inherited prefix length of the opened log.
+   * @returns true when the record's identity matches.
+   */
+  matches(header: SessionHeader, inheritedEventCount: SessionLogOffset): boolean
+}
 
 export { checkpointIdentity, checkpointRecord, checkpointRow, projectionCacheDomainSpec } from './spec.ts'
 export type { CheckpointIdentity, CheckpointRecord } from './spec.ts'
@@ -336,11 +356,16 @@ export class SessionProjectionCache extends Service {
   hydratePrepared(
     session: Session,
     events: readonly SessionEvent[],
+    baseSeq: SessionLogOffset = SessionLogOffset(0),
   ): ProjectionSnapshot {
     const record = this.recordFor(
       session.id,
       identityOf(session.header, session.inheritedEventCount),
     )
+    if (baseSeq > 0) {
+      // A window restore folds only its suffix, so it needs this record's rows; a missing or unusable row throws.
+      return this.ctx.sessionProjections.hydrate(session, record?.rows ?? {}, events, baseSeq)
+    }
     if (record === undefined) {
       return this.ctx.sessionProjections.hydrate(session, {}, events, SessionLogOffset(0))
     }
@@ -369,6 +394,8 @@ export class SessionProjectionCache extends Service {
    */
   async write(session: Session): Promise<void> {
     const rows = this.ctx.sessionProjections.checkpoint(session)
+    // Written at the same cut as the unit rows, so a later resume can load only the trailing window of the log.
+    if (session.seq > 0) rows[RESUME_ROW] = { ver: RESUME_ROW_VERSION, seq: SessionSeq(session.seq - 1), val: session.resumeState() }
     this.markClean(session)
     // Durability barrier: the checkpoint cut was taken above, so flushing
     // AFTER it guarantees every event inside the cut is durably logged
@@ -384,6 +411,28 @@ export class SessionProjectionCache extends Service {
       rows,
       'owned',
     )
+  }
+
+  /**
+   * Plan a window restore of one Session from its stored record: the resume state its live Session last wrote and the
+   * lowest sequence from which every registered unit and that state can be restored. No log is read.
+   * @param id - the Session to resume.
+   * @returns the plan, or `undefined` when the record has no usable resume row.
+   */
+  windowResume(id: SessionId): WindowResumePlan | undefined {
+    const record = this.requireTable().get(id)
+    const row = record?.rows[RESUME_ROW]
+    if (record === undefined || row === undefined || row.ver !== RESUME_ROW_VERSION) return undefined
+    const resume = parseSessionResumeState(row.val)
+    if (resume === undefined || resume.throughSeq !== row.seq) return undefined
+    const resumeFloor = Session.resumeWindowFloor(resume)
+    // The unit floor is one event below the lowest usable row, the anchor that lets restore detect a shrunk log.
+    const floor = Math.min(resumeFloor, this.ctx.sessionProjections.restoreFloor(record.rows) ?? resumeFloor)
+    return {
+      resume,
+      floor: SessionLogOffset(floor),
+      matches: (header, inheritedEventCount) => identityMatches(record.identity, identityOf(header, inheritedEventCount)),
+    }
   }
 
   /**

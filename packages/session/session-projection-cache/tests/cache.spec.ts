@@ -155,6 +155,8 @@ interface HarnessOptions {
   root?: string
   config?: { writeEveryEvents: number; writeIntervalMs: number }
   stateVersion?: number
+  /** Register no projection unit. */
+  noUnits?: boolean
 }
 
 const contexts: Context[] = []
@@ -172,7 +174,7 @@ async function harness(options: HarnessOptions = {}) {
   await ctx.plugin({ name: storageDomainName, inject: storageDomainInject, apply: storageDomainApply, Config: storageDomainConfig }, { backend: 'json' })
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
-  await ctx.sessionProjections.register(marksUnit(options.stateVersion))
+  if (options.noUnits !== true) await ctx.sessionProjections.register(marksUnit(options.stateVersion))
   const fiber = await ctx.plugin(SessionProjectionCache, options.config ?? { writeEveryEvents: 100, writeIntervalMs: 60_000 })
   return { ctx, root, fiber, cache: ctx.sessionProjectionCache }
 }
@@ -322,7 +324,80 @@ describe('SessionProjectionCache write policy', () => {
     expect(await storedRows(root, id)).toEqual({
       'cache-test/marks': { ver: 1, seq: end.seq, val: { marks: ['a'] } },
       'cache-test/secondary-marks': { ver: 1, seq: end.seq, val: { marks: ['a'] } },
+      '$resume': expect.objectContaining({ ver: 1 }),
     })
+  })
+
+  it('writes the live Session resume state and plans a window restore from it', async () => {
+    const { ctx } = await harness()
+    const id = brandString<SessionId>('window-plan')
+    const created = whenWritten(ctx, id)
+    const { session, owner } = await ownedSession(ctx, id)
+    await created
+    mark(session, ['before the series'])
+    session.append('request/header', { reason: 'initial', header: { config: { provider: 'test', model: 'test' } } })
+    mark(session, ['a'])
+    const ended = whenWritten(ctx, id)
+    const end = endTurn(session)
+    await ended
+    const plan = ctx.sessionProjectionCache.windowResume(id)
+    expect(plan?.floor).toBeGreaterThan(0)
+    expect(plan?.resume).toEqual(session.resumeState())
+    expect(plan?.resume.throughSeq).toBe(end.seq)
+    // Every unit row sits at the end cut, so the unit anchor is the end itself.
+    expect(plan?.floor).toBe(Math.min(Session.resumeWindowFloor(session.resumeState()), end.seq))
+    expect(plan?.matches(session.header, session.inheritedEventCount)).toBe(true)
+    expect(plan?.matches({ ...session.header, createdAt: session.header.createdAt + 1 }, session.inheritedEventCount)).toBe(false)
+    const events = session.snapshotEvents()
+    const floor = plan!.floor
+    const restored = Session.fromWindow(id, events.slice(floor), session.header, 'shared-frozen', plan!.resume,
+      () => ({ events: events.slice(0, floor), eventState: 'shared-frozen' }))
+    expect(ctx.sessionProjectionCache.hydratePrepared(restored, events.slice(floor), floor).values)
+      .toEqual(ctx.sessionProjectionCache.hydratePrepared(
+        Session.fromRestore(id, events, session.header, SessionLogOffset(0), 'shared-frozen'), events,
+      ).values)
+    const unknownId = brandString<SessionId>('unknown')
+    expect(() => ctx.sessionProjectionCache.hydratePrepared(
+      Session.fromRestore(unknownId, events, { ...session.header, id: unknownId }, SessionLogOffset(0), 'shared-frozen'),
+      events.slice(1), SessionLogOffset(1),
+    )).toThrow('re-read from seq 0')
+    await owner.dispose()
+  })
+
+  it('plans a window from the resume state alone when no projection unit is live', async () => {
+    const { ctx } = await harness({ noUnits: true })
+    const id = brandString<SessionId>('window-plan-no-units')
+    const created = whenWritten(ctx, id)
+    const { session, owner } = await ownedSession(ctx, id)
+    await created
+    session.append('request/header', { reason: 'initial', header: { config: { provider: 'test', model: 'test' } } })
+    const ended = whenWritten(ctx, id)
+    endTurn(session)
+    await ended
+    expect(ctx.sessionProjectionCache.windowResume(id)?.floor).toBe(Session.resumeWindowFloor(session.resumeState()))
+    await owner.dispose()
+  })
+
+  it('plans no window restore without a usable resume row', async () => {
+    const first = await harness()
+    const id = brandString<SessionId>('window-plan-refused')
+    expect(first.ctx.sessionProjectionCache.windowResume(id)).toBeUndefined()
+    const created = whenWritten(first.ctx, id)
+    const { session, owner } = await ownedSession(first.ctx, id)
+    await created
+    mark(session, ['a'])
+    const detached = whenWritten(first.ctx, id)
+    await owner.dispose()
+    await detached
+    const record = await storedRecord(first.root, id)
+    const row = record!.rows['$resume']!
+    const unitRows = Object.fromEntries(Object.entries(record!.rows).filter(([key]) => key !== '$resume'))
+    for (const resumeRow of [undefined, { ...row, ver: 2 }, { ...row, val: { version: 9 } }, { ...row, seq: SessionSeq(row.seq + 1) }]) {
+      const root = await mkdtemp(join(tmpdir(), 'dsh-projcache-'))
+      await seedRecord(root, id, resumeRow === undefined ? unitRows : { ...unitRows, '$resume': resumeRow }, record!.identity)
+      const { ctx } = await harness({ root })
+      expect(ctx.sessionProjectionCache.windowResume(id)).toBeUndefined()
+    }
   })
 
   it('keeps a released unit at the event it reached while later events advance the live units', async () => {
@@ -344,6 +419,7 @@ describe('SessionProjectionCache write policy', () => {
     expect(await storedRows(root, id)).toEqual({
       'cache-test/marks': { ver: 1, seq: later.seq, val: { marks: ['b'] } },
       'cache-test/secondary-marks': { ver: 1, seq: end.seq, val: { marks: ['a'] } },
+      '$resume': expect.objectContaining({ ver: 1 }),
     })
   })
 

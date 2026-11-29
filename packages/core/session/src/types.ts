@@ -16,6 +16,7 @@ import type {
 } from '@deepseek-ai/dsh-llm'
 import type { TypertResource } from '@deepseek-ai/dsh-typert-protocol'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import type { SurfaceResumeState } from './surface.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface UserMessageSource {
@@ -199,6 +200,43 @@ export interface RestoredSessionOptions {
   /** Exact number of fork-inherited leading events decoded from storage. */
   readonly inheritedEventCount: SessionLogOffset
   /** Aliasing state carried from the operation that produced the seed. */
+  readonly eventState: SessionSeedEventState
+  /**
+   * Restore from a trailing window: `seed` holds the stored events from the window floor to the log end, and
+   * `inheritedEventCount` is 0. See {@link Session.fromWindow}.
+   */
+  readonly window?: {
+    /** State exported by `Session.resumeState` at a cut inside the window. */
+    readonly resume: SessionResumeState
+    /** Synchronous reader of the stored events below the window. */
+    readonly loadPrefix: () => SessionPrefix
+  }
+}
+
+/**
+ * State a live Session exports at one cut so a later restore can load only the trailing window of its log.
+ * JSON-safe; written beside the Session's projection checkpoint.
+ */
+export interface SessionResumeState {
+  /** Format of this record; a restore rejects any other value. */
+  readonly version: 1
+  /** Last event the state includes. */
+  readonly throughSeq: SessionSeq
+  /** Surface fold through {@link throughSeq}. */
+  readonly surface: SurfaceResumeState
+  /** Request header in force after {@link throughSeq}; absent before the first `request/header`. */
+  readonly requestHeader?: EpochHeader
+  /** Route metadata after {@link throughSeq}; absent before the first `request/context`. */
+  readonly requestContext?: RequestContext
+  /** Header starting the current tool declaration series; absent before the first `request/header`. */
+  readonly toolSeriesSeq?: SessionSeq
+}
+
+/** Events below a window restore's floor, read on demand. */
+export interface SessionPrefix {
+  /** Events from sequence 0 up to the window floor, exclusive. */
+  readonly events: readonly SessionEvent[]
+  /** Aliasing state carried from the read that produced them. */
   readonly eventState: SessionSeedEventState
 }
 
