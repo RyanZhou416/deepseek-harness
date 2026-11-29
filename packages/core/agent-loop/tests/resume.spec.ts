@@ -1520,7 +1520,7 @@ describe('resume projection checkpoints', () => {
     })
     const hydratePrepared = vi.fn((session: Session, events: readonly SessionEvent[]) => ctx.sessionProjections.hydrate(
       session, { 'resume-test/folded': { ver: 1, seq: SessionSeq(1), val: 2 } }, events, SessionLogOffset(0)))
-    ctx.provide('sessionProjectionCache', { hydratePrepared } as never)
+    ctx.provide('sessionProjectionCache', { hydratePrepared, windowResume: () => undefined } as never)
 
     const handle = await ctx.agents.resume({ resumeSessionId: sessionId })
 

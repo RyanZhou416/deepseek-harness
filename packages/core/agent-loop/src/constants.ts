@@ -4,3 +4,6 @@
 
 /** Default maximum in-flight parallel-safe calls per agent step. */
 export const DEFAULT_MAX_PARALLEL_TOOL_CALLS = 10
+
+/** Default stored log length from which a resume may load only its checkpoint's trailing window. */
+export const DEFAULT_WINDOW_RESUME_MIN_EVENTS = 5000

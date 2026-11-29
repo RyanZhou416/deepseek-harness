@@ -34,7 +34,7 @@ import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persis
 import type { SessionHandle, SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import { ReactLoopAgent } from './agent.ts'
 import { inboxProjectionDefinition } from './inbox.ts'
-import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './constants.ts'
+import { DEFAULT_MAX_PARALLEL_TOOL_CALLS, DEFAULT_WINDOW_RESUME_MIN_EVENTS } from './constants.ts'
 import type {} from './runtime-context.ts'
 
 /** Fiber states that cannot own or serve a new lifecycle. */
@@ -199,7 +199,7 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-export { DEFAULT_MAX_PARALLEL_TOOL_CALLS }
+export { DEFAULT_MAX_PARALLEL_TOOL_CALLS, DEFAULT_WINDOW_RESUME_MIN_EVENTS }
 
 /**
  * One launcher-selected session identity for a configured agent. `resume`
@@ -255,6 +255,11 @@ export interface Config {
    * omission defaults to {@link DEFAULT_MAX_PARALLEL_TOOL_CALLS}.
    */
   maxParallelToolCalls: Volatile<number>
+  /**
+   * Stored events from which a resume loads only the trailing window its checkpoint names instead of the complete log.
+   * The window must also be at most half the log; smaller or other logs use the complete read. `0` disables it.
+   */
+  windowResumeMinEvents: number
   /** Agents created or resumed at plugin startup; a resumed agent records its configured route as the Session's model selection. */
   agents: (AgentOptions & {
     /** Stable config label used in logs and as the fresh combined-id prefix. */
@@ -291,8 +296,9 @@ export class AgentLoop extends Service implements AgentFactory {
   static inject = ['agents', 'sessions', 'llm', 'tools', 'systemPrompt', 'sessionProjections']
 
   /** Runtime schema for declarative agents. */
-  static Config: z<{ agents?: Config['agents']; maxParallelToolCalls?: number }, Config> = z.object({
+  static Config: z<{ agents?: Config['agents']; maxParallelToolCalls?: number; windowResumeMinEvents?: number }, Config> = z.object({
     maxParallelToolCalls: z.number().step(1).min(1).default(DEFAULT_MAX_PARALLEL_TOOL_CALLS).volatile(),
+    windowResumeMinEvents: z.natural().default(DEFAULT_WINDOW_RESUME_MIN_EVENTS),
     agents: z.array(z.object({
       id: z.string().required(),
       sessionId: z.string().min(1),
@@ -303,7 +309,7 @@ export class AgentLoop extends Service implements AgentFactory {
       cwd: z.string(),
       resumeSessionId: z.string(),
     })).default([]),
-  }) as z<{ agents?: Config['agents']; maxParallelToolCalls?: number }, Config>
+  }) as z<{ agents?: Config['agents']; maxParallelToolCalls?: number; windowResumeMinEvents?: number }, Config>
 
   /** Validated configuration owned by the agent-loop service. */
   readonly config: Config
@@ -319,6 +325,7 @@ export class AgentLoop extends Service implements AgentFactory {
     this.config = {
       agents: applyLauncherIdentities(config.agents, ctx.get(CONFIGURED_AGENT_IDENTITIES_KEY)),
       maxParallelToolCalls: config.maxParallelToolCalls,
+      windowResumeMinEvents: config.windowResumeMinEvents,
     }
     validateConfiguredAgents(this.config.agents)
     this.ownership = new FactoryOwnership(ctx.fiber)
@@ -772,6 +779,64 @@ export class AgentLoop extends Service implements AgentFactory {
     return this.resumeWith(ownerCtx, persistence, options)
   }
 
+  /**
+   * Restore a Session from the trailing window its projection checkpoint names, when the backend and the checkpoint
+   * support it. Every refusal releases what it opened; the caller then reads the complete log.
+   * @param id - Session to resume.
+   * @param persistence - the active backend.
+   * @param signal - cancellation of the resume.
+   * @returns the write handle, its stored cursor, and the prepared Session, or `undefined` for the complete read.
+   */
+  private async openWindowResume(
+    id: SessionId,
+    persistence: SessionPersistence,
+    signal: AbortSignal,
+  ): Promise<{ stored: StoredSession; preparation: SessionPreparation } | undefined> {
+    const cache = this.runtime.ctx.get('sessionProjectionCache')
+    const minEvents = this.config.windowResumeMinEvents
+    const plan = minEvents === 0 || persistence.openWindow === undefined ? undefined : cache?.windowResume(id)
+    if (cache === undefined || plan === undefined) return undefined
+    const endHint = plan.resume.throughSeq + 1
+    if (endHint < minEvents || plan.floor * 2 < endHint) return undefined
+    const opened = await raceAbortCall(
+      () => persistence.openWindow!(id, { fromSeq: plan.floor, endHint }, { signal }),
+      signal,
+      id,
+      (abandoned) => { void abandoned?.handle.close() },
+    )
+    if (opened === undefined) return undefined
+    let preparation: SessionPreparation | undefined
+    try {
+      const { handle, window } = opened
+      if (!plan.matches(handle.header, handle.inheritedEventCount)) return await declineWindow()
+      // Earlier turns were balanced by earlier resumes, so only the last turn can need closers.
+      const persisted = window.events
+      const lastTurn = persisted.findLastIndex(event => event.type === 'turn/start')
+      if (lastTurn === -1) return await declineWindow()
+      const closers = interruptedTurnClosers(persisted.slice(lastTurn))
+      if (closers.length > 0) await handle.append(closers)
+      const seed = [...persisted, ...closers]
+      preparation = SessionPreparation.create(this.runtime.ctx.sessions.prepare(id, {
+        seed,
+        meta: structuredClone(handle.header),
+        inheritedEventCount: SessionLogOffset(0),
+        eventState: window.eventState,
+        window: { resume: plan.resume, loadPrefix: opened.readPrefix },
+      }))
+      cache.hydratePrepared(preparation.session, seed, plan.floor)
+      return { stored: { handle, storedCount: plan.floor + seed.length }, preparation }
+    } catch (error: unknown) {
+      this.runtime.ctx.logger.warn(`agent "${id}": window resume declined, reading the complete log: ${errorChain(error)}`)
+      return await declineWindow()
+    }
+
+    async function declineWindow(): Promise<undefined> {
+      preparation?.[Symbol.dispose]()
+      await opened!.handle.close()
+      return undefined
+    }
+  }
+
   /** Resume through an explicit persistence handle used by the deferred config path. */
   private resumeWith(
     ownerCtx: Context,
@@ -799,6 +864,13 @@ export class AgentLoop extends Service implements AgentFactory {
         try {
           // Taking write ownership FIRST excludes a concurrent resume of the
           // same id (in this process, a live agent's handle holds the claim).
+          const windowed = await this.openWindowResume(id, persistence, fused)
+          if (windowed !== undefined) {
+            handle = windowed.stored.handle
+            preparation = windowed.preparation
+            stored = windowed.stored
+            await this.appendUnstoredSuffix(stored, preparation.session)
+          } else {
           handle = await raceAbortCall(
             () => persistence.open(id, 'write', { signal: fused }),
             fused,
@@ -826,6 +898,7 @@ export class AgentLoop extends Service implements AgentFactory {
           this.runtime.ctx.get('sessionProjectionCache')?.hydratePrepared(preparation.session, seed)
           stored = { handle, storedCount: persisted.length + closers.length }
           await this.appendUnstoredSuffix(stored, preparation.session)
+          }
         } finally {
           await unfollowOwner()
         }
