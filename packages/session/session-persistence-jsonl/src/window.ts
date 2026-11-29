@@ -92,12 +92,8 @@ export async function readJsonlTailWindow(
   return decodeRows(selected, headerValue, signal)
 }
 
-/** Decode selected rows with a decoder seeded at the first row's logical seq. */
-function decodeRows(
-  selected: SelectedRows,
-  headerValue: unknown,
-  signal: AbortSignal | undefined,
-): JsonlTailWindow | undefined {
+/** A decode context that collects every emitted event in order. */
+function collectingContext(): { events: SessionEvent[]; context: SessionFormatMigrationContext } {
   const events: SessionEvent[] = []
   const context: SessionFormatMigrationContext = {
     emitEvent(event: SessionFormatEvent) {
@@ -107,6 +103,67 @@ function decodeRows(
       for (const event of run.expand()) events.push(event as SessionEvent)
     },
   }
+  return { events, context }
+}
+
+/**
+ * Synchronously read the first `count` events of one current generation, validated row by row like a window. A torn
+ * final frame or line is ignored: only complete records before it are read.
+ * @param bytes - bytes of the generation, possibly longer than when the window was read.
+ * @param compression - configured physical encoding.
+ * @param headerValue - parsed physical header record of that generation.
+ * @param count - number of leading events to return.
+ * @returns exactly `count` events from sequence 0, or `undefined` when the bytes do not hold them.
+ */
+export function readJsonlPrefixSync(
+  bytes: Buffer,
+  compression: JsonlCompression,
+  headerValue: unknown,
+  count: number,
+): SessionEvent[] | undefined {
+  const { events, context } = collectingContext()
+  const decoder = releasedV4SessionFormatCodec.createDecoder(headerValue, 'strict', { eventCount: 0, partial: true })
+  const decodeLines = (plaintext: Buffer, from: number): boolean => {
+    let lineStart = from
+    while (events.length < count) {
+      const newline = plaintext.indexOf(0x0A, lineStart)
+      if (newline === -1) return false
+      const row: unknown = JSON.parse(plaintext.subarray(lineStart, newline).toString('utf8'))
+      assertV4RowAdmission(row, KNOWN_SESSION_EVENT_TYPES)
+      decoder.decodeRow(row, context)
+      lineStart = newline + 1
+    }
+    return true
+  }
+  try {
+    if (compression === 'zstd') {
+      const { frames } = scanZstdFrames(bytes)
+      let header = true
+      for (const plaintext of createZstdFrameDecoder().decode(bytes, frames)) {
+        if (header) {
+          header = false
+          continue
+        }
+        if (decodeLines(plaintext, 0)) break
+      }
+    } else {
+      const headerEnd = bytes.indexOf(0x0A)
+      if (headerEnd !== -1) decodeLines(bytes, headerEnd + 1)
+    }
+  } catch {
+    return undefined
+  }
+  if (events.length < count) return undefined
+  events.length = count
+  return events
+}
+/** Decode selected rows with a decoder seeded at the first row's logical seq. */
+function decodeRows(
+  selected: SelectedRows,
+  headerValue: unknown,
+  signal: AbortSignal | undefined,
+): JsonlTailWindow | undefined {
+  const { events, context } = collectingContext()
   try {
     const decoder = releasedV4SessionFormatCodec.createDecoder(headerValue, 'strict', {
       eventCount: selected.firstSeq,

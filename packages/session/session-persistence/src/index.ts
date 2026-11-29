@@ -8,7 +8,7 @@
 
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { SessionEvent, SessionHeader, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
-import type { SessionHandle, SessionAccess } from './handle.ts'
+import type { SessionHandle, SessionAccess, SessionHandleReadResult } from './handle.ts'
 import type { SessionLocation } from './errors.ts'
 import type { SessionPersistenceRevision } from './revision.ts'
 
@@ -331,6 +331,44 @@ export abstract class SessionPersistence extends Service {
    * @returns the contiguous window, or `undefined` when the backend cannot serve one.
    */
   readWindow?(id: SessionId, request?: SessionWindowRequest): Promise<SessionWindow | undefined>
+
+  /**
+   * Open the write handle of an unseeded current-format Session and read only its events from `fromSeq` to the log
+   * end, as a resume that already holds the state of the earlier events requires.
+   *
+   * Optional capability. An implementation returns `undefined`, holding no write claim, whenever only the complete
+   * `open` can serve the Session: a seeded header, an older format, a torn tail, a log that ends before `fromSeq`, or
+   * any read it cannot validate. The handle serves reads at or after `fromSeq` from the window and every append like a
+   * handle from `open`.
+   * @param id - the stored session to open.
+   * @param request - first sequence to read and an estimate of the log end.
+   * @param options - optional cancellation.
+   * @returns the handle, the window, and a synchronous reader of the earlier events, or `undefined`.
+   */
+  openWindow?(id: SessionId, request: SessionWindowOpenRequest, options?: SessionPersistenceOpenOptions): Promise<SessionWindowOpen | undefined>
 }
+
+/** First sequence and expected end of a {@link SessionPersistence.openWindow} read. */
+export interface SessionWindowOpenRequest {
+  /** First sequence the window must contain. */
+  readonly fromSeq: number
+  /** Expected sequence after the last stored event; a longer log costs one more read. */
+  readonly endHint: number
+}
+
+/** A write handle opened with only the trailing events read. */
+export interface SessionWindowOpen {
+  /** Write handle whose stored log starts before the window. */
+  readonly handle: SessionHandle
+  /** Stored events from the requested first sequence to the log end. */
+  readonly window: SessionHandleReadResult
+  /**
+   * Synchronously read the stored events below the window.
+   * @returns exactly the events from sequence 0 up to the window's first sequence.
+   * @throws when the stored bytes no longer hold them.
+   */
+  readonly readPrefix: () => SessionHandleReadResult
+}
+
 
 export default SessionPersistence

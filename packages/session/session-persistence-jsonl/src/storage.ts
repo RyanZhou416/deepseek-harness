@@ -75,6 +75,8 @@ export interface StorageHandleState {
   inheritedEventCount: SessionLogOffset
   /** The validated stored prefix from a write open, served to reads until the first append. */
   primed?: SessionHandleReadResult | undefined
+  /** Sequence of the first primed event; a window open primes only the trailing events. */
+  primedBase?: number | undefined
 }
 
 /**
@@ -133,8 +135,13 @@ export class JsonlSessionHandle implements SessionHandle {
     let result: SessionHandleReadResult
     const primed = this.state.primed
     if (primed !== undefined) {
-      if (this.access === 'write') {
+      if (this.access === 'write' && offset >= (this.state.primedBase ?? 0)) {
         result = this.readPrimed(primed, offset, length)
+      } else if (this.access === 'write') {
+        // A window open primed only the trailing events; earlier ones come from the stored log.
+        const currentPath = await this.storage.resolveCurrentLog(this.id, options?.signal)
+        if (currentPath === undefined) throw new SessionPersistenceNotFoundError(this.id)
+        result = await this.readCurrent(currentPath, offset, length, options?.signal)
       } else {
         const currentPath = await this.storage.resolveCurrentLog(this.id, options?.signal)
         if (currentPath === undefined) {
@@ -161,8 +168,9 @@ export class JsonlSessionHandle implements SessionHandle {
 
   /** Read one slice from the prepared historical prefix retained by this handle. */
   private readPrimed(source: SessionHandleReadResult, offset: number, length: number): SessionHandleReadResult {
-    this.observedLength = Math.max(this.observedLength, source.events.length)
-    return { eventState: source.eventState, events: source.events.slice(offset, offset + length) }
+    const base = this.state.primedBase ?? 0
+    this.observedLength = Math.max(this.observedLength, base + source.events.length)
+    return { eventState: source.eventState, events: source.events.slice(offset - base, offset - base + length) }
   }
 
   /** Read one current physical generation and enforce this handle's monotonic view. */

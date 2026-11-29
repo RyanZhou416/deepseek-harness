@@ -13,7 +13,7 @@ import {
   SessionFormatUnsupportedMigrationError,
   sessionFormatCatalog,
 } from '@deepseek-ai/dsh-session-format-catalog'
-import { readdirSync, type Dirent } from 'node:fs'
+import { readdirSync, readFileSync, type Dirent } from 'node:fs'
 import { open, mkdir, readdir, realpath, link, rm, stat, truncate } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
@@ -31,7 +31,7 @@ import {
   type SessionPersistenceListOptions, type SessionPersistenceOpenOptions,
   type SessionPersistenceHeader, type SessionPersistenceSnapshot, type SessionPersistenceStatOptions,
   type SessionPersistenceRevision as PersistenceRevision,
-  type SessionWindow, type SessionWindowRequest,
+  type SessionWindow, type SessionWindowOpen, type SessionWindowOpenRequest, type SessionWindowRequest,
 } from '@deepseek-ai/dsh-session-persistence'
 import { JsonlBackendTracker, JsonlSessionHandle, type PendingSession, type StorageHandleState } from './storage.ts'
 import { SessionCatalog, type SessionCatalogEntry } from './catalog.ts'
@@ -50,7 +50,7 @@ import {
 import { ensureDurableDirectoryWin32, publishNewFileWin32 } from './win32.ts'
 import { verifyCurrentGenerationInWorker } from './migration-verifier.ts'
 import { prepareCatalogFacts } from './catalog-migration.ts'
-import { readJsonlIndexedWindow, readJsonlTailWindow, windowEventLimit } from './window.ts'
+import { readJsonlIndexedWindow, readJsonlPrefixSync, readJsonlTailWindow, windowEventLimit } from './window.ts'
 import { WindowIndexMemo } from './window-index-memo.ts'
 import {
   JsonlGenerationSourceChangedError,
@@ -604,6 +604,95 @@ export class JsonlSessionPersistence extends SessionPersistence {
    * @param options - optional cancellation.
    * @returns the open handle.
    */
+  /** @inheritdoc */
+  override async openWindow(
+    id: SessionId,
+    request: SessionWindowOpenRequest,
+    options?: SessionPersistenceOpenOptions,
+  ): Promise<SessionWindowOpen | undefined> {
+    const signal = options?.signal
+    signal?.throwIfAborted()
+    const { fromSeq, endHint } = request
+    if (!Number.isSafeInteger(fromSeq) || fromSeq < 1 || !Number.isSafeInteger(endHint) || endHint <= fromSeq) return undefined
+    if (this.tracker.pendingOf(id) !== undefined) return undefined
+    this.tracker.claimWrite(id)
+    let lease: SessionWriteLease | undefined
+    let opened: SessionWindowOpen | undefined
+    try {
+      const resolved = await this.findLog(id, signal)
+      if (resolved === undefined) return undefined
+      if (resolved.sourcePath !== resolved.currentPath || resolved.sourceVersion !== SESSION_FORMAT_VERSION) return undefined
+      lease = await this.acquireLease(id, undefined, dirname(resolved.currentPath))
+      const path = resolved.currentPath
+      const headerLine = this.compression === 'zstd'
+        ? await this.readFirstZstdLine(path, signal)
+        : await this.readFirstLine(path, signal)
+      if (headerLine === undefined) return undefined
+      let headerValue: unknown
+      let meta: SessionHeader
+      try {
+        headerValue = JSON.parse(headerLine)
+        assertNoRetiredHeaderFields(headerValue)
+        const classified = sessionFormatCatalog.readHeader(headerValue)
+        if (classified.status !== 'current') return undefined
+        meta = this.currentHeader(classified.header)
+      } catch {
+        return undefined
+      }
+      await this.assertStoredIdentity(path, SESSION_FORMAT_VERSION, meta, id, signal)
+      if (meta.isSeeded) return undefined
+      const source = await readStableJsonlFile(path, signal)
+      // A longer log than the hint moves the window start; widen once per observed shortfall.
+      let maxEvents = endHint - fromSeq
+      let window: Awaited<ReturnType<typeof readJsonlTailWindow>>
+      for (let attempt = 0; ; attempt++) {
+        window = await readJsonlTailWindow(source.bytes, this.compression, headerValue, headerLine, maxEvents, signal)
+        const first = window?.events[0]?.seq
+        if (window === undefined || first === undefined || attempt === 3) return undefined
+        // A log that ends at or before the window start has nothing to serve from it.
+        if (first + window.events.length <= fromSeq) return undefined
+        if (first <= fromSeq) break
+        maxEvents += first - fromSeq
+      }
+      const events = window.events.slice(fromSeq - (window.events[0] as SessionEvent).seq)
+      const adopted = await adoptStoredEventsCooperatively(meta, events, this.locate(meta), signal)
+      const end = fromSeq + adopted.events.length
+      const handle = this.tracker.adopt(new JsonlSessionHandle(this, id, meta, 'write', {
+        cursor: end,
+        materialized: true,
+        inheritedEventCount: SessionLogOffset(0),
+        primed: adopted,
+        primedBase: fromSeq,
+      }, lease))
+      const compression = this.compression
+      opened = {
+        handle,
+        window: adopted,
+        readPrefix: () => {
+          const prefix = readJsonlPrefixSync(readFileSync(path), compression, headerValue, fromSeq)
+          if (prefix === undefined) throw new Error(`session "${id}": stored log no longer holds its first ${fromSeq} events (raw log: ${path})`)
+          assertStoredEventTypes(meta, prefix, this.locate(meta))
+          for (const [index, event] of prefix.entries()) {
+            const stored = adoptStoredEvent(meta, event)
+            freezeStoredEvent(stored)
+            prefix[index] = stored
+          }
+          return { eventState: 'shared-frozen', events: Object.freeze(prefix) }
+        },
+      }
+      return opened
+    } finally {
+      if (opened === undefined) {
+        // Only the complete open serves this Session; it claims the write again.
+        try {
+          await lease?.release()
+        } finally {
+          this.tracker.releaseClaim(id)
+        }
+      }
+    }
+  }
+
   async open(id: SessionId, access: SessionAccess, options?: SessionPersistenceOpenOptions): Promise<SessionHandle> {
     options?.signal?.throwIfAborted()
     if (access === 'read') await this.tracker.closeCompletion(id)
