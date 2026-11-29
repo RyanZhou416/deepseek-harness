@@ -814,6 +814,19 @@ export class SessionProjectionRegistry extends Service {
   }
 
   /**
+   * Whether a checkpoint holds a row of the current version for every registered extension, so a Session hydrated
+   * from it can seed all extension state instead of rebuilding it from the complete log.
+   * @param checkpoint - persisted rows for one Session.
+   * @returns true when no registered extension is missing.
+   */
+  coversCheckpointExtensions(checkpoint: ProjectionCheckpoint): boolean {
+    for (const [key, extension] of this.extensions) {
+      if (checkpoint[EXTENSION_ROW_PREFIX + key]?.ver !== extension.version) return false
+    }
+    return true
+  }
+
+  /**
    * The value a registered extension stored in the checkpoint this Session was hydrated from.
    * @param session - a Session prepared through {@link hydrate}.
    * @param key - extension identity.

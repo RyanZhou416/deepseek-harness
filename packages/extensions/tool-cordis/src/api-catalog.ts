@@ -3812,6 +3812,25 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'one row per registered key, plus one per released key with a cell for this Session.',
       },
       {
+        signature: 'registerCheckpointExtension(key: string, extension: CheckpointExtension): () => void',
+        description: 'Store a plugin\'s state with every checkpoint of every Session.',
+        parameters: [{ name: 'key', description: 'extension identity, unique among registered extensions.' }, { name: 'extension', description: 'exported format version and exporter.' }],
+        returns: 'the disposer that stops storing it.',
+        throws: ['when another extension uses `key`.'],
+      },
+      {
+        signature: 'coversCheckpointExtensions(checkpoint: ProjectionCheckpoint): boolean',
+        description: 'Whether a checkpoint holds a row of the current version for every registered extension, so a Session hydrated from it can seed all extension state instead of rebuilding it from the complete log.',
+        parameters: [{ name: 'checkpoint', description: 'persisted rows for one Session.' }],
+        returns: 'true when no registered extension is missing.',
+      },
+      {
+        signature: 'checkpointExtensionOf(session: Session, key: string): CheckpointExtensionState | undefined',
+        description: 'The value a registered extension stored in the checkpoint this Session was hydrated from.',
+        parameters: [{ name: 'session', description: 'a Session prepared through {@link hydrate}.' }, { name: 'key', description: 'extension identity.' }],
+        returns: 'the stored value of the extension\'s current version, or `undefined`.',
+      },
+      {
         signature: 'restoreFloor(checkpoint: ProjectionCheckpoint): SessionLogOffset | undefined',
         description: 'The stored seq a restore tail read over `checkpoint` must start at: one event BELOW the lowest usable watermark (a row is usable when its `ver` matches the live unit\'s `stateVersion`; an absent or mismatched row pulls the floor to `0` — that key must refold the full log). The one-below anchor is load-bearing: the tail then proves how far the stored log still extends, so restore can detect a log that shrank below a row\'s watermark (crash-repair truncation) instead of serving the stale row as current — an empty tail read from the anchor yields an end below every watermark and the restore rejects for a full re-read.',
         parameters: [{ name: 'checkpoint', description: 'persisted rows for one session (possibly stale or empty).' }],
@@ -6997,6 +7016,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ChangeResult',
     declaration: 'export interface ChangeResult {\n    changed: boolean;\n    application: \'applied\' | \'restart-required\' | \'overridden\' | \'failed\' | \'cancelled\';\n    restartReason?: RestartReason;\n    stage: \'install\' | \'enable\' | \'remove\';\n    target: string;\n    enabled?: boolean;\n    error?: ManagementError;\n    warnings?: string[];\n    packageResult?: PackageResult;\n    bundle?: string;\n    version?: string;\n    pendingBuilds?: string[];\n    approvedBuilds?: string[];\n    registries?: Registry[];\n    failedAt?: \'registry\' | \'spec-host\';\n}',
+  },
+  {
+    name: 'CheckpointExtension',
+    declaration: 'export interface CheckpointExtension {\n    readonly version: number;\n    export(session: Session): unknown;\n}',
+  },
+  {
+    name: 'CheckpointExtensionState',
+    declaration: 'export interface CheckpointExtensionState {\n    readonly seq: SessionSeqCursor;\n    readonly value: unknown;\n}',
   },
   {
     name: 'ChecksRollup',

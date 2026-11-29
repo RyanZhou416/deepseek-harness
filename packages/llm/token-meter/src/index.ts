@@ -74,7 +74,10 @@ const surfaceNodeSchema = zod.object({
  */
 const storedPricesSchema = zod.object({
   surface: zod.array(surfaceNodeSchema),
-  anchor: zod.union([zod.object({ prefix: zod.number().int().nonnegative() }).strict(), zod.object({ nodes: zod.array(surfaceNodeSchema) }).strict()]),
+  anchor: zod.union([
+    zod.object({ prefix: zod.number().int().nonnegative() }).strict(),
+    zod.object({ nodes: zod.array(surfaceNodeSchema) }).strict(),
+  ]),
   headerSeq: seqField.nullable(),
   anchorHeaderSeq: seqField.nullable(),
 }).strict()
@@ -332,7 +335,7 @@ export class TokenMeter extends Service {
     const { surface, anchor, headerSeq, anchorHeaderSeq } = parsed.data
     const headerAt = (seq: SessionSeqType | null): ReplayState['header'] | null => {
       if (seq === null) return undefined
-      // oxlint-disable-next-line typescript/no-deprecated -- One indexed read of a header the stored prices reference.
+      // One indexed read of a header the stored prices reference.
       const event = session.eventAt(seq)
       return event?.type === 'request/header' ? { seq, value: canonicalHeader(event.data.header) } : null
     }

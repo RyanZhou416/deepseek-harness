@@ -378,6 +378,22 @@ describe('SessionProjectionCache write policy', () => {
     await owner.dispose()
   })
 
+  it('plans no window restore while a registered checkpoint extension has no row', async () => {
+    const { ctx } = await harness()
+    const id = brandString<SessionId>('window-plan-extension')
+    const created = whenWritten(ctx, id)
+    const { session, owner } = await ownedSession(ctx, id)
+    await created
+    session.append('request/header', { reason: 'initial', header: { config: { provider: 'test', model: 'test' } } })
+    const ended = whenWritten(ctx, id)
+    endTurn(session)
+    await ended
+    expect(ctx.sessionProjectionCache.windowResume(id)).toBeDefined()
+    const unregister = ctx.sessionProjections.registerCheckpointExtension('later-plugin', { version: 1, export: () => 1 })
+    expect(ctx.sessionProjectionCache.windowResume(id)).toBeUndefined()
+    unregister()
+    await owner.dispose()
+  })
   it('plans no window restore without a usable resume row', async () => {
     const first = await harness()
     const id = brandString<SessionId>('window-plan-refused')

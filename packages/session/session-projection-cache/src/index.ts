@@ -427,6 +427,8 @@ export class SessionProjectionCache extends Service {
     if (record === undefined || row === undefined || row.ver !== RESUME_ROW_VERSION) return undefined
     const resume = parseSessionResumeState(row.val)
     if (resume === undefined || resume.throughSeq !== row.seq) return undefined
+    // A plugin rebuilding its state from the complete log would load all of it again.
+    if (!this.ctx.sessionProjections.coversCheckpointExtensions(record.rows)) return undefined
     const resumeFloor = Session.resumeWindowFloor(resume)
     // The unit floor is one event below the lowest usable row, the anchor that lets restore detect a shrunk log.
     const floor = Math.min(resumeFloor, this.ctx.sessionProjections.restoreFloor(record.rows) ?? resumeFloor)

@@ -367,7 +367,8 @@ describe('checkpointed prices', () => {
     session.append('user/message', imageMessage('first'), { surfaceOp: 'append' })
     appendSuccessfulCall(session, header('plain'), { inputTokens: 900, outputTokens: 10 })
     const expected = meter.measure(session)
-    const rows = JSON.parse(JSON.stringify(ctx.sessionProjections.checkpoint(session))) as Record<string, { ver: number; seq: number; val: unknown }>
+    type Rows = Record<string, { ver: number; seq: number; val: unknown }>
+    const rows = JSON.parse(JSON.stringify(ctx.sessionProjections.checkpoint(session))) as Rows
     corrupt(rows)
     const { measured, reads } = restoredMeasure(ctx, session, rows as never, session.seq)
     expect(measured).toEqual({ ...expected, logRevision: expected.logRevision + 1 })

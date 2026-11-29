@@ -858,6 +858,11 @@ describe('SessionProjectionRegistry drive', () => {
     expect(() => ctx.sessionProjections.registerCheckpointExtension('meter', { version: 9, export: () => 0 })).toThrow('already registered')
     const rows = ctx.sessionProjections.checkpoint(session)
     expect(rows['$ext:meter']).toEqual({ ver: 2, seq: session.seq - 1, val: exported })
+    expect(ctx.sessionProjections.coversCheckpointExtensions(rows)).toBe(false)
+    const meterRow = rows['$ext:meter']!
+    const covered = { ...rows, '$ext:quiet': { ...meterRow, ver: 1 }, '$ext:broken': { ...meterRow, ver: 1 } }
+    expect(ctx.sessionProjections.coversCheckpointExtensions(covered)).toBe(true)
+    expect(ctx.sessionProjections.coversCheckpointExtensions({ ...covered, '$ext:meter': { ...rows['$ext:meter']!, ver: 1 } })).toBe(false)
     expect(rows['$ext:meter']?.val).not.toBe(exported)
     expect('$ext:quiet' in rows || '$ext:broken' in rows).toBe(false)
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('"broken" failed'))
