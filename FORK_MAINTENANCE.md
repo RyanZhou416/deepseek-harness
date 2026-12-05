@@ -2216,6 +2216,29 @@ Client state follows the Host through four paths, and `scripts/verify-client-syn
 **Preservation rule.** Keep `verify-client-sync` in the hygiene gates; add an allowlist entry only with the reason the value cannot go stale.
 
 **Focused verification.** `node_modules/.bin/tsx scripts/verify-client-sync.ts`, `node_modules/.bin/vitest run scripts/verify-client-sync.spec.ts packages/api/gateway/tests/gateway.host.spec.ts -t loader`.
+### Media loads recover without reloading the page
+
+Attachment images and the native-open controls used to depend on the page staying healthy: the open-in-app catalog and desktop answer were read once per page and a failed read was cached as "no apps"/"no desktop", while an attachment read that rejected left the image in its error face until the user clicked it or reloaded. Both failures persisted for the page lifetime although a reload fixed them.
+
+- `ui-open-in-app`: `OpenInAppController` and `OpenInAppPathController` keep a failed read retryable (the next control or menu that needs the answer retries it), re-read both answers on `connection/reset`, and ignore a superseded answer; only a successful answer is cached. The desktop answer no longer turns a transport failure into "no desktop".
+- `ui-conversation` `HistoricalImageCache`: a read is retried with backoff for the transient wire failures (`gateway/service-unavailable`, `gateway/invocation-unavailable`, `gateway/internal`, `session/attachment-invalid` reason `ATTACHMENT_READ_FAILED`, and thrown transport errors), never for a permanent one (`ATTACHMENT_NOT_FOUND`, `ATTACHMENT_CORRUPT`, other reasons); at most three attachment reads run at once; the decoded `Uint8Array` is used without a second copy.
+- `ui-attachment` `MessageImage`: every failed face is a real retry control (refresh icon plus the existing "click to retry" label) whose tooltip names the wire failure, and the failure is logged with the attachment id; the client `Session.readAttachment` decodes base64 in one pass.
+- `session-controller` logs the cause of an unexpected attachment-read failure instead of collapsing it into a generic `gateway/internal` with no Host-side trace.
+
+**Preservation rule.** Keep the transient/permanent split (a permanent reason must not retry), the bounded concurrency, the reset re-read of both open-in-app answers, and the retry control's tooltip; keep the open-in-app availability read retryable rather than cached-empty, and keep the attachment-read log line.
+
+**Focused verification.** `node_modules/.bin/vitest run packages/client/ui-conversation/tests/historical-images.client.spec.ts packages/client/ui-attachment/tests/message-image.client.spec.tsx packages/client/ui-open-in-app/tests/controller.client.spec.ts packages/client/ui-open-in-app/tests/open-path.client.spec.ts packages/client/ui-open-in-app/tests/browser-plugin.client.spec.ts`, plus `tsx scripts/verify-client-sync.ts`.
+### Token-meter checkpoint rows are self-validating and rebuildable
+
+The token-meter price cache rides the projection checkpoint as the `tokenMeter` extension row. A row stamped with the Session cut but holding a surface that missed a synthetic closer (the interrupted-tool-result events a resume appends) poisoned every later checkpoint: the restore seeded the meter from the row, only folded later events, and compaction failed with `token-meter surface does not match the current session surface`. The `$resume` row could be correct while the extension row was stale, and rows from older builds carried the omission forward.
+
+- The extension declares `validate(session, value)`; `checkpoint()` omits a row whose value disagrees with the Session surface and logs it, so a stale value costs a rebuild instead of being trusted by the next restore.
+- `PRICE_EXTENSION_VERSION` is 2: rows from the previous format are not served, so one resume after the upgrade reads the complete log once and rebuilds.
+- `ctx.tokenMeter.remeasure(session)` discards the seed and replays the complete log; `compaction-basic` calls it once when a selection disagrees with the Session surface, retries the range, and on a second disagreement logs and skips that pass instead of ending the turn.
+
+**Preservation rule.** Keep the write-side validator and its omission path, keep the extension version bump when the fold changes, and never make a turn fail on a derived token-meter row: a disagreement rebuilds from the log (one replay) and a persistent one skips the pass with a visible error.
+
+**Focused verification.** `node_modules/.bin/vitest run packages/session/session-projection/tests packages/llm/token-meter/tests packages/compaction/compaction-basic/tests packages/session/session-projection-cache/tests`, plus `node_modules/.bin/tsx scripts/gen-cordis-catalog.ts --check`.
 ### On-demand Session resume (window restore)
 
 Resuming a stored Session read, validated, and replayed its complete log (127 MB zstd / 329 MB plain: 4.3 s before the first prompt was accepted), although the model-visible surface started 1.6% from the end. The fork adds the pieces for restoring from a trailing window:
@@ -2229,7 +2252,7 @@ Resuming a stored Session read, validated, and replayed its complete log (127 MB
 
 Verified offline on 28 real Sessions (read-only copies): 46 window restores equal to complete restores in derived messages, surface, request header, route, and tool history, with no read below the window.
 
-**Preservation rule.** Keep `fromWindow` equivalent to `fromRestore`. A new reader of history on the resume or first-turn path must stay inside the window (checkpointed projection or checkpoint extension); otherwise it loads the complete log synchronously.
+**Preservation rule.** Keep `fromWindow` equivalent to `fromRestore`. A new reader of history on the resume or first-turn path must stay inside the window (checkpointed projection or checkpoint extension); otherwise it loads the complete log synchronously. Keep the contradiction guard on both sides of the checkpoint: `fromWindow` refuses a resume state whose window carries an unshadowed surface event the state omits, and a live checkpoint audits its own `$resume` row and omits it when it disagrees, so a corrupt row costs one complete read and never changes the derived history.
 
 **Focused verification.** `node_modules/.bin/vitest run packages/core/session/tests/window-restore.spec.ts packages/session/session-persistence-jsonl/tests/window-open.spec.ts packages/core/agent-loop/tests/window-resume.spec.ts packages/session/session-projection-cache packages/session/session-projection packages/llm/token-meter`.
 ### Remote streams reopen through a restarting Host Service
