@@ -3716,7 +3716,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
       {
         signature: 'async write(session: Session): Promise<void>',
-        description: 'Durably checkpoint one live session NOW (all mandatory points call this; tests and carriers may too). The registry cut is snapshotted at this boundary (states are live references), then the session\'s record is replaced on the domain\'s write chain. NOT fail-soft — callers on the fail-soft paths contain it.',
+        description: 'Durably checkpoint one live session NOW (all mandatory points call this; tests and carriers may too). The registry cut is snapshotted at this boundary (states are live references), then the session\'s record is replaced on the domain\'s write chain. The resume row is audited against the events it covers first: a state that contradicts the log is left out, so the next resume reads the complete log instead of trusting it. NOT fail-soft — callers on the fail-soft paths contain it.',
         parameters: [{ name: 'session', description: 'the live session to checkpoint.' }],
         returns: 'resolution after durability and event emission.',
       },
@@ -4937,6 +4937,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Measure current request pressure and surface through the durable tail.\n\nThe effective envelope\'s routed provider/model selects the request-image pricing every node is priced under: a route whose adapter declares image pricing charges each retained image its visual tokens plus its model-visible text, while other routes keep the fixed heuristic. Provider usage is reused only when the latest successful call\'s canonical request envelope matches `requestHeader` and its total is no lower than that call\'s full route-priced anchor; otherwise the complete envelope and surface are repriced. The anchor includes all surface nodes immediately before the assistant message, including inputs admitted after step/start.\n\n`requestHeader` replaces the latest logged envelope for pressure and node pricing; the node set always describes the current session surface. Every call clones those positional nodes, so measurement is O(surface).',
         parameters: [{ name: 'session', description: 'session to replay through its current durable tail.' }, { name: 'requestHeader', description: 'optional effective request envelope replacing the latest logged header.' }],
         returns: 'a detached deeply immutable pressure and surface measurement.',
+      },
+      {
+        signature: 'remeasure(session: Session, requestHeader?: EpochHeader): TokenMeasurement',
+        description: 'Measure after discarding the checkpoint seed and replaying the complete log.\n\nA persisted price row that disagrees with the log is a stale cache, never history: rebuilding it costs one replay and must not fail a consumer such as compaction. A Session restored from a window materializes its prefix here.',
+        parameters: [{ name: 'session', description: 'session to replay from its first event.' }, { name: 'requestHeader', description: 'optional effective request envelope replacing the latest logged header.' }],
+        returns: 'the replayed pressure and surface measurement.',
       },
       {
         signature: 'estimateMessage(message: Message): number',
@@ -7019,7 +7025,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'CheckpointExtension',
-    declaration: 'export interface CheckpointExtension {\n    readonly version: number;\n    export(session: Session): unknown;\n}',
+    declaration: 'export interface CheckpointExtension {\n    readonly version: number;\n    export(session: Session): unknown;\n    readonly validate?: (session: Session, value: unknown) => boolean;\n}',
   },
   {
     name: 'CheckpointExtensionState',
