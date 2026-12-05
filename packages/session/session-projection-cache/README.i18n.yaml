@@ -21,20 +21,20 @@
   en: 96aa72949587ad79
   zh: 8e8727d59d3768c1
 /deepseek-ai-dsh-session-projection-cache/use-this-package/minimal-configuration:
-  en: 6e05952fe37f9b7a
-  zh: 16d86cf4b2df3682
+  en: 085823f711587d2e
+  zh: 300fd3f277eca296
 /deepseek-ai-dsh-session-projection-cache/use-this-package/how-checkpoints-are-written:
   en: bae62224d0008bc0
   zh: 0daf92dab3314913
 /deepseek-ai-dsh-session-projection-cache/use-this-package/bounding-retained-bytes:
-  en: bc4753965e0ca549
-  zh: 77032c8eb3778b9f
+  en: 730177b71e6cd5d5
+  zh: 7b6c7219d55547c0
 /deepseek-ai-dsh-session-projection-cache/use-this-package/reading-cached-values:
-  en: 71902ce0e3a214da
-  zh: 616cbafd24d952a6
+  en: 89019ed0e36d71f3
+  zh: 86b564dc20929463
 /deepseek-ai-dsh-session-projection-cache/use-this-package/what-the-cache-guarantees:
-  en: 6f601757dba34037
-  zh: e5ac7148758f3f45
+  en: 3fa6b41a2a9e591a
+  zh: 252cb843fec2ee7a
 /deepseek-ai-dsh-session-projection-cache/understand-the-implementation:
   en: d3845f1edb97db3e
   zh: 26d4e54a4f6c2b7b

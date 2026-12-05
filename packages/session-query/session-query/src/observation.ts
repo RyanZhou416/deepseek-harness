@@ -243,7 +243,8 @@ export class SessionObservationReader {
     const snapshot = await this.statSource(persistence, sessionId, signal)
     const attached = this.ctx.sessions.get(sessionId)
     if (attached !== undefined) return this.liveMetadata(attached, projectionKeys)
-    const projections = this.cachedProjections(snapshot.header, projectionKeys)
+    const projections = await this.cachedProjections(snapshot.header, projectionKeys)
+    throwIfObservationAborted(signal)
     return { header: snapshot.header, ...projections === undefined ? {} : { projections } }
   }
 
@@ -266,11 +267,16 @@ export class SessionObservationReader {
   }
 
   /** Serve a stored Session's projection hints from its durable checkpoint row only. */
-  private cachedProjections(
+  private async cachedProjections(
     header: SessionHeader,
     projectionKeys: SessionMetadataOptions['projectionKeys'],
-  ): ProjectionSnapshot | undefined {
-    return this.ctx.get('sessionProjectionCache')?.cachedSnapshot(header, projectionKeys)
+  ): Promise<ProjectionSnapshot | undefined> {
+    const cache = this.ctx.get('sessionProjectionCache')
+    if (cache === undefined) return undefined
+    const partial: Partial<Pick<typeof cache, 'cachedSnapshotAsync'>> = cache
+    return typeof partial.cachedSnapshotAsync === 'function'
+      ? await cache.cachedSnapshotAsync(header, projectionKeys)
+      : cache.cachedSnapshot(header, projectionKeys)
   }
 
   /** Observe the stored snapshot, mapping absence and backend failures to the query taxonomy. */

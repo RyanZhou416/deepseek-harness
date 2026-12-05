@@ -1,12 +1,12 @@
 /**
- * dsh-context v0.87.2-dsh023a2.1
+ * dsh-context v0.87.2-dsh023a3.1
  * A DeepSeek Harness plugin for context insight and management, with context dashboard and context command, for understanding how the context is made of, and how it evolves.
  * @author bowenliang123
  * @license Apache-2.0
  * @homepage https://github.com/bowenliang123/dsh-context
- * @built 2026-11-26T16:44:06-05:00
- * @commit 0d08a8f15251 (dirty working tree) on merge/dsh-v0.2.3-alpha.2
- * @commit-date 2026-11-26T16:03:33-05:00
+ * @built 2026-12-05T04:33:11-05:00
+ * @commit bc517afd247f (dirty working tree) on main
+ * @commit-date 2026-12-05T03:05:39-05:00
  */
 
 import "zod";
@@ -535,7 +535,11 @@ declare const DEFAULT_BOUNDS: {
 type FoldBounds = typeof DEFAULT_BOUNDS & {
   headOnly?: boolean;
 };
-export type Config = Partial<FoldBounds> & Partial<PluginSettings>;
+export type Config = Partial<FoldBounds> & Partial<PluginSettings> & {
+  backfillStartDelayMs?: number;
+  backfillRefreshDelayMs?: number;
+  coldFoldMaxLogBytes?: number;
+};
 export declare const Config: z$1<Schemastery.ObjectS<NoInfer<{
   maxRequestSteps: z$1<number, number, "defined">;
   maxKeptTurns: z$1<number, number, "defined">;
@@ -560,6 +564,9 @@ export declare const Config: z$1<Schemastery.ObjectS<NoInfer<{
   balanceSource: z$1<"account" | "api", "account" | "api", "defined">;
   promptPrefix: z$1<string, string, "defined">;
   promptSuffix: z$1<string, string, "defined">;
+  backfillStartDelayMs: z$1<number, number, "defined">;
+  backfillRefreshDelayMs: z$1<number, number, "defined">;
+  coldFoldMaxLogBytes: z$1<number, number, "defined">;
 }>>, Schemastery.ObjectT<NoInfer<{
   maxRequestSteps: z$1<number, number, "defined">;
   maxKeptTurns: z$1<number, number, "defined">;
@@ -584,6 +591,9 @@ export declare const Config: z$1<Schemastery.ObjectS<NoInfer<{
   balanceSource: z$1<"account" | "api", "account" | "api", "defined">;
   promptPrefix: z$1<string, string, "defined">;
   promptSuffix: z$1<string, string, "defined">;
+  backfillStartDelayMs: z$1<number, number, "defined">;
+  backfillRefreshDelayMs: z$1<number, number, "defined">;
+  coldFoldMaxLogBytes: z$1<number, number, "defined">;
 }>>, "plain">;
 type FoldPort = Pick<MessagePort, 'on' | 'postMessage'>;
 export declare function startFoldWorkerChannel(port?: FoldPort | null): void;

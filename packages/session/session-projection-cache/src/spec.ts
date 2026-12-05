@@ -103,5 +103,6 @@ export const projectionCacheDomainSpec = defineDomain({
   compatibleVersions: [3, 4, 5, 6],
   invalidRecords: 'backup-and-skip',
   layout: 'per-record',
+  compact: true,
   tables: { sessions: domainTable<SessionId, CheckpointRecord>(checkpointRecord) },
 })

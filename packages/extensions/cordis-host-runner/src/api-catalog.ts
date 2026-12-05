@@ -5010,6 +5010,26 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         throws: ['{@link SubagentError} when listing dependencies are unavailable or the caller cancels.', 'SessionQueryError when the root catalog cannot be read.'],
       },
       {
+        signature: 'listDescendantsPage( rootSessionId: SessionId, options?: ListDescendantsPageOptions, ): Promise<SubagentDescendantPage>',
+        description: 'Recursively list reachable parent catalogs in stable pre-order, stopping as soon as the requested page of matching rows and its lookahead indicator are satisfied. Cold descendants read their durable `subagentCatalog` checkpoint before falling back to a single-projection log fold.',
+        parameters: [{ name: 'rootSessionId', description: 'session whose catalog starts descendant discovery.' }, { name: 'options', description: 'cancellation, pagination bounds, and optional row matcher.' }],
+        returns: 'matching descendants in parent-catalog pre-order and whether further matches remain.',
+        throws: ['{@link SubagentError} when listing dependencies are unavailable or the caller cancels.', 'SessionQueryError when the root catalog cannot be read.'],
+      },
+      {
+        signature: 'liveDescendants(caller: Agent): SubagentDescendantListEntry[]',
+        description: 'Synchronously snapshot all accepted resident local continuable descendants in the caller\'s subagent tree without touching cold storage or catalogs.',
+        parameters: [{ name: 'caller', description: 'exact live root or resident tree member.' }],
+        returns: 'resident local continuable descendants in the caller\'s tree.',
+        throws: ['when the caller or its runtime owner is unavailable.'],
+      },
+      {
+        signature: 'async resolveContinuableDescendant( caller: Agent, targetId: SessionId, signal?: AbortSignal, ): Promise<ResolvedContinuableDescendant | undefined>',
+        description: 'Verify whether `targetId` is a readable continuable descendant of the caller\'s tree root and resolve its full path without scanning unrelated sibling subtrees. Checks live resident activations in O(1), then direct root catalog entries, then upward `parentSession` ancestry.',
+        parameters: [{ name: 'caller', description: 'exact live root or resident tree member selecting the tree.' }, { name: 'targetId', description: 'candidate descendant Session id.' }, { name: 'signal', description: 'cancellation checked before and around catalog reads.' }],
+        returns: 'the descendant\'s id and path when valid, or undefined otherwise.',
+      },
+      {
         signature: '@Remote({ name: \'prompt\', resources: { session: request => request.childSessionId } }) async prompt(request: SubagentPromptRequest, signal: AbortSignal): Promise<SubagentPromptReceipt>',
         description: 'Deliver one browser-authored message to a continuable child through its live subagent tree root, retaining the caller-minted request identity and validated browser zone on the accepted message. Success identifies the message the child\'s inbox accepted; later execution is independent of this call. Queue delivery targets a later turn; steer delivery targets the nearest step and retains the Agent loop\'s best-effort fallback semantics. Image parts are admitted and persisted through the attachment store before delivery, and the child\'s model must accept image input. Cold resume at capacity rejects with `subagent/delivery-unavailable`. Access is checked on the target Session before attachment admission or restoration.',
         parameters: [{ name: 'request', description: 'target id, delivery, minted identity, content, and optional browser zone.' }, { name: 'signal', description: 'carrier cancellation, owning the call until inbox acceptance.' }],
@@ -8245,7 +8265,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'DomainSpec',
-    declaration: 'export interface DomainSpec {\n    readonly name: string;\n    readonly version: number;\n    readonly layout?: \'single\' | \'per-record\';\n    readonly compatibleVersions?: readonly number[];\n    readonly invalidRecords?: \'backup-and-skip\';\n    readonly global?: DomainGlobalSpec<unknown>;\n    readonly tables: Record<string, DomainTableSpec>;\n}',
+    declaration: 'export interface DomainSpec {\n    readonly name: string;\n    readonly version: number;\n    readonly layout?: \'single\' | \'per-record\';\n    readonly compact?: boolean;\n    readonly compatibleVersions?: readonly number[];\n    readonly invalidRecords?: \'backup-and-skip\';\n    readonly global?: DomainGlobalSpec<unknown>;\n    readonly tables: Record<string, DomainTableSpec>;\n}',
   },
   {
     name: 'DomainTableSpec',
@@ -9421,7 +9441,11 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'KvUnitDescriptor',
-    declaration: 'export interface KvUnitDescriptor {\n    readonly name: string;\n    readonly version: number;\n    readonly tables: readonly string[];\n    readonly hasGlobal: boolean;\n    readonly layout?: \'single\' | \'per-record\';\n    readonly compatibleVersions?: readonly number[];\n}',
+    declaration: 'export interface KvUnitDescriptor {\n    readonly name: string;\n    readonly version: number;\n    readonly tables: readonly string[];\n    readonly hasGlobal: boolean;\n    readonly layout?: \'single\' | \'per-record\';\n    readonly compatibleVersions?: readonly number[];\n    readonly compact?: boolean;\n}',
+  },
+  {
+    name: 'ListDescendantsPageOptions',
+    declaration: 'export interface ListDescendantsPageOptions {\n    readonly signal?: AbortSignal | undefined;\n    readonly limit?: number | undefined;\n    readonly offset?: number | undefined;\n    readonly match?: ((entry: SubagentDescendantListEntry) => boolean) | undefined;\n}',
   },
   {
     name: 'ListVersionsOptions',
@@ -10744,6 +10768,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ResolvedAlwaysRetryPolicy extends ResolvedRetryBackoff {\n    readonly mode: \'always\';\n}',
   },
   {
+    name: 'ResolvedContinuableDescendant',
+    declaration: 'export interface ResolvedContinuableDescendant {\n    readonly id: SessionId;\n    readonly path?: string;\n}',
+  },
+  {
     name: 'ResolvedCredential',
     declaration: 'export interface ResolvedCredential {\n    value: string;\n    source: string;\n}',
   },
@@ -11549,7 +11577,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionResumeState',
-    declaration: 'export interface SessionResumeState {\n    readonly version: 1;\n    readonly throughSeq: SessionSeq;\n    readonly surface: SurfaceResumeState;\n    readonly requestHeader?: EpochHeader;\n    readonly requestContext?: RequestContext;\n    readonly toolSeriesSeq?: SessionSeq;\n}',
+    declaration: 'export interface SessionResumeState {\n    readonly version: 1;\n    readonly throughSeq: SessionSeq;\n    readonly surface: SurfaceResumeState;\n    readonly requestHeader?: EpochHeader;\n    readonly requestContext?: RequestContext;\n    readonly toolSeriesSeq?: SessionSeq;\n    readonly pinnedEvents?: readonly SessionEvent<\'system/message\'>[];\n}',
   },
   {
     name: 'SessionSearchCursor',
@@ -12116,6 +12144,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type SubagentDescendantListEntry = SubagentListEntry & {\n    readonly parentId: SessionId;\n    readonly depth: number;\n    readonly path?: string;\n};',
   },
   {
+    name: 'SubagentDescendantPage',
+    declaration: 'export interface SubagentDescendantPage {\n    readonly entries: SubagentDescendantListEntry[];\n    readonly hasMore: boolean;\n}',
+  },
+  {
     name: 'SubagentInterruptAuthority',
     declaration: 'export type SubagentInterruptAuthority = {\n    readonly kind: \'user\';\n} | {\n    readonly kind: \'ancestor\';\n    readonly agent: Agent;\n};',
   },
@@ -12169,7 +12201,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SubagentRuntime',
-    declaration: 'export class SubagentRuntime extends TypertRemoteService {\n    static Config;\n    static inject;\n    constructor(ctx: Context, private config: Config);\n    get maxActiveSubagents(): number;\n    resolveMaxDepth(configured?: number | \'provider-managed\'): number | undefined;\n    startActivation(spec: SubagentActivationSpec & {\n        readonly childId: SessionId;\n    }): Promise<SubagentActivation & {\n        readonly messageId: MessageId;\n    }>;\n    startActivation(spec: SubagentActivationSpec): Promise<SubagentActivation>;\n    rootOf(caller: Agent): Agent;\n    capacityOf(caller: Agent): SubagentCapacity;\n    namesOf(agent: Agent): SubagentMemberNames;\n    async resolveName(caller: Agent, name: string, signal: AbortSignal): Promise<SessionId>;\n    async waitForTreeWork(root: Agent): Promise<boolean>;\n    async sendMessage(sender: Agent, targetId: SessionId, content: ContentBlock[], options: SubagentSendMessageOptions): Promise<MessageId>;\n    interrupt(targetSessionId: SessionId, authority: SubagentInterruptAuthority): void;\n    async selectModel(childId: SessionId, selection: Readonly<ModelSelection>, authority: SubagentInterruptAuthority, signal: AbortSignal): Promise<ModelSelection>;\n    async drainDescendants(parents: readonly Agent[]): Promise<void>;\n    listDescendants(rootSessionId: SessionId, signal?: AbortSignal): Promise<SubagentDescendantListEntry[]>;\n    @Remote({ name: \'prompt\', resources: { session: request => request.childSessionId } })\n    async prompt(request: /* …truncated — full shape in source */',
+    declaration: 'export class SubagentRuntime extends TypertRemoteService {\n    static Config;\n    static inject;\n    constructor(ctx: Context, private config: Config);\n    get maxActiveSubagents(): number;\n    resolveMaxDepth(configured?: number | \'provider-managed\'): number | undefined;\n    startActivation(spec: SubagentActivationSpec & {\n        readonly childId: SessionId;\n    }): Promise<SubagentActivation & {\n        readonly messageId: MessageId;\n    }>;\n    startActivation(spec: SubagentActivationSpec): Promise<SubagentActivation>;\n    rootOf(caller: Agent): Agent;\n    capacityOf(caller: Agent): SubagentCapacity;\n    namesOf(agent: Agent): SubagentMemberNames;\n    async resolveName(caller: Agent, name: string, signal: AbortSignal): Promise<SessionId>;\n    async waitForTreeWork(root: Agent): Promise<boolean>;\n    async sendMessage(sender: Agent, targetId: SessionId, content: ContentBlock[], options: SubagentSendMessageOptions): Promise<MessageId>;\n    interrupt(targetSessionId: SessionId, authority: SubagentInterruptAuthority): void;\n    async selectModel(childId: SessionId, selection: Readonly<ModelSelection>, authority: SubagentInterruptAuthority, signal: AbortSignal): Promise<ModelSelection>;\n    async drainDescendants(parents: readonly Agent[]): Promise<void>;\n    listDescendants(rootSessionId: SessionId, signal?: AbortSignal): Promise<SubagentDescendantListEntry[]>;\n    listDescendantsPage(rootSessionId: SessionId, options?: ListDescendantsPageOptions): Promise<SubagentDescendantP /* …truncated — full shape in source */',
   },
   {
     name: 'SubagentSelectModelReceipt',

@@ -79,9 +79,19 @@ export const DEFAULT_COMPACTION_START_DELAY_MS = 10_000
  * package's projection-map declaration.
  */
 const LIST_HINT_KEYS = ['title', 'sessionListMetadata'] as const
+/**
+ * Subagent catalog rows small enough (typically empty leaf children, ~55 bytes)
+ * to keep alongside listing hints after retention compaction so subagent tree
+ * discovery and UI catalog paging do not decompress thousands of cold leaf logs
+ * just to verify they have no grandchildren.
+ */
+const SMALL_SUBAGENT_CATALOG_KEY = 'subagentCatalog'
+const SMALL_SUBAGENT_CATALOG_MAX_BYTES = 512
 
 /** Checkpoint row holding the live Session's {@link SessionResumeState}; no projection unit uses this key. */
 const RESUME_ROW = '$resume'
+/** Prefix for checkpoint extension rows persisted alongside projection units. */
+const EXTENSION_ROW_PREFIX = '$ext:'
 /** Version of the {@link RESUME_ROW} record. */
 const RESUME_ROW_VERSION = 1
 
@@ -459,7 +469,7 @@ export class SessionProjectionCache extends Service {
     if (Number(next) > Number(cut)) return undefined
     // oxlint-disable-next-line typescript/no-deprecated -- existing Session history read; migration deferred.
     const events = session.snapshotEvents(SessionLogOffset(next), SessionLogOffset(cut + 1))
-    const mismatch = windowResumeMismatch(cut, resume.surface.nodes, events)
+    const mismatch = windowResumeMismatch(cut, resume.surface.nodes, events, resume.pinnedEvents)
     if (mismatch === undefined) this.auditedResume.set(session, Number(cut) + 1)
     return mismatch
   }
@@ -507,16 +517,31 @@ export class SessionProjectionCache extends Service {
     events: readonly SessionEvent[],
   ): ProjectionSnapshot {
     const identity = identityOf(meta, inheritedEventCount)
+    const existing = this.recordFor(meta.id, identity)?.rows
     const restored = this.ctx.sessionProjections.restore(
-      this.recordFor(meta.id, identity)?.rows ?? {},
+      existing ?? {},
       events,
       SessionLogOffset(0),
       meta,
       inheritedEventCount,
     )
+    // Preserve valid resume and extension rows whose cut does not lead the
+    // observed log end so a cold read never strips window-resume state, while
+    // still dropping rows that outran a shrunk or over-watermarked record.
+    const checkpoint: ProjectionCheckpoint = { ...restored.checkpoint }
+    if (existing !== undefined) {
+      const endSeq = restored.snapshot.asOfSeq
+      for (const [key, row] of Object.entries(existing)) {
+        if ((key === RESUME_ROW || key.startsWith(EXTENSION_ROW_PREFIX))
+          && !Object.hasOwn(checkpoint, key)
+          && row.seq <= endSeq) {
+          checkpoint[key] = row
+        }
+      }
+    }
     // Refresh the row so the next cold read seeds from it; fail-soft and
     // fire-and-forget — a failed write-back only costs a longer tail replay.
-    void this.put(meta.id, identity, restored.checkpoint, 'borrowed').catch((error: unknown) => {
+    void this.put(meta.id, identity, checkpoint, 'borrowed').catch((error: unknown) => {
       this.ctx.logger.warn(`session projection cache: cold-read write-back for "${meta.id}" failed (cache stays stale): ${String(error)}`)
     })
     return restored.snapshot
@@ -860,6 +885,10 @@ function listHintRows(rows: CheckpointRecord['rows']): CheckpointRecord['rows'] 
   for (const key of LIST_HINT_KEYS) {
     const row = rows[key]
     if (row !== undefined) kept[key] = row
+  }
+  const catalogRow = rows[SMALL_SUBAGENT_CATALOG_KEY]
+  if (catalogRow !== undefined && jsonBytes(catalogRow) <= SMALL_SUBAGENT_CATALOG_MAX_BYTES) {
+    kept[SMALL_SUBAGENT_CATALOG_KEY] = catalogRow
   }
   return Object.keys(kept).length === 0 ? undefined : kept
 }

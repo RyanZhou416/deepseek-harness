@@ -233,9 +233,11 @@ async function coldSnapshotSliced(
   rest: (costMs: number) => Promise<void>,
   now: () => number,
   budgetMs: number,
+  writeHostCache: boolean,
 ): Promise<SliceOutcome> {
   const { header, inheritedEventCount, events } = log
   let rows: unknown = {}
+  let snapshot: unknown
   let workMs = 0
   let end = 0
   let size = SLICE_EVENTS
@@ -245,12 +247,17 @@ async function coldSnapshotSliced(
     const started = now()
     const restored = asRecord(faces.restore(rows, last ? events : events.slice(0, end), 0, header, inheritedEventCount))
     rows = restored?.checkpoint ?? {}
+    if (last) snapshot = restored?.snapshot
     const sliceCost = now() - started
     workMs += sliceCost
     size = nextSliceSize(size, sliceCost, budgetMs)
     if (last) break
     await rest(sliceCost)
     if (signal.aborted) return { outcome: 'aborted', workMs }
+  }
+  if (!writeHostCache) {
+    if (isLive(sessions, header.id)) return { outcome: 'live', workMs }
+    return { outcome: 'done', workMs, snapshot }
   }
   let prepared: unknown
   try {
@@ -264,8 +271,8 @@ async function coldSnapshotSliced(
     if (isLive(sessions, header.id)) return { outcome: 'live', workMs }
     throw error
   }
-  const snapshot = faces.hydrate(prepared, rows, events, 0)
-  return { outcome: 'done', workMs, snapshot, write: () => faces.write(prepared) }
+  const hydrated = faces.hydrate(prepared, rows, events, 0)
+  return { outcome: 'done', workMs, snapshot: hydrated, write: () => faces.write(prepared) }
 }
 
 function isUnsupportedFormat(error: unknown): boolean {
@@ -637,7 +644,9 @@ export function watchActivityBackfill(
               }
               if (sliceFaces !== null && log.events.length > SLICE_EVENTS) {
                 const budgetMs = pacing.sliceBudgetMs ?? BLOCK_BUDGET_MS
-                const sliced = await coldSnapshotSliced(sliceFaces, sessions, log, abort.signal, rest, pacing.now, budgetMs)
+                const sliced = await coldSnapshotSliced(
+                  sliceFaces, sessions, log, abort.signal, rest, pacing.now, budgetMs, resources === null,
+                )
                 slicedWorkMs = sliced.workMs
                 return sliced.outcome === 'done' ? await persist(sliced.snapshot, sliced.write) : sliced.outcome
               }

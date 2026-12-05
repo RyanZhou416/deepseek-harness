@@ -103,21 +103,26 @@ export function SubagentsSection({
   const catalog = catalogs[sessionId]
   const unfolded = useStore(state => state.unfolded)
   const prepareLevel = useMemo(() => levelPreparer(prepareCatalog), [prepareCatalog])
-  // A pushed catalog carries only the newest entries; a shown section reads
-  // the first older page once per Session for the fold count and progress.
-  const preparedSession = useRef<SessionId | undefined>(undefined)
-  useEffect(() => {
-    if (preparedSession.current === sessionId) return
-    preparedSession.current = sessionId
-    prepareLevel(sessionId)
-  }, [prepareLevel, sessionId])
-  const panelDetails = useCallback(
-    (details: PanelDetailsProps) => renderFactorySlot('conversation.session.panel.details', details), [renderFactorySlot],
-  )
   const ordered = useMemo(() => catalog === undefined ? NO_ENTRIES : sectionOrder(catalog.entries, summaries), [catalog, summaries])
   // Folding holds back two rows or more, since the fold control takes a row itself.
   const older = catalog?.older ?? 0
   const foldable = ordered.length + older > FOLD_LIMIT + 1
+  // A pushed catalog carries only the newest entries; a shown section reads
+  // the first older page once per Session for the fold count and progress.
+  // While folded over a large catalog, prepare only the visible rows so switching
+  // to a session with thousands of subagents does not fan out 50 cold child reads.
+  const preparedState = useRef<{ sessionId: SessionId; unfolded: boolean } | undefined>(undefined)
+  useEffect(() => {
+    const targetUnfolded = !foldable || unfolded
+    const previous = preparedState.current
+    if (previous !== undefined && previous.sessionId === sessionId && (previous.unfolded || !targetUnfolded)) return
+    preparedState.current = { sessionId, unfolded: targetUnfolded }
+    if (targetUnfolded) prepareLevel(sessionId)
+    else prepareLevel(sessionId, FOLD_LIMIT)
+  }, [prepareLevel, sessionId, foldable, unfolded])
+  const panelDetails = useCallback(
+    (details: PanelDetailsProps) => renderFactorySlot('conversation.session.panel.details', details), [renderFactorySlot],
+  )
   const shown = useMemo(
     () => catalog === undefined ? undefined : { ...catalog, entries: foldable && !unfolded ? ordered.slice(0, FOLD_LIMIT) : ordered },
     [catalog, ordered, foldable, unfolded],

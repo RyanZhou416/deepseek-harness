@@ -23,9 +23,10 @@ export interface UnitState {
  * Serialize a unit state to file content.
  * @param name - Unit name, stamped into the header.
  * @param state - Authoritative in-memory state.
- * @returns pretty-printed JSON document with a trailing newline.
+ * @param compact - When true, omit indentation whitespace.
+ * @returns serialized JSON document with a trailing newline.
  */
-export function serialize(name: string, state: UnitState): string {
+export function serialize(name: string, state: UnitState, compact = false): string {
   const tables: Record<string, Record<string, unknown>> = {}
   for (const [table, records] of state.tables) {
     tables[table] = Object.fromEntries(records)
@@ -35,7 +36,7 @@ export function serialize(name: string, state: UnitState): string {
     global: state.global,
     tables,
   }
-  return `${JSON.stringify(document, null, 2)}\n`
+  return `${compact ? JSON.stringify(document) : JSON.stringify(document, null, 2)}\n`
 }
 
 /**
@@ -92,13 +93,14 @@ export function parse(text: string, descriptor: KvUnitDescriptor): UnitState {
 
 /**
  * Serialize one per-record document: the unit's version stamp plus the
- * record value, pretty-printed like the whole-unit document.
+ * record value, pretty-printed by default or compact when requested.
  * @param version - Unit format version, stamped into the header.
  * @param value - The record value (or the global singleton value).
- * @returns pretty-printed JSON document with a trailing newline.
+ * @param compact - When true, omit indentation whitespace.
+ * @returns serialized JSON document with a trailing newline.
  */
-export function serializeRecord(version: number, value: unknown): string {
-  return `${JSON.stringify({ version, record: value }, null, 2)}\n`
+export function serializeRecord(version: number, value: unknown, compact = false): string {
+  return `${compact ? JSON.stringify({ version, record: value }) : JSON.stringify({ version, record: value }, null, 2)}\n`
 }
 
 /**

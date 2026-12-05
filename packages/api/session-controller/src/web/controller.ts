@@ -8,7 +8,7 @@ import type { SessionObservation, SessionWindowRead } from '@deepseek-ai/dsh-ses
 import type { HistoryController } from '../history/controller.ts'
 import {
   addressId, isSmallStoredSource, paginateSlice, pageRecords, projectionBlock, readStoredWindow, rejectNotFound,
-  tailTurnSettled, validateWindow, windowReadBounds, windowSessionId, wireHeader,
+  tailTurnSettled, paginateLiveSession, validateWindow, windowReadBounds, windowSessionId, wireHeader,
 } from '../history.ts'
 import { EventListener, ListenerBuffer, ProjectionListener } from '../history/listener.ts'
 import { elideRecordDetails } from '../history/details.ts'
@@ -83,14 +83,33 @@ export class WebController {
           if (remoteErrorOf(error)?.code === 'session/not-found') rejectNotFound(request.address)
           throw error
         })
-      validateObservationAddress(request.address, observation)
-      opening = {
-        type: 'snapshot',
-        header: { ...observation.header },
-        // An observation without a projection cut carries no exact block; an empty
-        // block would claim whole-log emptiness and clear cached client values.
-        ...observation.projections === undefined ? {} : { projections: this.hinting(projections(observation)) },
-        ...history(observation, spec, this.maxPageBytes),
+      try {
+        validateObservationAddress(request.address, observation)
+        const live = observation.source === 'live' ? this.ctx.sessions.get(sessionId) : undefined
+        const matchedLive = live !== undefined
+          && live.header.createdAt === observation.header.createdAt
+          && live.seq >= observation.cursor + 1
+          ? live : undefined
+        const livePage = matchedLive === undefined ? undefined : await paginateLiveSession(
+          this.ctx,
+          matchedLive,
+          spec,
+          this.maxPageBytes,
+          this.historyController.windowFirstEvents,
+          observation.cursor,
+          signal,
+        )
+        opening = {
+          type: 'snapshot',
+          header: { ...observation.header },
+          // An observation without a projection cut carries no exact block; an empty
+          // block would claim whole-log emptiness and clear cached client values.
+          ...observation.projections === undefined ? {} : { projections: this.hinting(projections(observation)) },
+          ...livePage ?? history(observation, spec, this.maxPageBytes),
+        }
+      } catch (error: unknown) {
+        observation[Symbol.dispose]()
+        throw error
       }
     }
     listener.setCursor(opening.cursor)

@@ -235,6 +235,12 @@ export interface SessionResumeState {
   readonly requestContext?: RequestContext
   /** Header starting the current tool declaration series; absent before the first `request/header`. */
   readonly toolSeriesSeq?: SessionSeq
+  /**
+   * Early `system/message` surface events retained verbatim when they precede
+   * the remaining model-visible surface and current tool series, so a window
+   * restore does not need to load compacted turns after them.
+   */
+  readonly pinnedEvents?: readonly SessionEvent<'system/message'>[]
 }
 
 /** Events below a window restore's floor, read on demand. */

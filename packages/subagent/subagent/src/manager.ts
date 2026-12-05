@@ -37,6 +37,7 @@ import { requireInitialModel, restorationOptions } from './model-selection.ts'
 import type { LifecycleEmitter } from './lifecycle.ts'
 import { ROOT_AGENT_NAME, SiblingNameReservations, agentAddress, joinAgentPath, parentAgentPath } from './names.ts'
 import type { SiblingNameReservation } from './names.ts'
+import type { ResolvedContinuableDescendant, SubagentDescendantListEntry } from './list-children.ts'
 import type { SubagentCatalogEntry, SubagentIdentityProjection } from './projection-types.ts'
 import type { SubagentRunId } from './types.ts'
 import type {
@@ -575,6 +576,55 @@ export class SubagentManager {
       ? parentId === root.id ? '' : this.resident.get(parentId)?.path
       : parentAgentPath(activation.path)
     return { self: agentAddress(activation.path, agent.id), parent: agentAddress(parentPath, parentId) }
+  }
+
+  /**
+   * Snapshot accepted resident local continuable descendants in the caller's
+   * subagent tree without touching cold storage or parent catalogs.
+   * @param caller - exact live root or resident tree member.
+   * @returns resident local continuable descendants belonging to the caller's tree.
+   */
+  liveDescendants(caller: Agent): SubagentDescendantListEntry[] {
+    const root = this.rootOf(caller)
+    const result: SubagentDescendantListEntry[] = []
+    for (const activation of this.resident.values()) {
+      if (activation.kind !== 'local' || activation.root !== root || !activation.accepted || activation.maintenance) continue
+      const parentId = activation.ancestors.at(-1)
+      if (parentId === undefined) continue
+      const agent = activation.handle.agent
+      const identity = this.host.identityOf(agent.session)
+      const label = identity?.label ?? ''
+      const segmentName = activation.path === undefined ? undefined : activation.path.split('/').at(-1)
+      result.push({
+        kind: 'child',
+        id: activation.childId,
+        mode: 'continuable',
+        label,
+        ...segmentName === undefined ? {} : { name: segmentName },
+        activity: agent.status === 'running' ? 'running' : 'inactive',
+        hasChildren: this.host.catalogOf(agent.session).length > 0,
+        parentId,
+        depth: activation.ancestors.length,
+        ...activation.path === undefined ? {} : { path: activation.path },
+      })
+    }
+    return result
+  }
+
+  /**
+   * Check in O(1) whether `targetId` is an accepted resident local continuable
+   * descendant of `root`.
+   * @param root - exact live tree root.
+   * @param targetId - candidate descendant Session id.
+   * @returns the resident descendant's id and path, or undefined when not resident in this tree.
+   */
+  residentMember(root: Agent, targetId: SessionId): ResolvedContinuableDescendant | undefined {
+    const activation = this.resident.get(targetId)
+    if (activation === undefined || activation.kind !== 'local' || activation.root !== root
+      || !activation.accepted || activation.maintenance) {
+      return undefined
+    }
+    return { id: targetId, ...activation.path === undefined ? {} : { path: activation.path } }
   }
 
   /**

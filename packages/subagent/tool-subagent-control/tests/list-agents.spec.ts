@@ -8,7 +8,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SubagentRuntime, { NO_START_CAPABILITIES, type SubagentResult } from '@deepseek-ai/dsh-subagent'
 import type { SubagentCatalogEntry } from '@deepseek-ai/dsh-subagent'
@@ -169,7 +169,7 @@ describe('list_agents', () => {
     expect(settled.isError ? undefined : settled.value).toMatchObject({ running: 0, limit: 8 })
   })
 
-  it('registers list_agents once, globally, without parameters', async () => {
+  it('registers list_agents once, globally, with optional filter and pagination parameters', async () => {
     const { ctx } = await setup([])
     const schemas = ctx.tools.getAll().filter(schema => schema.name === 'list_agents')
     expect(schemas).toHaveLength(1)
@@ -177,8 +177,9 @@ describe('list_agents', () => {
       properties?: Record<string, { enum?: string[]; description?: string }>
       required?: string[]
     }
-    expect(Object.keys(parameters.properties ?? {})).toEqual([])
+    expect(Object.keys(parameters.properties ?? {})).toEqual(['status', 'query', 'limit', 'offset'])
     expect(parameters.required ?? []).toEqual([])
+    expect(parameters.properties?.status?.enum).toEqual(['running', 'inactive', 'corrupt', 'unsupported', 'unavailable'])
     expect(schemas[0]?.description).toContain('You can message any other agent in the subagent tree')
     expect(ctx.tools.get('list_agents')?.isConcurrencySafe?.({})).toBe(true)
   })
@@ -230,10 +231,13 @@ describe('list_agents', () => {
         mode: 'continuable',
       },
     ] satisfies SubagentCatalogEntry[]
-    ctx.subagents.listDescendants = () => Promise.resolve(entries.map(entry => ({
-      ...entry, kind: 'child' as const, activity: 'inactive' as const, hasChildren: false,
-      parentId: parent.id, depth: 1, ...'name' in entry ? { path: entry.name } : {},
-    })))
+    ctx.subagents.listDescendantsPage = () => Promise.resolve({
+      entries: entries.map(entry => ({
+        ...entry, kind: 'child' as const, activity: 'inactive' as const, hasChildren: false,
+        parentId: parent.id, depth: 1, ...'name' in entry ? { path: entry.name } : {},
+      })),
+      hasMore: false,
+    })
     const agents = new Map<string, {
       status: 'running' | 'idle'
     }>([
@@ -251,15 +255,20 @@ describe('list_agents', () => {
     )
   })
 
-  it('always lists descendants and forwards the caller id and cancellation signal', async () => {
+  it('forwards the caller root id, cancellation signal, and default page limit to listDescendantsPage', async () => {
     const { ctx, parent } = await setup([])
     const signal = new AbortController().signal
-    const listDescendants = vi.spyOn(ctx.subagents, 'listDescendants').mockResolvedValue([])
+    const listDescendantsPage = vi.spyOn(ctx.subagents, 'listDescendantsPage')
+      .mockResolvedValue({ entries: [], hasMore: false })
 
     const result = await callTool(ctx, 'list_agents', {}, parent, signal)
 
     expect(result.isError).toBe(false)
-    expect(listDescendants).toHaveBeenCalledWith(parent.id, signal)
+    expect(listDescendantsPage).toHaveBeenCalledWith(parent.id, expect.objectContaining({
+      signal,
+      offset: 0,
+      limit: 99,
+    }))
   })
 
   it('reports an unreadable historical branch alongside a settled continuable child', async () => {
@@ -373,35 +382,38 @@ describe('list_agents', () => {
     const { ctx, parent } = await setup([])
     // Deterministic service rows: a one-shot intermediate owning a continuable
     // leaf, plus a positioned diagnostic. The tool filters only the one-shot.
-    ctx.subagents.listDescendants = () => Promise.resolve([
-      {
-        kind: 'child',
-        id: brandString<SessionId>('one-shot-mid'),
-        label: 'one-shot intermediate',
-        mode: 'one-shot',
-        activity: 'inactive',
-        hasChildren: true,
-        parentId: parent.id,
-        depth: 1,
-      },
-      {
-        kind: 'child',
-        id: brandString<SessionId>('deep-leaf'),
-        label: 'deep leaf',
-        mode: 'continuable',
-        activity: 'inactive',
-        hasChildren: false,
-        parentId: brandString<SessionId>('one-shot-mid'),
-        depth: 2,
-      },
-      {
-        kind: 'diagnostic',
-        id: brandString<SessionId>('broken-node'),
-        reason: 'unavailable',
-        parentId: parent.id,
-        depth: 1,
-      },
-    ])
+    ctx.subagents.listDescendantsPage = () => Promise.resolve({
+      entries: [
+        {
+          kind: 'child',
+          id: brandString<SessionId>('one-shot-mid'),
+          label: 'one-shot intermediate',
+          mode: 'one-shot',
+          activity: 'inactive',
+          hasChildren: true,
+          parentId: parent.id,
+          depth: 1,
+        },
+        {
+          kind: 'child',
+          id: brandString<SessionId>('deep-leaf'),
+          label: 'deep leaf',
+          mode: 'continuable',
+          activity: 'inactive',
+          hasChildren: false,
+          parentId: brandString<SessionId>('one-shot-mid'),
+          depth: 2,
+        },
+        {
+          kind: 'diagnostic',
+          id: brandString<SessionId>('broken-node'),
+          reason: 'unavailable',
+          parentId: parent.id,
+          depth: 1,
+        },
+      ],
+      hasMore: false,
+    })
     const result = await callTool(ctx, 'list_agents', {}, parent)
     expect(result.isError).toBe(false)
     expect(text(result)).toBe(
@@ -451,5 +463,132 @@ describe('list_agents', () => {
     releaseDelta.resolve(undefined)
     await waitNoActivation(ctx, alpha)
     await waitNoActivation(ctx, delta)
+  })
+
+  it('uses the O(resident) fast path for status="running" without scanning cold catalogs', async () => {
+    const releaseChild = Promise.withResolvers<undefined>()
+    const releaseGrandchild = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('cold sibling') },
+      { chunks: textResponse('child'), gate: releaseChild.promise },
+      { chunks: textResponse('grandchild'), gate: releaseGrandchild.promise },
+    ])
+    const { ctx, parent } = await setupWith(adapter)
+    const cold = await ctx.subagents.startActivation({
+      delivery: 'parent', provider: 'spawn', label: 'settled worker',
+      prompt: [{ type: 'text', text: 'finish' }], parent, signal: testToolSignal,
+    })
+    await waitNoActivation(ctx, cold.childId)
+    const branch = await ctx.subagents.startActivation({
+      delivery: 'parent', provider: 'spawn', label: 'branch worker',
+      prompt: [{ type: 'text', text: 'branch' }], parent, signal: testToolSignal,
+    })
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(2) })
+    const branchAgent = ctx.agents.get(branch.childId)!
+    const grandchild = await ctx.subagents.startActivation({
+      delivery: 'parent', provider: 'spawn', label: 'nested runner',
+      prompt: [{ type: 'text', text: 'leaf' }], parent: branchAgent, signal: testToolSignal,
+    })
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(3) })
+    // Settle the intermediate branch while grandchild keeps running.
+    releaseChild.resolve(undefined)
+    await vi.waitFor(() => { expect(ctx.agents.get(branch.childId)).toBeUndefined() }, { timeout: 5_000 })
+
+    const listPageSpy = vi.spyOn(ctx.subagents, 'listDescendantsPage')
+    const observeSpy = vi.spyOn(ctx.sessionQuery, 'observeSession')
+    const result = await callTool(ctx, 'list_agents', { status: 'running' }, parent)
+    expect(result.isError).toBe(false)
+    expect(listPageSpy).not.toHaveBeenCalled()
+    expect(observeSpy).not.toHaveBeenCalled()
+    expect(text(result)).toBe(
+      'Subagent capacity: running=1, limit=8\n'
+      + 'agent-2/agent-1 [running] — nested runner',
+    )
+
+    const none = await callTool(ctx, 'list_agents', { status: 'running', query: 'no-match' }, parent)
+    expect(none.isError).toBe(false)
+    expect(text(none)).toBe('Subagent capacity: running=1, limit=8\n(no matching agents)')
+
+    releaseGrandchild.resolve(undefined)
+    await waitNoActivation(ctx, grandchild.childId)
+    await waitNoActivation(ctx, branch.childId)
+  })
+
+  it('paginates with O(limit) early exit, filters by query/status, and surfaces out-of-page running agents', async () => {
+    const release = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('live tail'), gate: release.promise },
+    ])
+    const { ctx, parent } = await setupWith(adapter)
+    // Seed 25 cold direct children directly in the parent catalog plus one live running child at the tail.
+    for (let i = 1; i <= 25; i++) {
+      const childId = brandString<SessionId>(`cold-worker-${String(i).padStart(2, '0')}`)
+      await using handle = await ctx.sessionPersistence.create({
+        version: SESSION_FORMAT_VERSION,
+        id: childId,
+        createdAt: i,
+        isSeeded: false,
+        origin: 'subagent',
+        parentSession: parent.id,
+      })
+      await handle.flush()
+      parent.session.append('subagent/catalog', {
+        version: 3, childId, childCreatedAt: i, mode: 'continuable',
+        name: `worker-${String(i).padStart(2, '0')}`,
+        label: i === 12 ? 'Review authentication middleware' : `task ${i}`,
+      })
+    }
+    const active = await ctx.subagents.startActivation({
+      delivery: 'parent', provider: 'spawn', label: 'live tail runner',
+      prompt: [{ type: 'text', text: 'run' }], parent, signal: testToolSignal,
+    })
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+
+    const observeSpy = vi.spyOn(ctx.sessionQuery, 'observeSession')
+    const page1 = await callTool(ctx, 'list_agents', { limit: 3, offset: 0 }, parent)
+    expect(page1.isError).toBe(false)
+    // Root + first 2 cold children + 1 lookahead child = 4 observations, not all 26 children.
+    expect(observeSpy.mock.calls.length).toBeLessThanOrEqual(5)
+    expect(text(page1)).toContain('lead [inactive] — root agent')
+    expect(text(page1)).toContain('worker-01 [inactive] — task 1')
+    expect(text(page1)).toContain('worker-02 [inactive] — task 2')
+    expect(text(page1)).toContain(`also running: ${active.name}`)
+    expect(text(page1)).toContain('offset=3')
+
+    // Page 2 resumes cleanly with no gap or duplicate.
+    const page2 = await callTool(ctx, 'list_agents', { limit: 2, offset: 3 }, parent)
+    expect(page2.isError).toBe(false)
+    expect(text(page2)).toContain('worker-03 [inactive] — task 3')
+    expect(text(page2)).toContain('worker-04 [inactive] — task 4')
+    expect(text(page2)).not.toContain('lead [inactive]')
+    expect(text(page2)).not.toContain('worker-02')
+
+    // Case-insensitive query matches description and name.
+    const queried = await callTool(ctx, 'list_agents', { query: 'AUTHENTICATION' }, parent)
+    expect(queried.isError).toBe(false)
+    expect(text(queried)).toBe(
+      'Subagent capacity: running=1, limit=8\n'
+      + 'worker-12 [inactive] — Review authentication middleware',
+    )
+
+    // Limit 1 on offset 0 returns just lead and reports hasMore without scanning the whole tree.
+    observeSpy.mockClear()
+    const justLead = await callTool(ctx, 'list_agents', { limit: 1, offset: 0 }, parent)
+    expect(justLead.isError).toBe(false)
+    expect(observeSpy.mock.calls.length).toBeLessThanOrEqual(2)
+    expect(text(justLead)).toContain('lead [inactive] — root agent')
+    expect(text(justLead)).toContain('Showing 1 agents (offset=0, more available')
+
+    release.resolve(undefined)
+    await waitNoActivation(ctx, active.childId)
+  })
+
+  it('rejects out-of-range limit and negative offset', async () => {
+    const { ctx, parent } = await setup([])
+    for (const args of [{ limit: 0 }, { limit: 501 }, { offset: -1 }]) {
+      const result = await callTool(ctx, 'list_agents', args, parent)
+      expect(result.isError).toBe(true)
+      expect(result.error?.info).toEqual({ name: 'AgentListError', code: 'LIST_INVALID_ARGUMENT' })
+    }
   })
 })

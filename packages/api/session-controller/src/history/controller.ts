@@ -8,7 +8,7 @@ import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import {
   DEFAULT_MAX_MESSAGES, isSmallStoredSource, paginate, paginateSlice, pageRecords, entryFor, addressId,
   readStoredWindow, validateHistoryWindow, validateAddress, validateWindow, windowReadBounds, windowSessionId,
-  rejectNotFound, SESSION_WINDOW_FIRST_EVENTS,
+  rejectNotFound, SESSION_WINDOW_FIRST_EVENTS, paginateLiveSession,
 } from '../history.ts'
 import { EventListener, ProjectionListener } from './listener.ts'
 import { elideRecordDetails } from './details.ts'
@@ -89,11 +89,25 @@ export class HistoryController {
       const page = await this.pageFromWindow(windowId, spec, signal)
       if (page !== undefined) return page
     }
+    const sessionId = addressId(request.address)
     try {
-      return await this.usingObservation({ sessionId: addressId(request.address), projection: request.address.kind === 'subagent' }, signal, (observation) => {
-        validateObservationAddress(request.address, observation)
-        return history(observation, spec, this.maxPageBytes)
-      })
+      return await this.usingObservation(
+        { sessionId, projection: request.address.kind === 'subagent' },
+        signal,
+        async (observation) => {
+          validateObservationAddress(request.address, observation)
+          const live = observation.source === 'live' ? this.ctx.sessions.get(sessionId) : undefined
+          if (live !== undefined
+            && live.header.createdAt === observation.header.createdAt
+            && live.seq >= observation.cursor + 1) {
+            const page = await paginateLiveSession(
+              this.ctx, live, spec, this.maxPageBytes, this.windowFirstEvents, observation.cursor, signal,
+            )
+            if (page !== undefined) return page
+          }
+          return history(observation, spec, this.maxPageBytes)
+        },
+      )
     } catch (error: unknown) {
       if (remoteErrorOf(error)?.code === 'session/not-found') rejectNotFound(request.address)
       throw error
@@ -242,7 +256,13 @@ export class HistoryController {
       // holds the key: a paged view only appends, so its older items equal the
       // log's, and the pushed window carries the newer ones. Only a Session
       // without such a checkpoint folds its log.
-      const cached = stored === undefined ? undefined : this.ctx.get('sessionProjectionCache')?.cachedSnapshot(stored.header, [pagedKey])?.values[pagedKey]
+      const cache = this.ctx.get('sessionProjectionCache')
+      const partial: Partial<Pick<NonNullable<typeof cache>, 'cachedSnapshotAsync'>> | undefined = cache
+      const cached = stored === undefined || cache === undefined ? undefined
+        : (typeof partial?.cachedSnapshotAsync === 'function'
+          ? await cache.cachedSnapshotAsync(stored.header, [pagedKey])
+          : cache.cachedSnapshot(stored.header, [pagedKey]))?.values[pagedKey]
+      signal.throwIfAborted()
       if (cached !== undefined || stored?.formatStatus === 'migration-required') return slice(cached)
       // Such folds run in bounded slots, so a level that reads many child pages
       // leaves the main thread to the opening beside it.

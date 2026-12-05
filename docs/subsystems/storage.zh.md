@@ -66,6 +66,12 @@ interface DomainSpec {
    */
   readonly layout?: 'single' | 'per-record'
   /**
+   * Hint for document-based backends to omit pretty-printing whitespace when
+   * writing documents (for example, derived caches with large records). Row
+   * stores ignore it, and readers accept both formats interchangeably.
+   */
+  readonly compact?: boolean
+  /**
    * Older domain versions whose stored records the current record schemas
    * also accept (the declaring owner vouches for that, typically by
    * declaring the fields older records lack as optional). Ordinary reads admit

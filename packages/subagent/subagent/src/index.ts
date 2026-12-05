@@ -72,8 +72,18 @@ import { assertSubagentMaxDepth } from './depth.ts'
 import { createLifecycleEmitter } from './lifecycle.ts'
 import type { LifecycleEmitter } from './lifecycle.ts'
 import SubagentManager from './manager.ts'
-import { listDescendants as listSubagentDescendants, resolveAgentPath } from './list-children.ts'
-import type { SubagentDescendantListEntry } from './list-children.ts'
+import {
+  listDescendants as listSubagentDescendants,
+  listDescendantsPage as listSubagentDescendantsPage,
+  resolveAgentPath,
+  resolveContinuableDescendant as resolveStoredContinuableDescendant,
+} from './list-children.ts'
+import type {
+  ListDescendantsPageOptions,
+  ResolvedContinuableDescendant,
+  SubagentDescendantListEntry,
+  SubagentDescendantPage,
+} from './list-children.ts'
 import { subagentIdentityProjectionDefinition, subagentTimingProjectionDefinition } from './projection.ts'
 import { subagentCatalogProjectionDefinition } from './catalog.ts'
 import { deliverSubagentPrompt, startAgentTeamsMember } from './internal.ts'
@@ -130,7 +140,12 @@ export {
 export type { ChildComposition, DelegatedPolicyOverrides } from './child-agent.ts'
 export type { AgentMessageSource, SubagentSettledMessageSource } from './continuation-messages.ts'
 export type * from './control-types.ts'
-export type { SubagentDescendantListEntry } from './list-children.ts'
+export type {
+  ListDescendantsPageOptions,
+  ResolvedContinuableDescendant,
+  SubagentDescendantListEntry,
+  SubagentDescendantPage,
+} from './list-children.ts'
 export type { SubagentRunEndInfo, SubagentRunInfo } from './types.ts'
 export type { SubagentCatalogEntry, SubagentIdentityProjection, SubagentTimingProjection } from './projection-types.ts'
 
@@ -505,6 +520,60 @@ export class SubagentRuntime extends TypertRemoteService {
    */
   listDescendants(rootSessionId: SessionId, signal?: AbortSignal): Promise<SubagentDescendantListEntry[]> {
     return listSubagentDescendants(this.ctx, rootSessionId, signal)
+  }
+
+  /**
+   * Recursively list reachable parent catalogs in stable pre-order, stopping
+   * as soon as the requested page of matching rows and its lookahead indicator
+   * are satisfied. Cold descendants read their durable `subagentCatalog`
+   * checkpoint before falling back to a single-projection log fold.
+   * @param rootSessionId - session whose catalog starts descendant discovery.
+   * @param options - cancellation, pagination bounds, and optional row matcher.
+   * @returns matching descendants in parent-catalog pre-order and whether further matches remain.
+   * @throws {@link SubagentError} when listing dependencies are unavailable or the caller cancels.
+   * @throws SessionQueryError when the root catalog cannot be read.
+   */
+  listDescendantsPage(
+    rootSessionId: SessionId,
+    options?: ListDescendantsPageOptions,
+  ): Promise<SubagentDescendantPage> {
+    return listSubagentDescendantsPage(this.ctx, rootSessionId, options)
+  }
+
+  /**
+   * Synchronously snapshot all accepted resident local continuable descendants
+   * in the caller's subagent tree without touching cold storage or catalogs.
+   * @param caller - exact live root or resident tree member.
+   * @returns resident local continuable descendants in the caller's tree.
+   * @throws when the caller or its runtime owner is unavailable.
+   */
+  liveDescendants(caller: Agent): SubagentDescendantListEntry[] {
+    return this.requireManager().liveDescendants(caller)
+  }
+
+  /**
+   * Verify whether `targetId` is a readable continuable descendant of the
+   * caller's tree root and resolve its full path without scanning unrelated
+   * sibling subtrees. Checks live resident activations in O(1), then direct
+   * root catalog entries, then upward `parentSession` ancestry.
+   * @param caller - exact live root or resident tree member selecting the tree.
+   * @param targetId - candidate descendant Session id.
+   * @param signal - cancellation checked before and around catalog reads.
+   * @returns the descendant's id and path when valid, or undefined otherwise.
+   */
+  async resolveContinuableDescendant(
+    caller: Agent,
+    targetId: SessionId,
+    signal?: AbortSignal,
+  ): Promise<ResolvedContinuableDescendant | undefined> {
+    if (signal?.aborted) {
+      throw new SubagentError('subagent listing was cancelled', 'CANCELLED')
+    }
+    const root = this.rootOf(caller)
+    if (targetId === root.id) return undefined
+    const live = this.manager?.residentMember(root, targetId)
+    if (live !== undefined) return live
+    return resolveStoredContinuableDescendant(this.ctx, root.id, targetId, signal)
   }
 
   /**

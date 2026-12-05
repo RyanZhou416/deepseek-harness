@@ -15,8 +15,8 @@ import type { Message } from '@deepseek-ai/dsh-llm'
 import { SessionLogOffset, SessionSeq } from './types.ts'
 import type { TypertLookup } from '@deepseek-ai/dsh-typert-protocol'
 import type { CreateSessionOptions, EpochHeader, PluginRecord, PluginRecordMap, PluginRecordType, PrepareSessionOptions, SessionPrefix, SessionResumeState, RequestContext, SessionEvent, SessionEventInput, SessionEventMap, SessionEventType, SessionHeader, SessionId, SessionSeedEventState, SurfaceIntent, SurfaceEventType } from './types.ts'
-import { SurfaceManager, validateSessionEventData, validateSurfaceMetadata, windowResumeMismatch } from './surface.ts'
-import type { SessionSurface, SessionMessageProjection } from './surface.ts'
+import { isDeepEqualJson, SurfaceManager, validateSessionEventData, validateSurfaceMetadata, windowResumeMismatch } from './surface.ts'
+import type { SessionSurface, SessionMessageProjection, SurfaceResumeState } from './surface.ts'
 import { foldRequestHeader } from './request-header.ts'
 import { ToolHistoryProjection } from './tool-history.ts'
 import {
@@ -335,6 +335,8 @@ export class Session {
   private base = SessionLogOffset(0)
   /** Synchronous reader of the events below {@link base}, consumed by the first read that reaches them. */
   private loadPrefix: (() => SessionPrefix) | undefined
+  /** Pre-window pinned `system/message` surface events retained verbatim until the prefix materializes. */
+  private pinnedEvents: ReadonlyMap<SessionSeq, SessionEvent<'system/message'>> | undefined
   private batchPublication: SessionEvent | undefined
   /** Single incremental owner of surface acceptance and projection state. */
   private readonly surfaceManager: SurfaceManager
@@ -470,7 +472,7 @@ export class Session {
     }
     // A state that contradicts the window would silently drop model-visible history: the
     // import trusts its nodes for everything at or below the cut and replays only later events.
-    const mismatch = windowResumeMismatch(resume.throughSeq, resume.surface.nodes, window)
+    const mismatch = windowResumeMismatch(resume.throughSeq, resume.surface.nodes, window, resume.pinnedEvents)
     if (mismatch !== undefined) {
       throw new Error(`session window starting at seq ${base} contradicts its resume state: ${mismatch}`)
     }
@@ -480,13 +482,19 @@ export class Session {
   }
 
   /**
-   * Lowest sequence a window restore must load for one resume state: every current surface node, the start of the
-   * current tool declaration series, and every event after the state's cut.
+   * Lowest sequence a window restore must load for one resume state: every unpinned current surface node, the start of
+   * the current tool declaration series, and every event after the state's cut.
    * @param resume - state exported by {@link resumeState}.
    * @returns the first sequence the window must contain.
    */
   static resumeWindowFloor(resume: SessionResumeState): SessionLogOffset {
-    return SessionLogOffset(Math.min(resume.throughSeq + 1, resume.toolSeriesSeq ?? 0, ...resume.surface.nodes))
+    const pinned = resume.pinnedEvents === undefined
+      ? undefined
+      : new Set(resume.pinnedEvents.map(event => event.seq))
+    const unpinnedNodes = pinned === undefined
+      ? resume.surface.nodes
+      : resume.surface.nodes.filter(seq => !pinned.has(seq))
+    return SessionLogOffset(Math.min(resume.throughSeq + 1, resume.toolSeriesSeq ?? 0, ...unpinnedNodes))
   }
 
   private constructor(
@@ -501,8 +509,22 @@ export class Session {
     if (window !== undefined) {
       this.base = window.base
       this.loadPrefix = window.loadPrefix
+      if (window.resume.pinnedEvents !== undefined) {
+        const pinned = new Map<SessionSeq, SessionEvent<'system/message'>>()
+        for (const source of window.resume.pinnedEvents) {
+          if (source.seq >= this.base) continue
+          const accepted = acceptSeedEvent(source, source.seq, 'snapshot')
+          if (accepted.type !== 'system/message') {
+            throw new Error(`pinned resume event at seq ${source.seq} must be a system/message surface event`)
+          }
+          validateSurfaceMetadata(accepted)
+          validateSessionEventData(accepted, `pinned resume event at seq ${source.seq}`)
+          pinned.set(accepted.seq, accepted)
+        }
+        if (pinned.size > 0) this.pinnedEvents = pinned
+      }
     }
-    this.surfaceManager = new SurfaceManager(this.log, this.base, projections, window?.resume.surface)
+    this.surfaceManager = new SurfaceManager(this.log, this.base, projections, window?.resume.surface, this.pinnedEvents)
     const restoredHeader = mode === 'snapshot' ? undefined : validateRestoredSessionHeader(id, header)
     if (seed !== undefined) {
       // Validate the seed to the SAME invariants `append` enforces, so a
@@ -552,8 +574,17 @@ export class Session {
    * @returns the accepted event, or undefined when the log does not contain it.
    */
   eventAt(seq: SessionSeq): SessionEvent | undefined {
-    if (seq < this.base) this.materializePrefix()
+    if (seq < this.base) {
+      const pinned = this.pinnedEvents?.get(seq)
+      if (pinned !== undefined) return pinned
+      this.materializePrefix()
+    }
     return this.log[seq - this.base]
+  }
+
+  /** Read a current surface event from the resident window or pre-window pinned system nodes without loading the prefix. */
+  private surfaceEventAt(seq: SessionSeq): SessionEvent | undefined {
+    return seq < this.base ? this.pinnedEvents?.get(seq) : this.log[seq - this.base]
   }
 
   /**
@@ -568,11 +599,19 @@ export class Session {
       throw new Error(`session "${this.id}" prefix read returned ${prefix.events.length} events; expected ${this.base}`)
     }
     const accepted = prefix.events.map((source, seq) => acceptSeedEvent(source, seq, prefix.eventState))
+    if (this.pinnedEvents !== undefined) {
+      for (const [seq, pinned] of this.pinnedEvents) {
+        if (!isDeepEqualJson(accepted[seq], pinned)) {
+          throw new Error(`session "${this.id}" prefix at seq ${seq} disagrees with pinned resume event`)
+        }
+      }
+    }
     const window = this.log.splice(0)
     for (const event of accepted) this.log.push(event)
     for (const event of window) this.log.push(event)
     this.base = SessionLogOffset(0)
     this.loadPrefix = undefined
+    this.pinnedEvents = undefined
     this.eventsSnapshot = undefined
     this.surfaceManager.rebase(this.base)
   }
@@ -606,14 +645,44 @@ export class Session {
     const requestContext = this.requestContext()
     this.toolHistory()
     const toolSeriesSeq = this.toolHistoryProjection.seriesSeq
+    const throughSeq = SessionSeq(this.seq - 1)
+    const surface = this.surfaceManager.exportState()
+    const pinnedEvents = this.selectPinnedEvents(surface, throughSeq, toolSeriesSeq)
     return structuredClone({
       version: 1,
-      throughSeq: SessionSeq(this.seq - 1),
-      surface: this.surfaceManager.exportState(),
+      throughSeq,
+      surface,
       ...requestHeader === undefined ? {} : { requestHeader },
       ...requestContext === undefined ? {} : { requestContext },
       ...toolSeriesSeq === undefined ? {} : { toolSeriesSeq },
+      ...pinnedEvents === undefined ? {} : { pinnedEvents },
     })
+  }
+
+  /**
+   * Select early `system/message` surface nodes to embed in a resume state so
+   * compaction's untouched system head does not pin the window floor to the
+   * start of the log. Pure function of the logical surface and tool-series
+   * state so complete and window-restored Sessions always export identical
+   * resume states.
+   */
+  private selectPinnedEvents(
+    surface: SurfaceResumeState,
+    throughSeq: SessionSeq,
+    toolSeriesSeq: SessionSeq | undefined,
+  ): readonly SessionEvent<'system/message'>[] | undefined {
+    if (toolSeriesSeq === undefined || surface.replaceGeneration === 0) return undefined
+    const systems: SessionEvent<'system/message'>[] = []
+    const nonSystemSeqs: SessionSeq[] = []
+    for (const seq of surface.nodes) {
+      const event = this.surfaceEventAt(seq)
+      if (event?.type === 'system/message') systems.push(event)
+      else nonSystemSeqs.push(seq)
+    }
+    if (systems.length === 0) return undefined
+    const restFloor = Math.min(throughSeq + 1, toolSeriesSeq, ...nonSystemSeqs)
+    const pinned = systems.filter(event => restFloor - event.seq > 1)
+    return pinned.length === 0 ? undefined : pinned
   }
 
   /** Start the incremental folds of a window restore at its resume state instead of the log start. */
@@ -973,7 +1042,7 @@ export class Session {
       // Surface sequences are built from this.log — seq is always a valid
       // index by construction. The non-null assertion expresses that invariant.
       // oxlint-disable-next-line typescript/no-non-null-assertion
-      const msg = this.deriveEventMessage(this.log[seq - this.base]!)
+      const msg = this.deriveEventMessage(this.surfaceEventAt(seq)!)
       // A surface node is one of the five message-producing types, but an
       // empty-content assistant/message (a max-tokens step that hosts only
       // usage) derives to null and must not enter the transcript.

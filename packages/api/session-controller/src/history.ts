@@ -4,8 +4,10 @@ import type { Context } from '@deepseek-ai/cordis'
 import {
   isAppendSurfaceEvent,
   SessionLogOffset,
+  SessionSeq,
 } from '@deepseek-ai/dsh-session'
 import type {
+  Session,
   SessionEvent,
   SessionHeader,
   SessionId,
@@ -24,6 +26,7 @@ import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import type {
   SessionAddress,
   SessionEventEntry,
+  SessionEventsPage,
   SessionHistoryRecord,
   SessionPageRequest,
   SessionProjectionBaseline,
@@ -176,6 +179,139 @@ export function paginate(
     throw new RemoteError('gateway/internal', 'complete session log pagination fell below its start', {})
   }
   return page
+}
+
+/**
+ * Cut one message-aligned backwards page from a live Session's resident event
+ * suffix without reading below `session.firstResidentSeq`.
+ *
+ * Accessing `observation.events` on a window-resumed live Session calls
+ * `session.snapshotEvents(0, seq)`, which synchronously invokes
+ * `materializePrefix()` and decodes the entire stored log into RAM just to
+ * serve the newest page. Slicing progressively wider windows inside
+ * `[firstResidentSeq, end)` keeps live Session opens and switches O(page) and
+ * avoids copying the whole log even for fully resident Sessions.
+ * @param session - live Session at the exact observation cut.
+ * @param request - validated page request.
+ * @param maxBytes - serialized-record byte budget; `0` keeps the message/Turn limits alone.
+ * @param firstEvents - first event count to slice under a byte budget.
+ * @param observedCursor - exact inclusive observation cut (`session.seq - 1` or `-1`).
+ * @returns the page when satisfied within the resident suffix, or `undefined` to fall back.
+ */
+export function tryPaginateLiveSession(
+  session: Session,
+  request: Omit<SessionPageRequest, 'address'> & { readonly maxMessages: number },
+  maxBytes = 0,
+  firstEvents = SESSION_WINDOW_FIRST_EVENTS,
+  observedCursor?: SessionSeqCursor,
+): SessionEventsPage | undefined {
+  const liveCursor: SessionSeqCursor = observedCursor ?? (session.seq === 0 ? -1 : SessionSeq(session.seq - 1))
+  const cursor: SessionSeqCursor = request.throughSeq === undefined ? liveCursor
+    : request.throughSeq === -1 ? -1 : SessionSeq(request.throughSeq)
+  if (cursor > liveCursor) {
+    throw new RemoteError('gateway/bad-request', `session history cut ${String(cursor)} exceeds ${String(liveCursor)}`, {})
+  }
+  if (cursor === -1) return { cursor: -1, records: [], hasMore: false }
+  const end = SessionLogOffset(Math.min(cursor + 1, request.beforeSeq ?? cursor + 1))
+  if (end === 0) return { cursor, records: [], hasMore: false }
+  const residentBase = session.firstResidentSeq
+  if (end <= residentBase) return undefined
+  const residentSpan = end - residentBase
+  const bounds = windowReadBounds(request, maxBytes, firstEvents)
+  const candidates: number[] = []
+  for (const bound of bounds) {
+    const clamped = Math.min(bound, residentSpan)
+    if (candidates.at(-1) !== clamped) candidates.push(clamped)
+  }
+  if (candidates.at(-1) !== residentSpan) candidates.push(residentSpan)
+  for (const span of candidates) {
+    const sliceBase = SessionLogOffset(end - span)
+    // oxlint-disable-next-line typescript/no-deprecated -- Bounded resident slice avoids full-log snapshot and prefix materialization.
+    const events = session.snapshotEvents(sliceBase, end)
+    const page = paginateSlice(
+      events,
+      sliceBase,
+      end,
+      request.maxMessages,
+      request.turnWindow,
+      maxBytes,
+    )
+    if (page !== undefined) {
+      return { cursor, records: pageRecords(page.events), hasMore: page.hasMore }
+    }
+  }
+  return undefined
+}
+
+/**
+ * Paginate a live Session without invoking `materializePrefix()` on a
+ * window-restored log. Tries the synchronous resident suffix first; when a
+ * window-resumed Session (`firstResidentSeq > 0`) needs older events below
+ * `firstResidentSeq`, reads only the needed persisted prefix window from
+ * `sessionQuery.readWindow` and stitches any resident tail above it.
+ * @param ctx - Host context owning Session Query.
+ * @param session - live Session matching the exact observation cut.
+ * @param request - validated page request.
+ * @param maxBytes - serialized-record byte budget; `0` keeps the message/Turn limits alone.
+ * @param firstEvents - first event count to slice under a byte budget.
+ * @param observedCursor - exact inclusive observation cut (`session.seq - 1` or `-1`).
+ * @param signal - caller cancellation for persisted prefix window reads.
+ * @returns the message-aligned page, or `undefined` to fall back to the full observation.
+ */
+export async function paginateLiveSession(
+  ctx: Context,
+  session: Session,
+  request: Omit<SessionPageRequest, 'address'> & { readonly maxMessages: number },
+  maxBytes: number,
+  firstEvents: number,
+  observedCursor: SessionSeqCursor,
+  signal: AbortSignal,
+): Promise<SessionEventsPage | undefined> {
+  const resident = tryPaginateLiveSession(session, request, maxBytes, firstEvents, observedCursor)
+  if (resident !== undefined) return resident
+  const residentBase = session.firstResidentSeq
+  if (residentBase <= 0 || observedCursor === -1) return undefined
+  const cursor: SessionSeqCursor = request.throughSeq === undefined ? observedCursor
+    : request.throughSeq === -1 ? -1 : SessionSeq(request.throughSeq)
+  if (cursor === -1) return { cursor: -1, records: [], hasMore: false }
+  const end = SessionLogOffset(Math.min(cursor + 1, request.beforeSeq ?? cursor + 1))
+  if (end === 0) return { cursor, records: [], hasMore: false }
+  const prefixEnd = end <= residentBase ? end : residentBase
+  // When `end > residentBase`, `tryPaginateLiveSession` already confirmed the
+  // resident tail alone does not satisfy the page budget, so it is small.
+  // oxlint-disable-next-line typescript/no-deprecated -- Bounded resident suffix avoids prefix materialization.
+  const residentTail = end <= residentBase ? [] : session.snapshotEvents(residentBase, end)
+  const bounds = windowReadBounds(request, maxBytes, firstEvents)
+  for (const maxEvents of bounds) {
+    signal.throwIfAborted()
+    const read = await readStoredWindow(ctx, session.id, {
+      beforeSeq: prefixEnd,
+      maxEvents,
+      projections: false,
+      signal,
+    })
+    if (read === undefined) return undefined
+    if (read.window.header.createdAt !== session.header.createdAt
+      || read.window.inheritedEventCount !== session.inheritedEventCount) {
+      return undefined
+    }
+    if (prefixEnd > 0 && read.window.events.at(-1)?.seq !== prefixEnd - 1) return undefined
+    const windowEvents = read.window.events
+    const combined = residentTail.length === 0 ? windowEvents : [...windowEvents, ...residentTail]
+    const windowBase = SessionLogOffset(windowEvents[0]?.seq ?? prefixEnd)
+    const page = paginateSlice(
+      combined,
+      windowBase,
+      end,
+      request.maxMessages,
+      request.turnWindow,
+      maxBytes,
+    )
+    if (page !== undefined) {
+      return { cursor, records: pageRecords(page.events), hasMore: page.hasMore }
+    }
+  }
+  return undefined
 }
 
 /**

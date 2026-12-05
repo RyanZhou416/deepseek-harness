@@ -57,9 +57,9 @@ kind: "package-reference"
 
 ### list_agents
 
-返回 `{ running, limit, agents }`。容量来自共享名额池，包含启动中、空闲驻留、停止中和外部子级，不包含根。调低上限后 `running` 可以超过 `limit`。该观察值不预留名额，也不由成员列表或轮次状态推算。
+返回 `{ running, limit, agents }`；当当前页之后仍有匹配项时附带可选分页字段（`hasMore`、`offset`、`pageLimit` 与 `alsoRunning`）。容量来自共享名额池，包含启动中、空闲驻留、停止中和外部子级，不包含根。调低上限后 `running` 可以超过 `limit`。该观察值不预留名额，也不由成员列表或轮次状态推算。
 
-按稳定前序列出根与所有可达的可继续后代，包括调用方。每行包含 `name`、`status`；根和可继续后代还包含 `description`。根的名称为 `lead`，描述为 `root agent`；后代的名称是其相对根的完整路径，描述是其创建标签。目录条目没有名称的子级及其下所有后代以 Session id 列出。在线状态为 `running` 或 `inactive`。外部条目被省略，且不读取其子 Session；可读的一次性子级仍作为遍历节点。未知模式与不可读目录产生状态为 `unsupported`、`corrupt` 或 `unavailable` 的行；该状态表示这一行自身的后代目录无法读取，该行本身仍可寻址。普通 Session 分叉形成独立的 subagent 树。
+按稳定前序列出根与可达的可继续后代，包括调用方，支持可选参数 `status`、大小写不敏感子串 `query`、`limit`（`1`–`500`，默认 `100`）与 `offset`（默认 `0`）。传入 `status: "running"` 时直接读取在线驻留激活而不扫描冷目录。每行包含 `name`、`status`；根和可继续后代还包含 `description`。根的名称为 `lead`，描述为 `root agent`；后代的名称是其相对根的完整路径，描述是其创建标签。目录条目没有名称的子级及其下所有后代以 Session id 列出。在线状态为 `running` 或 `inactive`。外部条目被省略，且不读取其子 Session；可读的一次性子级仍作为遍历节点。未知模式与不可读目录产生状态为 `unsupported`、`corrupt` 或 `unavailable` 的行；该状态表示这一行自身的后代目录无法读取，该行本身仍可寻址。普通 Session 分叉形成独立的 subagent 树。
 
 -----
 
@@ -81,7 +81,7 @@ kind: "package-reference"
 
 ### 列表投影
 
-`list_agents` 解析调用方的在线根，从根开始无游标遍历目录，并通过在线 Agent 注册表细化活动状态。名称取自每个 `listDescendants()` 行的 `path`。未知模式附带诊断并继续遍历；不可读目录停止对应分支。可达目录之外的 Session 无法被发现。
+`list_agents` 解析调用方的在线根：当 `status` 为 `"running"` 时直接使用 `liveDescendants()`，否则通过有界 `listDescendantsPage()` 在收集满 `offset + limit` 条匹配项与 1 条前瞻匹配后即停止遍历，并通过在线 Agent 注册表细化活动状态。名称取自每行的 `path`。未知模式附带诊断并继续遍历；不可读目录停止对应分支。可达目录之外的 Session 无法被发现。
 
 ### 源码地图
 

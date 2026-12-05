@@ -307,9 +307,24 @@ interface UnitCell {
  * registrant would own the disposer, and its session ending would strip the
  * projection from every other live session.
  */
+interface ViewedCheckpointEntry {
+  readonly ver: number
+  readonly val: unknown
+  readonly ok: boolean
+  readonly view?: unknown
+}
+
 interface Registration {
   readonly def: ErasedDefinition
   readonly cells: WeakMap<Session, UnitCell>
+  /**
+   * Validated wire views cached per stored checkpoint row object.
+   * Tied to this registration (dropped on reload/re-registration) and keyed weakly
+   * by row identity (dropped on cache eviction or replacement), avoiding repeated
+   * Zod validation of huge rows like `turnOutline` and `subagentCatalog` on every
+   * Session switch or projection page read.
+   */
+  readonly viewedCheckpoints: WeakMap<ProjectionCheckpointRow, ViewedCheckpointEntry>
   /**
    * Live registrants sharing this unit. `0` marks a released predecessor: only
    * `checkpoint()` reads its cells through the registry, while a retained handle
@@ -481,7 +496,7 @@ export class SessionProjectionRegistry extends Service {
       const key = erased.key
       const existing = this.registrations.get(key)
       if (existing === undefined || existing.refs === 0) {
-        registration = { def: erased, cells: new WeakMap(), refs: 1 }
+        registration = { def: erased, cells: new WeakMap(), viewedCheckpoints: new WeakMap(), refs: 1 }
         this.registrations.set(key, registration)
         this.summaryKeySet = undefined
         this.liveKeySet = undefined
@@ -917,13 +932,21 @@ export class SessionProjectionRegistry extends Service {
       if (excludeKeys?.has(def.key)) continue
       const row = checkpoint[def.key]
       if (row === undefined || row.ver !== def.stateVersion) continue
+      const cached = registration.viewedCheckpoints.get(row)
+      if (cached !== undefined && cached.ver === row.ver && cached.val === row.val) {
+        if (cached.ok) values[def.key] = cached.view
+        continue
+      }
       let state: unknown
       try {
         state = def.stateSchema.parse(row.val)
       } catch {
+        registration.viewedCheckpoints.set(row, { ver: row.ver, val: row.val, ok: false })
         continue
       }
-      values[def.key] = def.wire.viewSchema.parse(def.wire.view(state))
+      const viewed = def.wire.viewSchema.parse(def.wire.view(state))
+      registration.viewedCheckpoints.set(row, { ver: row.ver, val: row.val, ok: true, view: viewed })
+      values[def.key] = viewed
     }
     return values
   }

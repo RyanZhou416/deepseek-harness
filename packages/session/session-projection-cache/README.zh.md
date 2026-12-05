@@ -49,7 +49,7 @@ kind: "package-reference"
 |---|---|---|
 | `writeEveryEvents` | 必填 | 在各必写点之间强制一次持久检查点写入的每会话已提交事件数 |
 | `writeIntervalMs` | 必填 | 各必写点之间脏检查点最长可保持未写入的时间 |
-| `maxRetainedBytes` | `268435456`（256 MiB） | 常驻的检查点序列化字节总量上限；记录按需载入并按最近最少使用顺序常驻，直到该预算需要空间。后台保留过程也用该预算约束介质：最新的记录保持完整，更旧的记录只保留列表提示行（`title`、`sessionListMetadata`），两者皆无时删除 |
+| `maxRetainedBytes` | `268435456`（256 MiB） | 常驻的检查点序列化字节总量上限；记录按需载入并按最近最少使用顺序常驻，直到该预算需要空间。后台保留过程也用该预算约束介质：最新的记录保持完整，更旧的记录只保留列表提示行（`title`、`sessionListMetadata` 以及不超过 512 字节的小型 `subagentCatalog` 行），均无时删除 |
 | `compactionBatchSize` | `16` | 后台保留过程在两次事件循环让出之间读取的记录条数；每条记录是一次介质读取加一次 schema 校验 |
 | `compactionStartDelayMs` | `10000` | 初始化后到保留过程启动的延迟，让启动请求先得到服务 |
 
@@ -63,18 +63,18 @@ kind: "package-reference"
 
 域以按需读取方式打开本缓存：打开只付键索引的代价而不是整份语料，一条记录只在列表、折叠或恢复需要它时才被读出（并按记录 schema 校验）。已载入记录按最近最少使用顺序常驻，直到 `maxRetainedBytes` 需要空间，因此长历史不会为无人使用的记录占用堆；释放一条记录只让它的下一次读取变贵，介质保留每个值。
 
-后台保留过程同时约束介质。它在初始化后延迟 `compactionStartDelayMs` 启动，以不驻留的方式流式读取每条存储记录（每条一次异步介质读取加一次 schema 校验），并每 `compactionBatchSize` 条记录让出事件循环，因此从不阻塞请求处理。记录按各自最高检查点 `seq` 排序——提交得越远的会话行越新——最新的记录保持完整，直到达到预算。其余记录被替换为仅保留身份与列表提示行 `title`、`sessionListMetadata` 的轻量记录，因此列表面仍能为该会话命名和排序而无需打开它；两行皆无的记录被删除。被保留的记录保留每一行，因此缓存读取与 `readWindow` 的完整检查点门槛与之前完全一致；轻量记录刻意不完整，该门槛对它仍回退到精确观察。被丢弃的折叠行只是一条折叠捷径，绝不是丢失的值。即使最新的单条记录本身就超过预算，它也总会保留。保留过程运行期间被缓存写入过的记录会被跳过，因此新的检查点绝不会被更旧的切点覆盖；维护写入失败时警告并结束本轮、留待下次启动重试，域关闭时同样结束。
+后台保留过程同时约束介质。它在初始化后延迟 `compactionStartDelayMs` 启动，以不驻留的方式流式读取每条存储记录（每条一次异步介质读取加一次 schema 校验），并每 `compactionBatchSize` 条记录让出事件循环，因此从不阻塞请求处理。记录按各自最高检查点 `seq` 排序——提交得越远的会话行越新——最新的记录保持完整，直到达到预算。其余记录被替换为仅保留身份与列表提示行 `title`、`sessionListMetadata` 以及不超过 512 字节的小型 `subagentCatalog` 行（如空叶子子代理）的轻量记录，因此列表与子代理树发现仍无需打开冷日志；这些行皆无的记录被删除。被保留的记录保留每一行，因此缓存读取与 `readWindow` 的完整检查点门槛与之前完全一致；轻量记录刻意不完整，该门槛对它仍回退到精确观察。被丢弃的折叠行只是一条折叠捷径，绝不是丢失的值。即使最新的单条记录本身就超过预算，它也总会保留。保留过程运行期间被缓存写入过的记录会被跳过，因此新的检查点绝不会被更旧的切点覆盖；维护写入失败时警告并结束本轮、留待下次启动重试，域关闭时同样结束。
 
 
 ### 读取缓存值
 
-`cachedSnapshot(meta, keys?)` 是只读面：从存储域的有界常驻集同步提供客户端值，常驻集已释放的记录在需要时按需从介质读出。`cachedSnapshotAsync(meta, keys?)` 为遍历整个语料的处理提供同样的视图：常驻集未持有的记录以异步方式读取且不驻留。它接受生命周期身份（`formatVersion`、`createdAt`、`cwd`、`isSeeded`）与 header 匹配的记录，把其中版本和 schema 均匹配的 key 作为一个 block 提供，其 `asOfSeq` 是所服务各行中最低的水位。这个水位是存储记录自己的：header 作证不了 inherited cut，也作证不了行序号与消费者稍后打开的日志可比，因此 Session list 把该 block 标为 `cached`，客户端让建连后的 Session 产出的任何值覆盖它。某一行也可能冻结在写入前投影单元被释放的那一刻，因此它的水位落后于日志的程度可能超过最近一次检查点间隔。在同一格式代内，cut 在 fork 时写死，不能区分其他字段区分不了的生命周期，而只读视图也从不播种 fold，所以 seeded（fork 出来的）会话与 unseeded 会话被同样地提供。`cachedPredecessorTitle(meta)` 是跨 Session 格式 edge 的更窄列表专用例外：生命周期匹配且已通过结构准入的 predecessor record 只能公开与当前版本兼容的 `title` row，因为 title 文本在相邻 edge 之间保持不变。其他 predecessor row 仍不可用。`coldSnapshot(meta, inheritedEventCount, events)` 是 fold 面：接受精确切点与完整有序日志，在折叠时跳过已检查点化的前缀，并在自身不读取持久化层的情况下刷新记录。
+`cachedSnapshot(meta, keys?)` 是只读面：从存储域的有界常驻集同步提供客户端值，常驻集已释放的记录在需要时按需从介质读出。`cachedSnapshotAsync(meta, keys?)` 为遍历整个语料的处理提供同样的视图：常驻集未持有的记录以异步方式读取且不驻留。它接受生命周期身份（`formatVersion`、`createdAt`、`cwd`、`isSeeded`）与 header 匹配的记录，把其中版本和 schema 均匹配的 key 作为一个 block 提供，其 `asOfSeq` 是所服务各行中最低的水位。这个水位是存储记录自己的：header 作证不了 inherited cut，也作证不了行序号与消费者稍后打开的日志可比，因此 Session list 把该 block 标为 `cached`，客户端让建连后的 Session 产出的任何值覆盖它。某一行也可能冻结在写入前投影单元被释放的那一刻，因此它的水位落后于日志的程度可能超过最近一次检查点间隔。在同一格式代内，cut 在 fork 时写死，不能区分其他字段区分不了的生命周期，而只读视图也从不播种 fold，所以 seeded（fork 出来的）会话与 unseeded 会话被同样地提供。`cachedPredecessorTitle(meta)` 是跨 Session 格式 edge 的更窄列表专用例外：生命周期匹配且已通过结构准入的 predecessor record 只能公开与当前版本兼容的 `title` row，因为 title 文本在相邻 edge 之间保持不变。其他 predecessor row 仍不可用。`coldSnapshot(meta, inheritedEventCount, events)` 是 fold 面：接受精确切点与完整有序日志，在折叠时跳过已检查点化的前缀，并在自身不读取持久化层的情况下刷新记录，同时保留水位未领先于所观察日志末尾的既有 `$resume` 与 `$ext:*` 行。
 
 ### 缓存保证什么
 
 `cachedSnapshot` 可选的第三个参数 `excludeKeys` 会在注册表校验状态或构造 wire 值之前跳过不需要的行。排除优先于所选 key，仅影响这次读取，完整存储检查点仍可用于显式读取与 hydration。返回的水位仍只覆盖实际提供的行。
 
-日志领先，缓存跟随：活会话检查点先把会话的缓冲事件持久化，然后才保存缓存记录。因此崩溃可能让缓存落后于日志，但绝不会让缓存领先。读取和写入共享存储域内一致的内存状态；逐单元写入链只在持久化成功后修改内存。每个带版本戳的记录必须匹配当前运行单元的 schema 与生命周期身份（`formatVersion`、`createdAt`、`cwd`、`isSeeded`）；fold 面（`hydratePrepared`、`coldSnapshot` 与检查点写入）还要求精确的 `inheritedEventCount`，因此从另一会话格式代或 fork 切点折叠出的行不能播种调用方。JSON 后端把每条记录存于仅所有者可访问的 `<root>/session_projcache/sessions/<id>.json` 目录树中。Domain 读取校验保留检查点值中的所有自有 JSON 键，包括不透明元数据中的 `__proto__` 与 `constructor`。它拒绝无法无损完成 JSON 往返的值，并与检查点写入使用相同规则。随后，每个 projection 用自己的 `stateSchema` 校验 hydration 状态；承载不透明 JSON 的字段需要使用保留其键的校验器。
+日志领先，缓存跟随：活会话检查点先把会话的缓冲事件持久化，然后才保存缓存记录。因此崩溃可能让缓存落后于日志，但绝不会让缓存领先。读取和写入共享存储域内一致的内存状态；逐单元写入链只在持久化成功后修改内存。每个带版本戳的记录必须匹配当前运行单元的 schema 与生命周期身份（`formatVersion`、`createdAt`、`cwd`、`isSeeded`）；fold 面（`hydratePrepared`、`coldSnapshot` 与检查点写入）还要求精确的 `inheritedEventCount`，因此从另一会话格式代或 fork 切点折叠出的行不能播种调用方。JSON 后端把每条记录以紧凑 JSON 存于仅所有者可访问的 `<root>/session_projcache/sessions/<id>.json` 目录树中。Domain 读取校验保留检查点值中的所有自有 JSON 键，包括不透明元数据中的 `__proto__` 与 `constructor`。它拒绝无法无损完成 JSON 往返的值，并与检查点写入使用相同规则。随后，每个 projection 用自己的 `stateSchema` 校验 hydration 状态；承载不透明 JSON 的字段需要使用保留其键的校验器。
 
 活会话检查点写入还会在同一切点把会话的 `resumeState()` 存到保留的 `$resume` 行。写入前会按它所覆盖的事件审计该状态：切点及之前的 surface 事件必须是状态中的节点，或被替换遮蔽；与日志矛盾的状态不会写成该行（记录保留其他行），下一次恢复因此读取完整日志，而不是信任它。`windowResume(id)` 校验该行，并连同窗口恢复必须加载的最低序号一起返回，该序号受单元行恢复锚点约束；`hydratePrepared(session, events, baseSeq)` 从存储的行折叠这样的窗口。没有可用 `$resume` 行的记录（包括被保留策略缩减为列表提示的记录）不规划窗口恢复。
 

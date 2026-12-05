@@ -200,8 +200,8 @@ describe('Tree-owned task boards', () => {
     const task = await ctx.agentTeams.createTask(lead, { subject: 'work', description: 'retained assignment' })
     const entered = Promise.withResolvers<undefined>()
     const release = Promise.withResolvers<undefined>()
-    const discover = ctx.subagents.listDescendants.bind(ctx.subagents)
-    vi.spyOn(ctx.subagents, 'listDescendants').mockImplementationOnce(async (...args) => {
+    const discover = ctx.subagents.resolveContinuableDescendant.bind(ctx.subagents)
+    vi.spyOn(ctx.subagents, 'resolveContinuableDescendant').mockImplementationOnce(async (...args) => {
       entered.resolve(undefined)
       await release.promise
       return discover(...args)
@@ -920,6 +920,19 @@ describe('Task-board persistence', () => {
     await expect(ctx.agentTeams.updateTask(lead, { taskId, expectedRevision: 1, action: 'claim' }))
       .rejects.toMatchObject({ code: 'TEAM_TASK_PERSISTENCE_UNCONFIRMED' })
     expect(ctx.agentTeams.getTask(lead, taskId)).toMatchObject({ revision: 2, ownerId: lead.id })
+  })
+
+  it('reassigns to live and direct descendants without running full listDescendants traversal', async () => {
+    const { ctx, lead } = await setup(['hang'])
+    const child = await spawn(ctx, lead, 'worker')
+    await waitRunning(ctx, child.childId)
+    const task = await ctx.agentTeams.createTask(lead, { subject: 'fast assign', description: 'skip full tree walk' })
+    const listDescendantsSpy = vi.spyOn(ctx.subagents, 'listDescendants')
+    const assigned = await ctx.agentTeams.updateTask(lead, {
+      taskId: task.id, expectedRevision: task.revision, action: 'reassign', owner: child.childId,
+    })
+    expect(assigned).toMatchObject({ ownerId: child.childId, ownerName: 'agent-1' })
+    expect(listDescendantsSpy).not.toHaveBeenCalled()
   })
 
 })

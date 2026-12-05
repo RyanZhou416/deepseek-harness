@@ -1204,3 +1204,38 @@ describe('checkpoint extension validation', () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('"throwing" validation failed'))
   })
 })
+
+describe('viewCheckpoint memoization', () => {
+  it('memoizes validated wire views per row object identity and invalidates on replacement or failure', async () => {
+    const { ctx } = await harness()
+    const viewSpy = vi.fn((state: { marks: string[] }) => ({ marks: [...state.marks] }))
+    await ctx.sessionProjections.register({
+      ...marksUnit(),
+      wire: {
+        viewSchema: marksUnit().wire.viewSchema,
+        view: viewSpy,
+      },
+    })
+    const row = { ver: 1, seq: SessionSeq(2), val: { marks: ['a', 'b'] } }
+    const checkpoint = { 'test/marks': row }
+
+    const first = ctx.sessionProjections.viewCheckpoint(checkpoint)
+    const second = ctx.sessionProjections.viewCheckpoint(checkpoint)
+    expect(first['test/marks']).toEqual({ marks: ['a', 'b'] })
+    expect(second['test/marks']).toBe(first['test/marks'])
+    expect(viewSpy).toHaveBeenCalledTimes(1)
+
+    // A replaced row object recomputes cleanly.
+    const third = ctx.sessionProjections.viewCheckpoint({
+      'test/marks': { ver: 1, seq: SessionSeq(3), val: { marks: ['c'] } },
+    })
+    expect(third['test/marks']).toEqual({ marks: ['c'] })
+    expect(viewSpy).toHaveBeenCalledTimes(2)
+
+    // An invalid row caches its rejection without re-invoking view.
+    const invalidRow = { ver: 1, seq: SessionSeq(4), val: { marks: 'invalid' } }
+    expect(ctx.sessionProjections.viewCheckpoint({ 'test/marks': invalidRow })).toEqual({})
+    expect(ctx.sessionProjections.viewCheckpoint({ 'test/marks': invalidRow })).toEqual({})
+    expect(viewSpy).toHaveBeenCalledTimes(2)
+  })
+})

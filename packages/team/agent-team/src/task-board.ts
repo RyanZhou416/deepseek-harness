@@ -235,8 +235,7 @@ export class TeamTaskBoard {
   /** Resolve a task owner through the same durable tree used by Agent discovery. */
   private async resolveAssignee(root: Agent, target: SessionId, signal?: AbortSignal): Promise<{ ownerId: SessionId; ownerName?: string }> {
     if (target === root.id) return { ownerId: target, ownerName: this.ctx.subagents.namesOf(root).self }
-    const descendants = await this.ctx.subagents.listDescendants(root.id, signal)
-    const member = descendants.find(entry => entry.kind !== 'diagnostic' && entry.mode === 'continuable' && entry.id === target)
+    const member = await this.ctx.subagents.resolveContinuableDescendant(root, target, signal)
     if (member !== undefined) return { ownerId: target, ...member.path === undefined ? {} : { ownerName: member.path } }
     throw new TeamError(`agent "${target}" is not a continuable descendant of this task board's root`, 'TEAM_MEMBER_NOT_FOUND')
   }

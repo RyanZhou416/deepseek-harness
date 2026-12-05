@@ -70,6 +70,12 @@ export interface DomainSpec {
    */
   readonly layout?: 'single' | 'per-record'
   /**
+   * Hint for document-based backends to omit pretty-printing whitespace when
+   * writing documents (for example, derived caches with large records). Row
+   * stores ignore it, and readers accept both formats interchangeably.
+   */
+  readonly compact?: boolean
+  /**
    * Older domain versions whose stored records the current record schemas
    * also accept (the declaring owner vouches for that, typically by
    * declaring the fields older records lack as optional). Ordinary reads admit
@@ -156,6 +162,9 @@ export function defineDomain<S extends DomainSpec>(spec: S): S {
       throw new Error(`domain '${spec.name}' invalidRecords must be 'backup-and-skip' when present, got ${policy}`)
     }
   }
+  if (spec.compact !== undefined && typeof spec.compact !== 'boolean') {
+    throw new Error(`domain '${spec.name}' compact must be a boolean when present, got ${String(spec.compact)}`)
+  }
   for (const table of Object.keys(spec.tables)) {
     if (!UNIT_NAME_RE.test(table)) {
       throw new Error(`domain '${spec.name}' table name '${table}' must match ${UNIT_NAME_RE}`)
@@ -183,5 +192,6 @@ export function descriptorOf(spec: DomainSpec): KvUnitDescriptor {
     hasGlobal: spec.global !== undefined,
     ...spec.layout === undefined ? {} : { layout: spec.layout },
     ...spec.compatibleVersions === undefined ? {} : { compatibleVersions: spec.compatibleVersions },
+    ...spec.compact === undefined ? {} : { compact: spec.compact },
   }
 }

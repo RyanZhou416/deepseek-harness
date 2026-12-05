@@ -166,12 +166,14 @@ export function deriveEventMessage(
  * @param throughSeq - last event the resume state covers.
  * @param nodes - current surface event sequences the state carries.
  * @param events - stored window events in seq order.
+ * @param pinnedEvents - optional pre-window pinned surface events carried by the resume state.
  * @returns a fixed diagnostic when the state contradicts the window, or undefined when it does not.
  */
 export function windowResumeMismatch(
   throughSeq: SessionSeq,
   nodes: readonly SessionSeq[],
   events: readonly SessionEvent[],
+  pinnedEvents?: readonly SessionEvent[],
 ): string | undefined {
   const first = events[0]
   const last = events.at(-1)
@@ -203,6 +205,22 @@ export function windowResumeMismatch(
     if (event === undefined) return `the resume surface node ${Number(node)} has no event in the window`
     if (event.surfaceOp === undefined || !SURFACE_EVENT_TYPES.has(event.type)) {
       return `the resume surface node ${Number(node)} (${event.type}) is not a surface event`
+    }
+  }
+  if (pinnedEvents !== undefined) {
+    const seenPinned = new Set<SessionSeq>()
+    for (const pinned of pinnedEvents) {
+      if (pinned.type !== 'system/message' || !Object.hasOwn(pinned, 'surfaceOp')) {
+        return `the pinned surface event ${Number(pinned.seq)} must be a system/message surface event`
+      }
+      if (seenPinned.has(pinned.seq)) return `the pinned surface event ${Number(pinned.seq)} is duplicated`
+      seenPinned.add(pinned.seq)
+      if (!nodeSet.has(pinned.seq)) return `the pinned surface event ${Number(pinned.seq)} is not in the resume nodes`
+      if (pinned.seq < first.seq) continue
+      const event = bySeq.get(pinned.seq)
+      if (event === undefined || !isDeepEqualJson(pinned, event)) {
+        return `the pinned surface event ${Number(pinned.seq)} disagrees with the window`
+      }
     }
   }
   return undefined
@@ -534,8 +552,11 @@ function replacementRange(
  * Deep structural equality over the session-event JSON value domain
  * (null/boolean/number/string, arrays, plain objects). Replaces
  * `node:util`'s isDeepStrictEqual to keep this module browser-safe.
+ * @param a - first plain JSON value.
+ * @param b - second plain JSON value.
+ * @returns true when both values are structurally identical.
  */
-function isDeepEqualJson(a: unknown, b: unknown): boolean {
+export function isDeepEqualJson(a: unknown, b: unknown): boolean {
   if (a === b) return true
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
@@ -609,6 +630,7 @@ function planSurfaceEvent(
   baseSeq: SessionLogOffset,
   projections: readonly SessionMessageProjection[],
   candidates?: readonly SessionEvent[],
+  pinnedEvents?: ReadonlyMap<SessionSeq, SessionEvent>,
 ): SurfacePlan | undefined {
   if (event.seq !== expectedSeq) {
     throw new Error(`session event seq ${event.seq} is not contiguous; expected ${expectedSeq}`)
@@ -616,6 +638,7 @@ function planSurfaceEvent(
   const surfaceOp = validateSurfaceMetadata(event)
   const read = (seq: number): SessionEvent | undefined => {
     const index = seq - baseSeq
+    if (index < 0) return pinnedEvents?.get(SessionSeq(seq))
     return index < events.length ? events[index] : candidates?.[index - events.length]
   }
   assertDeveloperHeader(event, read)
@@ -657,8 +680,9 @@ function applySurfaceEvent(
   events: readonly SessionEvent[],
   baseSeq: SessionLogOffset,
   projections: readonly SessionMessageProjection[],
+  pinnedEvents?: ReadonlyMap<SessionSeq, SessionEvent>,
 ): SurfaceFoldReplacement | undefined {
-  const plan = planSurfaceEvent(state, event, expectedSeq, events, baseSeq, projections)
+  const plan = planSurfaceEvent(state, event, expectedSeq, events, baseSeq, projections, undefined, pinnedEvents)
   return applySurfacePlan(state, plan)
 }
 
@@ -725,6 +749,7 @@ export class SurfaceManager implements SessionSurface {
    * @param baseSeq - Absolute sequence of the window's first event.
    * @param projections - live borrowed definitions; removing a used definition invalidates further reads.
    * @param resume - fold state through an event inside the window; later window events are folded from it.
+   * @param pinnedEvents - pre-window pinned surface events retained for system-head reads without prefix materialization.
    * @throws when `resume` names a message projection missing from `projections`.
    */
   constructor(
@@ -732,6 +757,7 @@ export class SurfaceManager implements SessionSurface {
     private baseSeq: SessionLogOffset = SessionLogOffset(0),
     private readonly projections: readonly SessionMessageProjection[] = [],
     resume?: SurfaceResumeState,
+    private pinnedEvents?: ReadonlyMap<SessionSeq, SessionEvent>,
   ) {
     this._lastProcessedSeq = baseSeq === 0 ? -1 : SessionSeq(baseSeq - 1)
     if (resume !== undefined) {
@@ -774,6 +800,7 @@ export class SurfaceManager implements SessionSurface {
    */
   rebase(baseSeq: SessionLogOffset): void {
     this.baseSeq = baseSeq
+    if (baseSeq === 0) this.pinnedEvents = undefined
   }
 
   /**
@@ -787,7 +814,7 @@ export class SurfaceManager implements SessionSurface {
     this._pendingPlan = {
       event,
       expectedSeq,
-      plan: planSurfaceEvent(this._state, event, expectedSeq, this.log, this.baseSeq, this.projections),
+      plan: planSurfaceEvent(this._state, event, expectedSeq, this.log, this.baseSeq, this.projections, undefined, this.pinnedEvents),
     }
   }
 
@@ -803,7 +830,8 @@ export class SurfaceManager implements SessionSurface {
     if (events.every(event => (event.surfaceOp === undefined || event.surfaceOp === 'append')
       && !this.projections.some(projection => projection.type === event.type))) {
       const plans = events.map((event, index) => planSurfaceEvent(
-        this._state, event, SessionSeq(this.baseSeq + this.log.length + index), this.log, this.baseSeq, this.projections, events,
+        this._state, event, SessionSeq(this.baseSeq + this.log.length + index),
+        this.log, this.baseSeq, this.projections, events, this.pinnedEvents,
       ))
       return () => {
         for (const plan of plans) applySurfacePlan(this._state, plan)
@@ -819,7 +847,8 @@ export class SurfaceManager implements SessionSurface {
     }
     const plans = events.map((event, index) => {
       const plan = planSurfaceEvent(
-        state, event, SessionSeq(this.baseSeq + this.log.length + index), this.log, this.baseSeq, this.projections, events,
+        state, event, SessionSeq(this.baseSeq + this.log.length + index),
+        this.log, this.baseSeq, this.projections, events, this.pinnedEvents,
       )
       applySurfacePlan(state, plan)
       return plan
@@ -867,7 +896,7 @@ export class SurfaceManager implements SessionSurface {
   get systemNodes(): readonly SystemSurfaceNode[] {
     const systems: SystemSurfaceNode[] = []
     for (const seq of this.nodes) {
-      const event = this.log[seq - this.baseSeq]
+      const event = seq < this.baseSeq ? this.pinnedEvents?.get(seq) : this.log[seq - this.baseSeq]
       if (event?.type === 'system/message') systems.push({ seq, isEmpty: event.data.message.content.length === 0 })
     }
     return systems
@@ -884,7 +913,7 @@ export class SurfaceManager implements SessionSurface {
       if (pending?.event === event && pending.expectedSeq === seq) {
         applySurfacePlan(this._state, pending.plan)
       } else {
-        applySurfaceEvent(this._state, event, SessionSeq(seq), this.log, this.baseSeq, this.projections)
+        applySurfaceEvent(this._state, event, SessionSeq(seq), this.log, this.baseSeq, this.projections, this.pinnedEvents)
       }
       if (pending !== undefined && pending.expectedSeq <= seq) this._pendingPlan = undefined
       this._lastProcessedSeq = SessionSeq(seq)

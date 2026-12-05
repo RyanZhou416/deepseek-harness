@@ -55,6 +55,12 @@ export interface FrameTableTail {
   readonly sizeBytes: number
 }
 
+/** Result of consulting a generation's frame table: a usable tail, an absent table file, or a declined/corrupt table. */
+export type FrameTableTailOutcome =
+  | { readonly status: 'hit'; readonly tail: FrameTableTail }
+  | { readonly status: 'missing' }
+  | { readonly status: 'declined' }
+
 /**
  * The table path for one generation.
  * @param generationPath - generation file path.
@@ -70,11 +76,14 @@ export function frameTablePath(generationPath: string): string {
  */
 export class FrameTables {
   private readonly chains = new Map<string, Promise<unknown>>()
+  private readonly building = new Set<string>()
+  private readonly abortController = new AbortController()
   private disposed = false
 
-  /** Stop starting table writes; a write already running finishes. */
+  /** Stop starting table writes and abort in-flight background table builds; a disk write already running finishes. */
   dispose(): void {
     this.disposed = true
+    this.abortController.abort()
   }
 
   /**
@@ -106,6 +115,70 @@ export class FrameTables {
   }
 
   /**
+   * Cooperatively scan and persist the frame table of an unindexed Zstandard generation from bytes a window read
+   * already loaded. Deduplicates concurrent builds per generation path, runs the CPU scan outside the per-path write
+   * queue so concurrent reads never block behind it, aborts on disposal, and skips whenever a table already exists.
+   * @param generationPath - generation file path.
+   * @param headerLine - exact header record text the first frame must decode to.
+   * @param bytes - complete stable bytes of the generation.
+   * @returns once the table is written or the build declines.
+   */
+  buildFromBytes(
+    generationPath: string,
+    headerLine: string,
+    bytes: Buffer,
+  ): Promise<void> {
+    if (this.disposed || this.building.has(generationPath)) return Promise.resolve()
+    this.building.add(generationPath)
+    return this.scanAndPersistTable(generationPath, headerLine, bytes)
+      .then(() => undefined, () => undefined)
+      .finally(() => {
+        this.building.delete(generationPath)
+      })
+  }
+
+  /** Scan `bytes` cooperatively and write a fresh table under the per-path lock if no table exists yet. */
+  private async scanAndPersistTable(
+    generationPath: string,
+    headerLine: string,
+    bytes: Buffer,
+  ): Promise<void> {
+    const signal = this.abortController.signal
+    const scan = scanZstdFrames(bytes)
+    if (scan.tornStart !== undefined || scan.frames.length < 2) return
+    const [headerRange] = scan.frames
+    if (headerRange === undefined || headerRange.start !== 0) return
+    const headerPlain = decodeFrames(bytes, [headerRange])[0]
+    if (headerPlain?.toString('utf8') !== `${headerLine}\n`) return
+    const counted = await countRows(bytes, scan.frames.slice(1), signal)
+    if (counted === undefined || signal.aborted) return
+    const records: FrameTableRecord[] = [{
+      offset: headerRange.start,
+      length: headerRange.end - headerRange.start,
+      firstRow: 0,
+      events: 0,
+    }]
+    let firstRow = 0
+    for (const [index, counts] of counted.entries()) {
+      if (counts.firstSeq !== firstRow) return
+      const range = scan.frames[index + 1] as ZstdFrameRange
+      records.push({
+        offset: range.start,
+        length: range.end - range.start,
+        firstRow,
+        events: counts.rows,
+      })
+      firstRow += counts.rows
+    }
+    await this.serialized(generationPath, async () => {
+      if (signal.aborted) return
+      const exists = await stat(frameTablePath(generationPath)).then(() => true, () => false)
+      if (exists) return
+      await writeTable(generationPath, records)
+    })
+  }
+
+  /**
    * Select the frames of a trailing window from the table, first extending it over frames appended since it was
    * written. Only the table's own records and the generation's appended bytes are read.
    * @param generationPath - generation file path.
@@ -120,31 +193,53 @@ export class FrameTables {
     startRowOf: (totalRows: number) => number,
     signal?: AbortSignal,
   ): Promise<FrameTableTail | undefined> {
-    return this.serialized(generationPath, async () => {
+    const outcome = await this.tailOutcome(generationPath, headerLine, startRowOf, signal)
+    return outcome.status === 'hit' ? outcome.tail : undefined
+  }
+
+  /**
+   * Like {@link tail}, distinguishing an absent table file (`missing`) from a present table that was declined or
+   * discarded (`declined`), so callers only auto-build a table when none existed.
+   * @param generationPath - generation file path.
+   * @param headerLine - exact header record text the table's header frame must decode to.
+   * @param startRowOf - first window row for a generation of the given row count.
+   * @param signal - optional cancellation.
+   * @returns the hit tail, `missing`, or `declined`.
+   */
+  async tailOutcome(
+    generationPath: string,
+    headerLine: string,
+    startRowOf: (totalRows: number) => number,
+    signal?: AbortSignal,
+  ): Promise<FrameTableTailOutcome> {
+    const result = await this.serialized<FrameTableTailOutcome>(generationPath, async () => {
       const covered = await extendTable(generationPath, headerLine, signal)
-      if (covered === undefined) return undefined
+      if (covered === 'missing' || covered === 'declined') return { status: covered }
       const { table, sizeBytes, last } = covered
       try {
         const totalRows = last.firstRow + last.events
         const startRow = startRowOf(totalRows)
-        if (!Number.isSafeInteger(startRow) || startRow < 0 || startRow >= totalRows) return undefined
+        if (!Number.isSafeInteger(startRow) || startRow < 0 || startRow >= totalRows) return { status: 'declined' }
         const first = await table.findRow(startRow)
-        if (first === undefined) return undefined
+        if (first === undefined) return { status: 'declined' }
         const records = await table.records(first, table.count)
         const frames: JsonlWindowIndexFrame[] = []
         let expectedOffset = (records[0] as FrameTableRecord).offset
         let expectedRow = (records[0] as FrameTableRecord).firstRow
         for (const record of records) {
-          if (record.offset !== expectedOffset || record.firstRow !== expectedRow || record.length === 0) return undefined
+          if (record.offset !== expectedOffset || record.firstRow !== expectedRow || record.length === 0) {
+            return { status: 'declined' }
+          }
           frames.push({ ...record, firstSeq: record.firstRow })
           expectedOffset += record.length
           expectedRow += record.events
         }
-        return { frames, startRow, totalRows, sizeBytes }
+        return { status: 'hit', tail: { frames, startRow, totalRows, sizeBytes } }
       } finally {
         await table.close()
       }
     })
+    return result ?? { status: 'declined' }
   }
 
   private serialized<T>(generationPath: string, task: () => Promise<T | undefined>): Promise<T | undefined> {
@@ -152,7 +247,11 @@ export class FrameTables {
     if (this.disposed) return Promise.resolve(undefined)
     // One settled tail per generation path: a table write never overlaps another write of the same table.
     const run = (this.chains.get(generationPath) ?? Promise.resolve()).then(task)
-    this.chains.set(generationPath, Promise.allSettled([run]))
+    const settled = Promise.allSettled([run])
+    this.chains.set(generationPath, settled)
+    void settled.then(() => {
+      if (this.chains.get(generationPath) === settled) this.chains.delete(generationPath)
+    })
     return run
   }
 }
@@ -165,15 +264,15 @@ class OpenTable {
    * Open a table and validate its header; a size between records ignores the partial record a crash left.
    * @param generationPath - generation file path.
    * @param mode - `r` to read, `r+` to read and append.
-   * @returns the open table, or `undefined` when there is none or its header is not this format.
+   * @returns the open table, `'missing'` when no table file exists, or `'declined'` when unreadable or incompatible.
    */
-  static async open(generationPath: string, mode: 'r' | 'r+'): Promise<OpenTable | undefined> {
+  static async open(generationPath: string, mode: 'r' | 'r+'): Promise<OpenTable | 'missing' | 'declined'> {
     let handle: FileHandle
     try {
       handle = await openFile(frameTablePath(generationPath), mode)
-    } catch {
+    } catch (error: unknown) {
       // A missing or unreadable table is an absent cache.
-      return undefined
+      return error instanceof Error && (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'declined'
     }
     const table = new OpenTable(handle, 0)
     const size = (await handle.stat()).size
@@ -181,7 +280,7 @@ class OpenTable {
     await handle.read(header, 0, HEADER_BYTES, 0)
     if (size < HEADER_BYTES + RECORD_BYTES || !header.subarray(0, MAGIC.length).equals(MAGIC) || header.readUInt32LE(8) !== RECORD_BYTES) {
       await table.close()
-      return undefined
+      return 'declined'
     }
     table.count = Math.floor((size - HEADER_BYTES) / RECORD_BYTES)
     return table
@@ -249,31 +348,39 @@ interface CoveredTable {
 
 /**
  * Validate a table against its generation and append records for the frames written after it.
- * @returns the open table covering the whole generation, or `undefined` (the table is deleted when it is wrong).
+ * @returns the open table covering the whole generation, `'missing'`, or `'declined'` (the table is deleted when it is wrong).
  */
 async function extendTable(
   generationPath: string,
   headerLine: string,
   signal: AbortSignal | undefined,
-): Promise<CoveredTable | undefined> {
+): Promise<CoveredTable | 'missing' | 'declined'> {
   signal?.throwIfAborted()
   let table: OpenTable | undefined
   let keep = false
   try {
-    table = await OpenTable.open(generationPath, 'r+')
-    if (table === undefined) return undefined
+    const opened = await OpenTable.open(generationPath, 'r+')
+    if (typeof opened === 'string') return opened
+    table = opened
     const sizeBytes = (await stat(generationPath)).size
     const header = (await table.records(0, 1))[0] as FrameTableRecord
     const last = (await table.records(table.count - 1, table.count))[0] as FrameTableRecord
     if (header.offset !== 0 || header.firstRow !== 0 || header.events !== 0 || last.offset + last.length > sizeBytes) {
-      return await discard(generationPath)
+      await discard(generationPath)
+      return 'declined'
     }
     // The header record must span exactly the generation's first frame and decode to the expected header line.
     const headerBytes = await readRange(generationPath, 0, header.length)
     const headerScan = scanZstdFrames(headerBytes)
-    if (headerScan.tornStart !== undefined || headerScan.frames.length !== 1) return await discard(generationPath)
+    if (headerScan.tornStart !== undefined || headerScan.frames.length !== 1) {
+      await discard(generationPath)
+      return 'declined'
+    }
     const headerPlain = decodeFrames(headerBytes, headerScan.frames)[0]
-    if (headerPlain?.toString('utf8') !== `${headerLine}\n`) return await discard(generationPath)
+    if (headerPlain?.toString('utf8') !== `${headerLine}\n`) {
+      await discard(generationPath)
+      return 'declined'
+    }
     const end = last.offset + last.length
     if (end === sizeBytes) {
       keep = true
@@ -283,21 +390,33 @@ async function extendTable(
     const bytes = await readRange(generationPath, last.offset, sizeBytes - last.offset)
     const scan = scanZstdFrames(bytes)
     const [lastRange] = scan.frames
-    if (lastRange === undefined || lastRange.start !== 0 || lastRange.end !== last.length) return await discard(generationPath)
+    if (lastRange === undefined || lastRange.start !== 0 || lastRange.end !== last.length) {
+      await discard(generationPath)
+      return 'declined'
+    }
     // A torn tail is the write path's to repair; the table covers only what it can validate.
-    if (scan.tornStart !== undefined) return undefined
+    if (scan.tornStart !== undefined) return 'declined'
     // The header record holds no row; any other recorded frame is re-counted.
     const recountsLast = last.events > 0
     const counted = await countRows(bytes, recountsLast ? scan.frames : scan.frames.slice(1), signal)
-    if (counted === undefined) return await discard(generationPath)
+    if (counted === undefined) {
+      await discard(generationPath)
+      return 'declined'
+    }
     const appendedRows = recountsLast ? counted.slice(1) : counted
     const lastRows = counted[0]
-    if (recountsLast && (lastRows?.rows !== last.events || lastRows.firstSeq !== last.firstRow)) return await discard(generationPath)
+    if (recountsLast && (lastRows?.rows !== last.events || lastRows.firstSeq !== last.firstRow)) {
+      await discard(generationPath)
+      return 'declined'
+    }
     const appended: FrameTableRecord[] = []
     let firstRow = last.firstRow + last.events
     for (const [index, counts] of appendedRows.entries()) {
       const range = scan.frames[index + 1] as ZstdFrameRange
-      if (counts.firstSeq !== firstRow) return await discard(generationPath)
+      if (counts.firstSeq !== firstRow) {
+        await discard(generationPath)
+        return 'declined'
+      }
       appended.push({ offset: last.offset + range.start, length: range.end - range.start, firstRow, events: counts.rows })
       firstRow += counts.rows
     }
@@ -308,7 +427,7 @@ async function extendTable(
   } catch {
     // An unreadable table or generation declines; the caller reads the generation without the table.
     signal?.throwIfAborted()
-    return undefined
+    return 'declined'
   } finally {
     if (!keep) await table?.close()
   }
@@ -372,7 +491,7 @@ async function discard(generationPath: string): Promise<undefined> {
 /** The last record of a generation's table, or `undefined` without a readable table. */
 async function readLastRecord(generationPath: string): Promise<FrameTableRecord | undefined> {
   const table = await OpenTable.open(generationPath, 'r')
-  if (table === undefined) return undefined
+  if (typeof table === 'string') return undefined
   try {
     return (await table.records(table.count - 1, table.count))[0]
   } finally {

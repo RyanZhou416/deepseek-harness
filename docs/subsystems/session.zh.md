@@ -583,8 +583,8 @@ declare class Session {
     projections?: readonly SessionMessageProjection[],
   ): Session;
   /**
-   * Lowest sequence a window restore must load for one resume state: every current surface node, the start of the
-   * current tool declaration series, and every event after the state's cut.
+   * Lowest sequence a window restore must load for one resume state: every unpinned current surface node, the start of
+   * the current tool declaration series, and every event after the state's cut.
    * @param resume - state exported by {@link resumeState}.
    * @returns the first sequence the window must contain.
    */

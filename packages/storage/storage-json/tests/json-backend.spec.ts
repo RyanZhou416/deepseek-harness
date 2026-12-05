@@ -581,4 +581,34 @@ describe('per-record layout', () => {
     expect(await unit6.loadAll()).toEqual({ tables: { t: {} }, global: null })
     await backend6.close()
   })
+
+  it('writes single-line compact JSON when descriptor.compact is true while still reading pretty-printed files', async () => {
+    const root = await freshRoot()
+    const backend = new JsonStorageBackend(root)
+    const compactSingle = { name: 'cmp_single', version: 1, tables: ['t'], hasGlobal: true, compact: true } as const
+    const single = await backend.kv.open(compactSingle)
+    await single.putRecord('t', 'k1', { nested: { a: 1, b: [2, 3] } })
+    const rawSingle = await readFile(join(root, 'cmp_single.json'), 'utf8')
+    expect(rawSingle.endsWith('\n')).toBe(true)
+    expect(rawSingle.trimEnd().includes('\n')).toBe(false)
+    await single.close()
+
+    const compactPerRecord = { ...descriptor, name: 'cmp_recs', compact: true } as const
+    const perRecord = await backend.kv.open(compactPerRecord)
+    await perRecord.putRecord('t', 'k1', { nested: { a: 1, b: [2, 3] } })
+    const rawRec = await readFile(join(root, 'cmp_recs', 't', 'k1.json'), 'utf8')
+    expect(rawRec.endsWith('\n')).toBe(true)
+    expect(rawRec.trimEnd().includes('\n')).toBe(false)
+    // A pre-existing pretty-printed record in the same unit remains readable alongside compact ones.
+    await writeFile(
+      join(root, 'cmp_recs', 't', 'pretty.json'),
+      `${JSON.stringify({ version: compactPerRecord.version, record: { v: 99 } }, null, 2)}\n`,
+      'utf8',
+    )
+    expect(await perRecord.loadAll()).toEqual({
+      tables: { t: { k1: { nested: { a: 1, b: [2, 3] } }, pretty: { v: 99 } } },
+      global: null,
+    })
+    await backend.close()
+  })
 })

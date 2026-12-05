@@ -181,11 +181,11 @@ describe('dsh-tool-team', () => {
     const task = await ctx.agentTeams.createTask(lead, { subject: 'work', description: 'assign work' })
     const entered = Promise.withResolvers<undefined>()
     const release = Promise.withResolvers<undefined>()
-    const discover = ctx.subagents.listDescendants.bind(ctx.subagents)
-    const lookup = vi.spyOn(ctx.subagents, 'listDescendants').mockImplementationOnce(async (...args) => {
+    const discover = ctx.subagents.resolveContinuableDescendant.bind(ctx.subagents)
+    const lookup = vi.spyOn(ctx.subagents, 'resolveContinuableDescendant').mockImplementationOnce(async (...args) => {
       entered.resolve(undefined)
       await release.promise
-      return discover(args[0], observesCancellation ? args[1] : undefined)
+      return discover(args[0], args[1], observesCancellation ? args[2] : undefined)
     })
     const controller = new AbortController()
     const result = execute(ctx, lead, 'team_task_update', {
@@ -193,7 +193,7 @@ describe('dsh-tool-team', () => {
     }, controller.signal)
     try {
       await entered.promise
-      expect(lookup.mock.calls[0]?.[1]).toBeInstanceOf(AbortSignal)
+      expect(lookup.mock.calls[0]?.[2]).toBeInstanceOf(AbortSignal)
       controller.abort(new Error('stop assignment'))
     } finally {
       release.resolve(undefined)
@@ -639,6 +639,7 @@ describe('dsh-tool-team', () => {
       task: { ...saved, revision: 2, ownerId: brandString<SessionId>('cold-worker'), ownerName: 'reviewer/checker' },
     })
     const lookup = vi.spyOn(ctx.subagents, 'listDescendants').mockRejectedValue(new Error('catalog unavailable'))
+    const resolveLookup = vi.spyOn(ctx.subagents, 'resolveContinuableDescendant').mockRejectedValue(new Error('catalog unavailable'))
     expect(JSON.parse(text(await execute(ctx, lead, 'team_task_get', { task_id: created.id })))).toMatchObject({ owner: 'reviewer/checker' })
     expect(JSON.parse(text(await execute(ctx, lead, 'team_task_list', {})))).toMatchObject({ tasks: [{ owner: 'reviewer/checker' }] })
     const edited = await execute(ctx, lead, 'team_task_update', {
@@ -647,6 +648,7 @@ describe('dsh-tool-team', () => {
     expect(edited.isError, text(edited)).toBe(false)
     expect(JSON.parse(text(edited))).toMatchObject({ subject: 'Edited', owner: 'reviewer/checker' })
     expect(lookup).not.toHaveBeenCalled()
+    expect(resolveLookup).not.toHaveBeenCalled()
   })
 
   it('names a historical task owner by its Session id', async () => {

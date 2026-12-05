@@ -7,7 +7,7 @@ import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deep
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { type LlmAttemptId, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type TypertGatewayService from '@deepseek-ai/dsh-api-gateway'
-import SessionStore, { SESSION_FORMAT_VERSION, type SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import SessionStore, { SESSION_FORMAT_VERSION, type SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
@@ -359,6 +359,100 @@ describe('SessionController facade', () => {
     expect('error' in result && result.error.message).toContain('activation probe')
     expect(observe).toHaveBeenCalledTimes(complete ? 1 : 0)
     expect(metadata).toHaveBeenCalledTimes('plan' in variant ? 0 : 1)
+  })
+
+  it('folds a bounded trailing tail past the checkpoint without reading full projections or the complete log', async () => {
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx)
+    await mountAgentLoopTestHarness(ctx)
+    const sessionId = brandString<SessionId>('checkpoint-tail-fold')
+    const header: SessionHeader = {
+      version: SESSION_FORMAT_VERSION, id: sessionId, createdAt: 1, cwd: '/workspace', isSeeded: false,
+    }
+    ctx.provide('sessionPersistence', testSessionPersistence(ctx, {
+      list: () => Promise.resolve([header]),
+      inspect: () => Promise.resolve({ meta: header, inheritedEventCount: SessionLogOffset(0), events: [] }),
+      open: () => Promise.reject(new Error('activation probe')),
+    }) as never)
+    const controller = await createSessionTestController(ctx, defaults)
+    const compose = vi.spyOn(ctx.agents, 'resume')
+    const presetSelections: (string | undefined)[] = []
+    ctx.provide('agentPresets', {
+      resolve: async (requested?: string) => {
+        presetSelections.push(requested)
+        return { id: requested ?? 'default' }
+      },
+      mount: async () => undefined,
+    } as never)
+    ctx.provide('sessionProjectionCache', {
+      windowResume: () => ({ resume: { throughSeq: SessionSeq(5) }, floor: SessionLogOffset(0), matches: () => true }),
+    } as never)
+    vi.spyOn(ctx.sessionQuery, 'observeSessionMetadata').mockResolvedValue({
+      header,
+      projections: { asOfSeq: SessionSeq(5), values: { agentPreset: 'standard' } },
+    })
+    const tailEvents: SessionEvent[] = [
+      { type: 'turn/end', seq: SessionSeq(6), time: 1, data: { turn: 1, reason: { kind: 'completed' } } },
+      { type: 'agent-preset/selected', seq: SessionSeq(7), time: 2, data: { agentPreset: 'ptc' } },
+    ]
+    const readWindow = vi.spyOn(ctx.sessionQuery, 'readWindow').mockImplementation(async (_id, request) => ({
+      window: {
+        header,
+        inheritedEventCount: SessionLogOffset(0),
+        events: request?.maxEvents === 1 ? [tailEvents[1]!] : tailEvents,
+        cursor: 7,
+        hasMore: true,
+      },
+    }))
+    const observe = vi.spyOn(ctx.sessionQuery, 'observeSession')
+    const result = await controller.resolveAgent(sessionId)
+    expect('error' in result && result.error.message).toContain('activation probe')
+    expect(observe).not.toHaveBeenCalled()
+    expect(compose).toHaveBeenCalledOnce()
+    expect(presetSelections).toEqual(['ptc'])
+    expect(readWindow.mock.calls).toEqual([
+      [sessionId, { maxEvents: 1, projections: false }],
+      [sessionId, { maxEvents: 2, projections: false }],
+    ])
+  })
+
+  it('falls back to complete observation when the tail lag exceeds the window bound, shrinks, or fails identity match', async () => {
+    for (const scenario of ['too-far', 'shrunk', 'identity-mismatch'] as const) {
+      const ctx = new Context()
+      onTestFinished(() => ctx.fiber.dispose())
+      await mountAgentLoopTestDependencies(ctx)
+      await mountAgentLoopTestHarness(ctx)
+      const sessionId = brandString<SessionId>(`checkpoint-fallback-${scenario}`)
+      const header: SessionHeader = {
+        version: SESSION_FORMAT_VERSION, id: sessionId, createdAt: 1, cwd: '/workspace', isSeeded: false,
+      }
+      ctx.provide('sessionPersistence', testSessionPersistence(ctx, {
+        list: () => Promise.resolve([header]),
+        inspect: () => Promise.resolve({ meta: header, inheritedEventCount: SessionLogOffset(0), events: [] }),
+        open: () => Promise.reject(new Error('activation probe')),
+      }) as never)
+      const controller = await createSessionTestController(ctx, defaults)
+      ctx.provide('sessionProjectionCache', {
+        windowResume: () => ({
+          resume: { throughSeq: SessionSeq(10) },
+          floor: SessionLogOffset(0),
+          matches: () => scenario !== 'identity-mismatch',
+        }),
+      } as never)
+      vi.spyOn(ctx.sessionQuery, 'observeSessionMetadata').mockResolvedValue({
+        header,
+        projections: { asOfSeq: SessionSeq(10), values: { agentPreset: null } },
+      })
+      const cursor = scenario === 'too-far' ? 1_000 : scenario === 'shrunk' ? 3 : 10
+      vi.spyOn(ctx.sessionQuery, 'readWindow').mockResolvedValue({
+        window: { header, inheritedEventCount: SessionLogOffset(0), events: [], cursor, hasMore: false },
+      })
+      const observe = vi.spyOn(ctx.sessionQuery, 'observeSession')
+      const result = await controller.resolveAgent(sessionId)
+      expect('error' in result && result.error.message).toContain('activation probe')
+      expect(observe).toHaveBeenCalledOnce()
+    }
   })
   it('resumes the Agent after delivering a window-first opening of a large stored Session', async () => {
     const f = await windowActivationFixture(0)

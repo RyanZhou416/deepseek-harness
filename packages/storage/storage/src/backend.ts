@@ -123,6 +123,14 @@ export interface KvUnitDescriptor {
    * The legacy per-record bootstrap also accepts listed versions.
    */
   readonly compatibleVersions?: readonly number[]
+  /**
+   * Hint for document-based backends to omit pretty-printing whitespace when
+   * serializing documents. Useful for high-churn or large derived-cache units
+   * where file size and write/parse latency outweigh human-readable
+   * indentation; row stores ignore it, and readers accept both pretty-printed
+   * and compact documents interchangeably.
+   */
+  readonly compact?: boolean
 }
 
 /**

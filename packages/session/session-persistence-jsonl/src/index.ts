@@ -50,7 +50,7 @@ import {
 import { ensureDurableDirectoryWin32, publishNewFileWin32 } from './win32.ts'
 import { verifyCurrentGenerationInWorker } from './migration-verifier.ts'
 import { prepareCatalogFacts } from './catalog-migration.ts'
-import { readJsonlFrameTableTail, readJsonlIndexedWindow, readJsonlPrefixSync, readJsonlTailWindow, windowEventLimit } from './window.ts'
+import { readJsonlFrameTableTailOutcome, readJsonlIndexedWindow, readJsonlPrefixSync, readJsonlTailWindow, windowEventLimit } from './window.ts'
 import { FrameTables } from './frame-table.ts'
 import type { ZstdFrameRange } from './zstd.ts'
 import { WindowIndexMemo } from './window-index-memo.ts'
@@ -654,9 +654,11 @@ export class JsonlSessionPersistence extends SessionPersistence {
       await this.assertStoredIdentity(path, SESSION_FORMAT_VERSION, meta, id, signal)
       if (meta.isSeeded) return undefined
       let events: readonly SessionEvent[] | undefined
+      let tableMissing = false
       if (this.compression === 'zstd') {
-        const tabled = await readJsonlFrameTableTail(this.frameTables, path, headerValue, headerLine, () => fromSeq, signal)
-        events = tabled?.events
+        const tabled = await readJsonlFrameTableTailOutcome(this.frameTables, path, headerValue, headerLine, () => fromSeq, signal)
+        if (tabled.status === 'hit') events = tabled.window.events
+        else tableMissing = tabled.status === 'missing'
       }
       if (events === undefined) {
         const source = await readStableJsonlFile(path, signal)
@@ -673,6 +675,10 @@ export class JsonlSessionPersistence extends SessionPersistence {
           maxEvents += first - fromSeq
         }
         events = window.events.slice(fromSeq - (window.events[0] as SessionEvent).seq)
+        if (tableMissing && this.compression === 'zstd'
+          && source.bytes.length >= (this.config.frameTableMinBytes ?? DEFAULT_FRAME_TABLE_MIN_BYTES)) {
+          void this.frameTables.buildFromBytes(path, headerLine, source.bytes)
+        }
       }
       const adopted = await adoptStoredEventsCooperatively(meta, [...events], this.locate(meta), signal)
       const end = fromSeq + adopted.events.length
@@ -1009,21 +1015,23 @@ export class JsonlSessionPersistence extends SessionPersistence {
         hasMore: indexed.hasMore,
       }
     }
+    let tableMissing = false
     if (this.compression === 'zstd') {
-      const tabled = await readJsonlFrameTableTail(
+      const tabled = await readJsonlFrameTableTailOutcome(
         this.frameTables, path, headerValue, headerLine, total => Math.max(0, total - maxEvents), signal,
       )
-      if (tabled !== undefined) {
-        const adopted = await adoptStoredEventsCooperatively(meta, [...tabled.events], this.locate(meta), signal)
+      if (tabled.status === 'hit') {
+        const adopted = await adoptStoredEventsCooperatively(meta, [...tabled.window.events], this.locate(meta), signal)
         return {
           header: meta,
           inheritedEventCount: SessionLogOffset(0),
           events: adopted.events,
           // A table serves only a non-empty window through the generation end.
           cursor: (adopted.events.at(-1) as SessionEvent).seq,
-          hasMore: tabled.hasMore,
+          hasMore: tabled.window.hasMore,
         }
       }
+      tableMissing = tabled.status === 'missing'
     }
     const source = await readStableJsonlFile(path, signal)
     signal?.throwIfAborted()
@@ -1042,6 +1050,10 @@ export class JsonlSessionPersistence extends SessionPersistence {
       return undefined
     }
     if (window === undefined) return undefined
+    if (tableMissing && this.compression === 'zstd'
+      && source.bytes.length >= (this.config.frameTableMinBytes ?? DEFAULT_FRAME_TABLE_MIN_BYTES)) {
+      void this.frameTables.buildFromBytes(path, headerLine, source.bytes)
+    }
     const adopted = await adoptStoredEventsCooperatively(meta, [...window.events], this.locate(meta), signal)
     return {
       header: meta,

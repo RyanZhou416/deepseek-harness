@@ -454,17 +454,19 @@ describe('the sliced cold fold (issue #145)', () => {
     pool.dispose()
   })
 
-  test('a sliced cold fold also lands its materialized snapshot in the plugin cache', async () => {
+  test('a sliced cold fold with ownCache lands only in the plugin cache at the exact durable cut', async () => {
     const ctx = new Context()
     const events = fakeEvents(2_001)
     const rig = armSliced(ctx, new Map([['sliced', events]]), { stat: true })
     const ownCache = ownCacheStub()
     const handle = watchActivityBackfill(ctx, undefined, undefined, { ownCache, config: {} })
     await trigger(rig.route)
-    await until(() => (rig.writes.has('sliced') ? true : undefined), 'the sliced projection write completed')
+    await until(() => (ownCache.saved.length === 1 ? true : undefined), 'the sliced plugin-cache write completed')
     await new Promise(resolve => setTimeout(resolve, 20))
     handle()
     assert.equal(ownCache.saved.length, 1)
+    assert.deepEqual([...rig.writes.keys()], [], 'the harness projection cache stays untouched')
+    assert.deepEqual(rig.prepares, [], 'no prepare session is built when ownCache handles persistence')
     const session = ownCache.saved[0].session
     assert.equal(session.id, 'sliced')
     assert.deepStrictEqual(session.activity, activityOf(activityReference(events)))
@@ -472,7 +474,7 @@ describe('the sliced cold fold (issue #145)', () => {
       materialization?: { asOfSeq: number; values: Record<string, unknown> }
     }).materialization
     assert.ok(materialization !== undefined)
-    assert.ok(Number.isSafeInteger(materialization.asOfSeq))
+    assert.equal(materialization.asOfSeq, events.length - 1)
     assert.ok(materialization.values.contextTimeline !== undefined)
   })
 
@@ -684,9 +686,11 @@ describe('the sliced cold fold (issue #145)', () => {
       roundPauseMs: 1_000,
     }, { ownCache, config: {} })
     await trigger(rig.route)
-    await until(() => (rig.writes.has('monster') ? true : undefined), 'the sliced fallback landed')
+    await until(() => (ownCache.saved.length === 1 ? true : undefined), 'the sliced fallback landed')
     dispose()
     assert.equal(ownCache.saved.length, 1, 'the host fallback lands the same canonical cache record')
+    assert.deepEqual([...rig.writes.keys()], [], 'the sliced fallback does not write phantom host checkpoints')
+    assert.deepEqual(rig.prepares, [])
     assert.deepStrictEqual(ownCache.saved[0].session.activity, activityOf(activityReference(events)))
     const warns = lines.filter(l => l.level === 'warn' && l.text.includes('worker fold for "monster" failed'))
     assert.equal(warns.length, 1)
@@ -730,7 +734,7 @@ describe('the sliced cold fold (issue #145)', () => {
     dispose()
     assert.equal(ownCache.saveAttempts(), 2)
     assert.ok(rig.restoreCalls.length > 1, 'the rejected worker result fell back to the sliced host fold')
-    assert.equal(rig.writes.has('monster'), true)
+    assert.deepEqual([...rig.writes.keys()], [])
     pool.dispose()
   })
 

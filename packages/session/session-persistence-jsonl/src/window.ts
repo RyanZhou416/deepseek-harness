@@ -21,7 +21,7 @@ import {
   type JsonlWindowIndex, type JsonlWindowIndexFrame, type JsonlWindowIndexSource, type LoadedWindowIndex,
 } from './window-index.ts'
 import type { WindowIndexMemo } from './window-index-memo.ts'
-import type { FrameTables } from './frame-table.ts'
+import type { FrameTables, FrameTableTail } from './frame-table.ts'
 import { createZstdFrameDecoder, decompressZstdFrame, scanZstdFrames } from './zstd.ts'
 
 /** Default trailing event bound for one history window. */
@@ -399,6 +399,47 @@ export async function readJsonlFrameTableTail(
 ): Promise<JsonlIndexedWindow | undefined> {
   const tail = await tables.tail(sourcePath, headerLine, startRowOf, signal)
   if (tail === undefined) return undefined
+  return decodeFrameTableTail(sourcePath, tail, headerValue, signal)
+}
+
+/** Result of reading a trailing window via the persisted frame table. */
+export type JsonlFrameTableTailOutcome =
+  | { readonly status: 'hit'; readonly window: JsonlIndexedWindow }
+  | { readonly status: 'missing' }
+  | { readonly status: 'declined' }
+
+/**
+ * Like {@link readJsonlFrameTableTail}, distinguishing an absent table file from a declined read so callers only
+ * auto-build a frame table when none existed on disk.
+ * @param tables - backend-owned frame tables.
+ * @param sourcePath - selected current-generation file path.
+ * @param headerValue - parsed physical header of the same revision.
+ * @param headerLine - exact header record text the table must reproduce.
+ * @param startRowOf - first window row for a generation of the given row count.
+ * @param signal - optional cancellation.
+ * @returns the validated window, `missing`, or `declined`.
+ */
+export async function readJsonlFrameTableTailOutcome(
+  tables: FrameTables,
+  sourcePath: string,
+  headerValue: unknown,
+  headerLine: string,
+  startRowOf: (totalRows: number) => number,
+  signal?: AbortSignal,
+): Promise<JsonlFrameTableTailOutcome> {
+  const outcome = await tables.tailOutcome(sourcePath, headerLine, startRowOf, signal)
+  if (outcome.status !== 'hit') return outcome
+  const window = await decodeFrameTableTail(sourcePath, outcome.tail, headerValue, signal)
+  return window === undefined ? { status: 'declined' } : { status: 'hit', window }
+}
+
+/** Read and strictly decode the selected trailing frames of a validated table tail. */
+async function decodeFrameTableTail(
+  sourcePath: string,
+  tail: FrameTableTail,
+  headerValue: unknown,
+  signal: AbortSignal | undefined,
+): Promise<JsonlIndexedWindow | undefined> {
   const first = tail.frames[0] as JsonlWindowIndexFrame
   const bytes = await readGenerationRange(sourcePath, first.offset, tail.sizeBytes, signal)
   if (bytes === undefined) return undefined

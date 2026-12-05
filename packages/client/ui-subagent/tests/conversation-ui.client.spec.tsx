@@ -1787,4 +1787,13 @@ describe('large subagent catalogs', () => {
     expect(screen.getAllByRole('treeitem')).toHaveLength(CATALOG_PAGE + 21)
     expect(document.querySelector('[aria-current="true"]')?.getAttribute('aria-posinset')).toBe(String(CATALOG_PAGE + 21))
   })
+
+  it('prepares only the visible folded rows before the user unfolds a large section', () => {
+    const entries = many(20)
+    const input = props(catalog({ entries }))
+    render(<Section {...input} />)
+    expect(input.prepareCatalog.mock.calls).toEqual([[PARENT, 5]])
+    fireEvent.click(screen.getByRole('button', { name: /显示其余 15 个/ }))
+    expect(input.prepareCatalog.mock.calls).toEqual([[PARENT, 5], [PARENT]])
+  })
 })

@@ -57,9 +57,9 @@ Waits for the exact caller’s next-step inbox. Pending input returns immediatel
 
 ### list_agents
 
-Returns `{ running, limit, agents }`. Capacity comes from the shared slot pool, including starting, idle resident, stopping, and external children; it excludes the root. `running` may exceed `limit` after a decrease. This observation reserves no slot and is independent of the listed members and their turn status.
+Returns `{ running, limit, agents }`, plus optional pagination fields (`hasMore`, `offset`, `pageLimit`, and `alsoRunning`) when further matching rows exist beyond the returned page. Capacity comes from the shared slot pool, including starting, idle resident, stopping, and external children; it excludes the root. `running` may exceed `limit` after a decrease. This observation reserves no slot and is independent of the listed members and their turn status.
 
-Lists the root and all reachable continuable descendants, including the caller, in stable pre-order. Each row carries a `name`, a `status`, and, for the root and continuable descendants, a `description`. The root is `lead` with the description `root agent`; a descendant's name is its full path from the root and its description is its creation label. A child whose catalog entry has no name, and every descendant below it, is listed by Session id. Live status is `running` or `inactive`. External entries are omitted without reading child Sessions; readable one-shot children remain traversal nodes. Unknown modes and unreadable catalogs produce rows whose status is `unsupported`, `corrupt`, or `unavailable`; the status reports that the row's own descendants could not be read, while the row itself stays an addressable member. Ordinary Session forks lead separate subagent trees.
+Lists the root and reachable continuable descendants, including the caller, in stable pre-order, with optional `status`, case-insensitive `query`, `limit` (`1`–`500`, default `100`), and `offset` (default `0`) parameters. Passing `status: "running"` reads only live resident tree activations without scanning inactive cold catalogs. Each row carries a `name`, a `status`, and, for the root and continuable descendants, a `description`. The root is `lead` with the description `root agent`; a descendant's name is its full path from the root and its description is its creation label. A child whose catalog entry has no name, and every descendant below it, is listed by Session id. Live status is `running` or `inactive`. External entries are omitted without reading child Sessions; readable one-shot children remain traversal nodes. Unknown modes and unreadable catalogs produce rows whose status is `unsupported`, `corrupt`, or `unavailable`; the status reports that the row's own descendants could not be read, while the row itself stays an addressable member. Ordinary Session forks lead separate subagent trees.
 
 -----
 
@@ -81,7 +81,7 @@ The execution signal owns work only until inbox acceptance. Accepted messages ca
 
 ### Listing projection
 
-`list_agents` resolves the caller’s live root and traverses its catalogs without a cursor, refining activity through the live Agent registry. Names come from the `path` of each `listDescendants()` row. Unknown modes remain traversable with diagnostics; unreadable catalogs stop that branch. Sessions absent from reachable catalogs cannot be discovered.
+`list_agents` resolves the caller’s live root, uses `liveDescendants()` directly when `status` is `"running"`, and otherwise traverses catalogs through bounded `listDescendantsPage()` stopping after `offset + limit` matches plus one lookahead match, refining activity through the live Agent registry. Names come from the `path` of each row. Unknown modes remain traversable with diagnostics; unreadable catalogs stop that branch. Sessions absent from reachable catalogs cannot be discovered.
 
 ### Source map
 

@@ -341,6 +341,69 @@ describe('JSONL frame table', () => {
       await rm(root, { recursive: true, force: true })
     }
   })
+
+  it('builds a frame table in the background after an unindexed readWindow so later windows avoid full reads', async () => {
+    const mounted = await mount(0)
+    const events = turnLog(200)
+    await store(mounted.persistence, 'auto-read', events)
+    const tablePath = frameTablePath(logOf(mounted, 'auto-read'))
+    await expect(stat(tablePath)).rejects.toThrow()
+
+    reads.fullTail = 0
+    expect(await newest(mounted.persistence, 'auto-read', 20)).toEqual(events.slice(-20))
+    expect(reads.fullTail).toBe(1)
+    await vi.waitFor(async () => { await stat(tablePath) })
+
+    reads.fullTail = 0
+    expect(await newest(mounted.persistence, 'auto-read', 30)).toEqual(events.slice(-30))
+    const opened = await mounted.persistence.openWindow!(SessionId('auto-read'), { fromSeq: 150, endHint: 200 })
+    expect(opened?.window.events).toEqual(events.slice(150))
+    await opened?.handle.close()
+    expect(reads.fullTail).toBe(0)
+  })
+
+  it('builds a frame table in the background after an unindexed openWindow and respects frameTableMinBytes', async () => {
+    const mounted = await mount(0)
+    const events = turnLog(160)
+    await store(mounted.persistence, 'auto-open', events)
+    const tablePath = frameTablePath(logOf(mounted, 'auto-open'))
+    reads.fullTail = 0
+    const opened = await mounted.persistence.openWindow!(SessionId('auto-open'), { fromSeq: 120, endHint: 160 })
+    expect(opened?.window.events).toEqual(events.slice(120))
+    await opened?.handle.close()
+    expect(reads.fullTail).toBe(1)
+    await vi.waitFor(async () => { await stat(tablePath) })
+
+    reads.fullTail = 0
+    expect(await newest(mounted.persistence, 'auto-open', 10)).toEqual(events.slice(-10))
+    expect(reads.fullTail).toBe(0)
+
+    // Below the configured size threshold, an unindexed window read writes no frame table.
+    const smallMount = await mount()
+    await store(smallMount.persistence, 'small-window', turnLog(40))
+    expect(await newest(smallMount.persistence, 'small-window', 10)).toEqual(turnLog(40).slice(-10))
+    await new Promise(resolve => setTimeout(resolve, 50))
+    await expect(stat(frameTablePath(logOf(smallMount, 'small-window')))).rejects.toThrow()
+  })
+
+  it('never overwrites an unknown-format frame table and aborts background builds on disposal', async () => {
+    const mounted = await mount(0)
+    const events = turnLog(80)
+    await store(mounted.persistence, 'future-table', events)
+    const path = logOf(mounted, 'future-table')
+    const futureHeader = Buffer.from('DSHFRM\u0000\u0002' + 'x'.repeat(32), 'latin1')
+    await writeFile(frameTablePath(path), futureHeader)
+
+    expect(await newest(mounted.persistence, 'future-table', 10)).toEqual(events.slice(-10))
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(await readFile(frameTablePath(path))).toEqual(futureHeader)
+
+    const tables = new FrameTables()
+    tables.dispose()
+    await rm(frameTablePath(path), { force: true })
+    await tables.buildFromBytes(path, await readFirstHeaderLine(path), await readFile(path))
+    await expect(stat(frameTablePath(path))).rejects.toThrow()
+  })
 })
 
 /** Byte offset of one table record. */

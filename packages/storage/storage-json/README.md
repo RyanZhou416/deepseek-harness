@@ -29,7 +29,7 @@ Use this package when a composition needs readable, editable JSON storage. Route
 
 ### When to choose it
 
-Choose the default `single` layout for small units that benefit from one complete, pretty-printed file. Choose `per-record` for disposable records whose point writes should replace only one document; unsupported or unreadable documents read as absent. Choose SQLite for frequent point updates in large units. The domain API has no multi-record transaction operation on either backend.
+Choose the default `single` layout for small units that benefit from one complete, pretty-printed file. Choose `per-record` for disposable records whose point writes should replace only one document; unsupported or unreadable documents read as absent. Set `compact: true` on a domain specification when large derived-cache documents should omit indentation whitespace; readers accept pretty-printed and compact documents interchangeably. Choose SQLite for frequent point updates in large units. The domain API has no multi-record transaction operation on either backend.
 
 ### Configuration
 

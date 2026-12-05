@@ -1,6 +1,6 @@
 /** A window restore reproduces the complete restore and loads earlier events only when a read reaches them. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createDeveloperMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createDeveloperMessage, createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { deepFreeze } from '@deepseek-ai/dsh-util-values'
 import type { ContentBlock, MessageSource, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { Context } from '@deepseek-ai/cordis'
@@ -278,6 +278,9 @@ describe('Session window restore', () => {
 })
 
 describe('Session window restore state validation', () => {
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'], now: 1_000 }) })
+  afterEach(() => { vi.useRealTimers() })
+
   it('refuses a resume state that omits a surface event inside its cut', () => {
     const source = history()
     const healthy = source.resumeState()
@@ -294,5 +297,104 @@ describe('Session window restore state validation', () => {
     const source = history()
     const { complete, windowed } = restorePair(source, source.resumeState())
     expect(observed(windowed)).toEqual(observed(complete))
+  })
+
+  it('pins an early system/message head so compaction advances the window floor without loading the prefix', () => {
+    const session = Session.create(brandString<SessionId>('pinned-system'), undefined, undefined, undefined, projections)
+    const systemHead = session.append('system/message', {
+      turn: 1, step: 1, message: createSystemMessage('system prompt v1'),
+    }, { surfaceOp: 'append' })
+    header(session, [search], 'initial')
+    const early = user(session, 'early question')
+    for (let index = 0; index < 20; index++) user(session, `turn ${index}`)
+    // Uncompacted session does not bloat resumeState with pinnedEvents.
+    expect(session.resumeState().pinnedEvents).toBeUndefined()
+
+    // Compaction leaves system node 0 intact and replaces nodes[1..-3].
+    compact(session, session.surface.nodes[1]!, session.surface.nodes.at(-3)!, 'c1')
+    header(session, [fetch], 'series')
+    user(session, 'after compaction')
+
+    const resume = session.resumeState()
+    expect(resume.pinnedEvents?.map(event => event.seq)).toEqual([systemHead.seq])
+    expect(Session.resumeWindowFloor(resume)).toBeGreaterThan(20)
+
+    const prefixRead = vi.fn()
+    const { complete, windowed, floor } = restorePair(session, resume, prefixRead)
+    expect(floor).toBeGreaterThan(20)
+    expect(windowed.complete).toBe(false)
+    expect(observed(windowed)).toEqual(observed(complete))
+    // Reading the pinned system head (e.g. compaction systemHead lookup) stays inside the window.
+    expect(windowed.eventAt(systemHead.seq)).toEqual(complete.eventAt(systemHead.seq))
+    expect(windowed.resumeState()).toEqual(complete.resumeState())
+    expect(prefixRead).not.toHaveBeenCalled()
+
+    // Rebuilding the system head replaces node 0 without loading the prefix and clears pinnedEvents.
+    const replacement = createSystemMessage('system prompt v2')
+    for (const target of [complete, windowed]) {
+      target.append('system/message', { turn: 2, step: 1, message: replacement }, {
+        surfaceOp: { op: 'replace', startSeq: systemHead.seq, endSeq: systemHead.seq },
+        sourceEventSeqs: [systemHead.seq],
+      })
+    }
+    expect(observed(windowed)).toEqual(observed(complete))
+    expect(windowed.resumeState()).toEqual(complete.resumeState())
+    expect(windowed.resumeState().pinnedEvents).toBeUndefined()
+    expect(prefixRead).not.toHaveBeenCalled()
+
+    // Reading an unpinned event below the window materializes the prefix once and matches complete.
+    expect(windowed.eventAt(early.seq)).toEqual(complete.eventAt(early.seq))
+    expect(prefixRead).toHaveBeenCalledOnce()
+    expect(windowed.complete).toBe(true)
+    expect(windowed.snapshotEvents()).toEqual(complete.snapshotEvents())
+  })
+
+  it('round-trips pinnedEvents in parseSessionResumeState and rejects malformed or disagreeing pinned entries', () => {
+    const session = Session.create(brandString<SessionId>('pinned-validate'), undefined, undefined, undefined, projections)
+    const systemHead = session.append('system/message', {
+      turn: 1, step: 1, message: createSystemMessage('system head'),
+    }, { surfaceOp: 'append' })
+    header(session, [search], 'initial')
+    for (let index = 0; index < 10; index++) user(session, `u ${index}`)
+    compact(session, session.surface.nodes[1]!, session.surface.nodes.at(-2)!, 'c1')
+    header(session, [fetch], 'series')
+    user(session, 'kept')
+
+    const resume = session.resumeState()
+    const stored = JSON.parse(JSON.stringify(resume)) as Record<string, unknown>
+    expect(parseSessionResumeState(stored)).toEqual(stored)
+    const pinned = resume.pinnedEvents![0]!
+    const badVariants: unknown[] = [
+      { ...stored, pinnedEvents: [] },
+      { ...stored, pinnedEvents: 'bad' },
+      { ...stored, pinnedEvents: [pinned, pinned] },
+      { ...stored, pinnedEvents: [{ ...pinned, seq: 1 }] },
+      { ...stored, pinnedEvents: [{ ...pinned, type: 'user/message' }] },
+      { ...stored, pinnedEvents: [{ ...pinned, extra: true }] },
+      { ...stored, pinnedEvents: [{ ...pinned, surfaceOp: undefined }] },
+    ]
+    for (const variant of badVariants) expect(parseSessionResumeState(variant)).toBeUndefined()
+
+    // When the loaded window starts at or below a pinned seq, fromWindow verifies the pinned event against the window.
+    const events = session.snapshotEvents()
+    const tamperedPinned: SessionResumeState = {
+      ...resume,
+      pinnedEvents: [{
+        ...pinned,
+        data: { turn: 1, step: 1, message: createSystemMessage('tampered') },
+      }],
+    }
+    expect(() => Session.fromWindow(session.id, events, session.header, 'shared-frozen', tamperedPinned, () => {
+      throw new Error('full window needs no prefix')
+    }, projections)).toThrow(/disagrees with the window/)
+
+    // When the pinned event stays below the window, materializing a disagreeing prefix fails loudly.
+    const floor = Session.resumeWindowFloor(tamperedPinned)
+    expect(floor).toBeGreaterThan(systemHead.seq)
+    const windowed = Session.fromWindow(session.id, events.slice(floor), session.header, 'shared-frozen', tamperedPinned, () => ({
+      events: events.slice(0, floor),
+      eventState: 'shared-frozen',
+    }), projections)
+    expect(() => windowed.eventAt(SessionSeq(1))).toThrow(/disagrees with pinned resume event/)
   })
 })

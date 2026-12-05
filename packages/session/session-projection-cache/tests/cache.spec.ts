@@ -1583,6 +1583,42 @@ describe('SessionProjectionCache record budget', () => {
       expect(rows?.['cache-test/marks']?.val).toEqual({ marks: ['live-mark'] })
       expect(rows?.['contextTimeline']).toBeUndefined()
     })
+
+    it('preserves small subagentCatalog rows alongside listing hints while stripping oversized catalogs', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'dsh-projcache-'))
+      roots.push(root)
+      const newest = rowsFor(20, 'newest')
+      const emptyLeafCatalog = { ver: 1, seq: SessionSeq(5), val: { count: 0 } }
+      const largeCatalog = {
+        ver: 1,
+        seq: SessionSeq(4),
+        val: { entries: Array.from({ length: 30 }, (_, index) => ({ id: `child-${String(index)}`, label: 'x'.repeat(30) })) },
+      }
+      await seedRecord(root, 'newest', newest)
+      await seedRecord(root, 'leaf-child', {
+        ...rowsFor(5, 'leaf-heavy'),
+        title: titleRow(5, 'Leaf'),
+        subagentCatalog: emptyLeafCatalog,
+      })
+      await seedRecord(root, 'huge-parent', {
+        ...rowsFor(4, 'parent-heavy'),
+        title: titleRow(4, 'Huge'),
+        subagentCatalog: largeCatalog,
+      })
+      const { info } = await budgetHarness(root, 1, passTiming)
+      await vi.waitFor(() => {
+        expect(info).toHaveBeenCalledWith(expect.stringContaining('retained 1 records'))
+      }, { timeout: 5_000 })
+      // Empty leaf keeps its small subagentCatalog row; heavy fold rows are dropped.
+      expect(await storedRows(root, brandString<SessionId>('leaf-child'))).toEqual({
+        title: titleRow(5, 'Leaf'),
+        subagentCatalog: emptyLeafCatalog,
+      })
+      // Oversized catalog (> 512 bytes) is dropped while title remains.
+      expect(await storedRows(root, brandString<SessionId>('huge-parent'))).toEqual({
+        title: titleRow(4, 'Huge'),
+      })
+    })
   })
 })
 
@@ -1639,6 +1675,39 @@ describe('resume-row audit', () => {
     await ctx.sessionProjectionCache.write(session)
     spy.mockRestore()
     expect((await storedRows(root, session.id))?.['$resume']).toBeUndefined()
+    expect(ctx.sessionProjectionCache.windowResume(session.id)).toBeUndefined()
+  })
+
+  it('coldSnapshot preserves valid $resume and $ext:* rows and drops rows ahead of the observed log', async () => {
+    const { ctx, root } = await harness()
+    ctx.sessionProjections.registerCheckpointExtension('testExt', {
+      version: 2,
+      export: () => ({ ok: true }),
+    })
+    const session = Session.create(brandString<SessionId>('cold-preserve-resume'))
+    session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await ctx.sessionProjectionCache.write(session)
+    const before = await storedRows(root, session.id)
+    expect(before?.['$resume']).toBeDefined()
+    expect(before?.['$ext:testExt']).toBeDefined()
+
+    // Cold read covering at least the resume cut keeps $resume and $ext:* intact.
+    const writtenSame = whenWritten(ctx, session.id)
+    ctx.sessionProjectionCache.coldSnapshot(session.header, SessionLogOffset(0), session.snapshotEvents())
+    await writtenSame
+    const afterSame = await storedRows(root, session.id)
+    expect(afterSame?.['$resume']).toEqual(before?.['$resume'])
+    expect(afterSame?.['$ext:testExt']).toEqual(before?.['$ext:testExt'])
+    expect(ctx.sessionProjectionCache.windowResume(session.id)).toBeDefined()
+
+    // Cold read over a shorter log drops $resume and $ext:* whose cut leads the log end.
+    const writtenShort = whenWritten(ctx, session.id)
+    ctx.sessionProjectionCache.coldSnapshot(session.header, SessionLogOffset(0), session.snapshotEvents().slice(0, 1))
+    await writtenShort
+    const afterShort = await storedRows(root, session.id)
+    expect(afterShort?.['$resume']).toBeUndefined()
+    expect(afterShort?.['$ext:testExt']).toBeUndefined()
     expect(ctx.sessionProjectionCache.windowResume(session.id)).toBeUndefined()
   })
 })

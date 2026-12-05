@@ -14,11 +14,13 @@ import { Context } from '@deepseek-ai/cordis'
 import { createMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import SessionStore, {
   interruptedTurnClosers,
+  Session,
   SESSION_FORMAT_VERSION,
   SessionId,
+  SessionLogOffset,
   SessionSeq,
 } from '@deepseek-ai/dsh-session'
-import type { Session, SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { logPath } from '@deepseek-ai/dsh-session-persistence-jsonl/src/format.ts'
 import { windowIndexPath } from '@deepseek-ai/dsh-session-persistence-jsonl/src/window-index.ts'
@@ -843,5 +845,82 @@ describe('Session history paging fallbacks for a generation the index cannot ser
     expect(observe).toHaveBeenCalledOnce()
     expect(pageSeqs(page)).toEqual([13, 14, 15, 16, 17, 18])
     expect(page.hasMore).toBe(true)
+  })
+})
+
+describe('Live window-resumed Session pagination without prefix materialization', () => {
+  it('serves resident-tail, straddling, and older prefix pages without calling loadPrefix on a window-resumed live Session', async () => {
+    const backend = await realBackend()
+    const resumedId = SessionId('history-paging-window-resumed')
+    const builder = backend.ctx.sessions.create(SessionId('history-paging-window-builder'), { meta: header(resumedId) })
+    appendConversation(builder, 2) // turns 1..2: seq 0..11
+    const olderNodes = [...builder.surface.nodes]
+    // Compact turns 1..2 into one summary node and start a fresh tool series so resumeWindowFloor advances past seq 11.
+    builder.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'compacted summary' }],
+      source: { kind: 'compact-checkpoint', compactionId: 'c-1' as never },
+    }), {
+      surfaceOp: { op: 'replace', startSeq: olderNodes[0]!, endSeq: olderNodes.at(-1)! },
+      sourceEventSeqs: olderNodes,
+    })
+    builder.append('request/header', { reason: 'series', header: { config: { provider: 'p', model: 'm' } } })
+    appendConversation(builder, 1) // turn 3: seq 14..19
+    const allEvents = builder.snapshotEvents()
+    const resume = builder.resumeState()
+    const floor = Session.resumeWindowFloor(resume)
+    expect(floor).toBe(12)
+
+    // Persist the full log under `resumedId` so stored prefix window reads match the live Session.
+    await using handle = await backend.ctx.sessionPersistence.create(header(resumedId))
+    await handle.append(allEvents)
+    await handle.flush()
+
+    const loadPrefix = vi.fn(() => {
+      throw new Error('materializePrefix must not run for bounded live pagination')
+    })
+    const resumed = backend.ctx.sessions.prepare(resumedId, {
+      seed: allEvents.slice(floor),
+      meta: header(resumedId),
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'shared-frozen',
+      window: { resume, loadPrefix },
+    })
+    const detachResumed = backend.ctx.sessions.enter(resumed)
+    onTestFinished(detachResumed)
+    backend.ctx.sessionProjections.hydrate(
+      resumed,
+      backend.ctx.sessionProjections.checkpoint(builder),
+      allEvents.slice(floor),
+      floor,
+    )
+    backend.ctx.sessions.announce(resumed)
+    expect(resumed.firstResidentSeq).toBe(floor)
+
+    // 1. Opening follow satisfied purely inside the resident suffix [12, 21): zero prefix reads, zero readWindow.
+    const readWindow = vi.spyOn(backend.ctx.sessionQuery, 'readWindow')
+    const opening = await openSnapshot(backend.history, { maxMessages: 2 }, resumedId)
+    expect(opening.records.map(record => record.event.seq)).toEqual([15, 16, 17, 18, 19, 20])
+    expect(opening.hasMore).toBe(true)
+    expect(loadPrefix).not.toHaveBeenCalled()
+    expect(readWindow).not.toHaveBeenCalled()
+
+    // 2. Opening follow needing 4 messages (straddles firstResidentSeq=12): stitches persisted prefix + resident tail.
+    const straddling = await openSnapshot(backend.history, { maxMessages: 4 }, resumedId)
+    expect(straddling.records.map(record => record.event.seq)).toEqual([7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20])
+    expect(straddling.hasMore).toBe(true)
+    expect(loadPrefix).not.toHaveBeenCalled()
+    expect(readWindow).toHaveBeenCalled()
+
+    // 3. Scrolling older strictly below firstResidentSeq=12 reads persisted window without materializing prefix.
+    readWindow.mockClear()
+    const older = await loadPage(backend.history, {
+      throughSeq: resumed.seq - 1,
+      beforeSeq: floor,
+      maxMessages: 2,
+    }, resumedId)
+    expect(pageSeqs(older)).toEqual([7, 8, 9, 10, 11])
+    expect(older.hasMore).toBe(true)
+    expect(loadPrefix).not.toHaveBeenCalled()
+    expect(readWindow).toHaveBeenCalled()
   })
 })

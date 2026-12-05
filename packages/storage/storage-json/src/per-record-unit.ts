@@ -203,7 +203,7 @@ async function bootstrapLegacyUnit(descriptor: KvUnitDescriptor, dir: string): P
     for (const [key, value] of Object.entries(records)) {
       const path = join(dir, table, `${key}.json`)
       await mkdir(dirname(path), { recursive: true, mode: 0o700 })
-      await writeAtomic(path, serializeRecord(descriptor.version, value))
+      await writeAtomic(path, serializeRecord(descriptor.version, value, descriptor.compact))
     }
   }
 }
@@ -488,7 +488,7 @@ export class PerRecordJsonUnit implements KvUnit {
 
   /** Durably replace one document, creating its parent directory. */
   private async writeDocument(path: string, value: unknown): Promise<void> {
-    const text = serializeRecord(this.descriptor.version, value)
+    const text = serializeRecord(this.descriptor.version, value, this.descriptor.compact)
     await mkdir(dirname(path), { recursive: true, mode: 0o700 })
     await writeAtomic(path, text)
   }

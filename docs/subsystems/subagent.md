@@ -449,6 +449,48 @@ type SubagentDescendantListEntry = SubagentListEntry & {
 }
 ```
 
+`SubagentRuntime.listDescendantsPage(rootSessionId, options)` bounds that pre-order traversal to `limit` matching rows past `offset` (plus one lookahead match for `hasMore`), consulting cold `subagentCatalog` checkpoints through `observeSessionMetadata` before falling back to a single-projection `observeSession` fold. `SubagentRuntime.liveDescendants(caller)` synchronously snapshots accepted resident local continuable descendants without cold reads, and `SubagentRuntime.resolveContinuableDescendant(caller, targetId, signal)` resolves a single candidate through resident activations, the root catalog, and upward `parentSession` ancestry before falling back to full traversal:
+
+```ts type-equiv
+/** Options for bounded pre-order descendant discovery. */
+interface ListDescendantsPageOptions {
+  /** Cancellation checked around each catalog read. */
+  readonly signal?: AbortSignal | undefined
+  /**
+   * Maximum number of matching rows to collect. `0` probes for at least one
+   * matching row to report `hasMore` without collecting rows. Omitted walks
+   * the complete tree.
+   */
+  readonly limit?: number | undefined
+  /** Number of matching rows to skip before collecting; defaults to `0`. */
+  readonly offset?: number | undefined
+  /**
+   * Predicate selecting rows counted toward `offset` and `limit`.
+   * Unmatched nodes remain traversable so matching descendants are still found.
+   */
+  readonly match?: ((entry: SubagentDescendantListEntry) => boolean) | undefined
+}
+```
+
+```ts type-equiv
+/** One bounded page of pre-order descendant discovery. */
+interface SubagentDescendantPage {
+  /** Collected matching rows in parent-catalog pre-order. */
+  readonly entries: SubagentDescendantListEntry[]
+  /** Whether at least one further matching row exists beyond this page. */
+  readonly hasMore: boolean
+}
+```
+
+```ts type-equiv
+/** Resolved identity of one continuable descendant in a subagent tree. */
+interface ResolvedContinuableDescendant {
+  /** Durable Session id of the descendant. */
+  readonly id: SessionId
+  /** Slash-separated names from the root; absent when this member or an ancestor below the root has no name. */
+  readonly path?: string
+}
+```
 
 
 <!-- BEGIN GENERATED cordis-surface (gen-cordis-catalog.ts) — do not edit between markers -->
@@ -637,6 +679,40 @@ async drainDescendants(parents: readonly Agent[]): Promise<void>
  * @throws SessionQueryError when the root catalog cannot be read.
  */
 listDescendants(rootSessionId: SessionId, signal?: AbortSignal): Promise<SubagentDescendantListEntry[]>
+
+/**
+ * Recursively list reachable parent catalogs in stable pre-order, stopping
+ * as soon as the requested page of matching rows and its lookahead indicator
+ * are satisfied. Cold descendants read their durable `subagentCatalog`
+ * checkpoint before falling back to a single-projection log fold.
+ * @param rootSessionId - session whose catalog starts descendant discovery.
+ * @param options - cancellation, pagination bounds, and optional row matcher.
+ * @returns matching descendants in parent-catalog pre-order and whether further matches remain.
+ * @throws {@link SubagentError} when listing dependencies are unavailable or the caller cancels.
+ * @throws SessionQueryError when the root catalog cannot be read.
+ */
+listDescendantsPage( rootSessionId: SessionId, options?: ListDescendantsPageOptions, ): Promise<SubagentDescendantPage>
+
+/**
+ * Synchronously snapshot all accepted resident local continuable descendants
+ * in the caller's subagent tree without touching cold storage or catalogs.
+ * @param caller - exact live root or resident tree member.
+ * @returns resident local continuable descendants in the caller's tree.
+ * @throws when the caller or its runtime owner is unavailable.
+ */
+liveDescendants(caller: Agent): SubagentDescendantListEntry[]
+
+/**
+ * Verify whether `targetId` is a readable continuable descendant of the
+ * caller's tree root and resolve its full path without scanning unrelated
+ * sibling subtrees. Checks live resident activations in O(1), then direct
+ * root catalog entries, then upward `parentSession` ancestry.
+ * @param caller - exact live root or resident tree member selecting the tree.
+ * @param targetId - candidate descendant Session id.
+ * @param signal - cancellation checked before and around catalog reads.
+ * @returns the descendant's id and path when valid, or undefined otherwise.
+ */
+async resolveContinuableDescendant( caller: Agent, targetId: SessionId, signal?: AbortSignal, ): Promise<ResolvedContinuableDescendant | undefined>
 
 /**
  * Deliver one browser-authored message to a continuable child through its

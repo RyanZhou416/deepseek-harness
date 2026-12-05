@@ -9,7 +9,7 @@ import { Context } from '@deepseek-ai/cordis'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
-import SessionStore, { SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { SESSION_FORMAT_VERSION, SessionSeq, type SessionId } from '@deepseek-ai/dsh-session'
 import type { Session } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { generationLogPath } from '../../../session/session-persistence-jsonl/src/format.ts'
@@ -274,6 +274,15 @@ describe('direct-child catalog reader', () => {
 /** Add discovery facts without requiring a child descriptor. */
 function catalog(parent: Session, children: SubagentCatalogEntry[]): void {
   for (const { id, createdAt, ...identity } of children) {
+    const name = 'name' in identity ? identity.name : undefined
+    if (name !== undefined && identity.mode === 'continuable') {
+      parent.append('subagent/catalog', { version: 3, childId: id, childCreatedAt: createdAt, mode: 'continuable', label: identity.label, name })
+      continue
+    }
+    if (name !== undefined && identity.mode === 'external') {
+      parent.append('subagent/catalog', { version: 3, childId: id, childCreatedAt: createdAt, mode: 'external', ...identity.label === undefined ? {} : { label: identity.label }, name })
+      continue
+    }
     parent.append('subagent/catalog', identity.mode === 'external'
       ? { version: 2, childId: id, childCreatedAt: createdAt, ...identity }
       : { version: 1, childId: id, childCreatedAt: createdAt, ...identity })
@@ -483,5 +492,101 @@ describe('SubagentRuntime.listDescendants', () => {
     })
     await expect(ctx.subagents.listDescendants(parent.id, controller.signal)).rejects.toMatchObject({ code: 'CANCELLED' })
     expect(observed.mock.calls.every(([, options]) => options?.signal === controller.signal)).toBe(true)
+  })
+})
+
+describe('SubagentRuntime fast discovery paths', () => {
+  it('serves cold child catalogs from observeSessionMetadata when cached and passes projectionKeys on fallback', async () => {
+    const { ctx, parent } = await setup([])
+    const coldId = brandString<SessionId>('cached-cold-child')
+    await seedStoredSession(ctx.sessionPersistence, {
+      version: SESSION_FORMAT_VERSION, id: coldId, createdAt: 1, isSeeded: false,
+      origin: 'subagent', parentSession: parent.id,
+    }, [])
+    catalog(parent.session, [{ id: coldId, createdAt: 1, mode: 'continuable', label: 'cached leaf', name: 'leaf' }])
+
+    const observeSession = vi.spyOn(ctx.sessionQuery, 'observeSession')
+    const observeMeta = vi.spyOn(ctx.sessionQuery, 'observeSessionMetadata').mockResolvedValueOnce({
+      header: {
+        version: SESSION_FORMAT_VERSION, id: coldId, createdAt: 1, isSeeded: false,
+        origin: 'subagent', parentSession: parent.id,
+      },
+      projections: { asOfSeq: -1, values: { subagentCatalog: [] } },
+    })
+    const rows = await ctx.subagents.listDescendants(parent.id)
+    expect(rows).toEqual([{
+      kind: 'child', id: coldId, mode: 'continuable', label: 'cached leaf', name: 'leaf',
+      activity: 'inactive', hasChildren: false, parentId: parent.id, depth: 1, path: 'leaf',
+    }])
+    expect(observeMeta).toHaveBeenCalledWith(coldId, { projectionKeys: ['subagentCatalog'] })
+    // Only the live root was observed via observeSession; the cached cold child never opened its log.
+    expect(observeSession.mock.calls.map(([id, opts]) => [id, opts?.projectionKeys])).toEqual([
+      [parent.id, ['subagentCatalog']],
+    ])
+
+    // On cache miss, fallback requests only the subagentCatalog projection key.
+    observeSession.mockClear()
+    await listChildren(ctx, coldId, undefined, { allowCached: true })
+    expect(observeSession).toHaveBeenCalledWith(coldId, { projectionKeys: ['subagentCatalog'] })
+  })
+
+  it('stops listDescendantsPage after offset + limit + 1 matching rows', async () => {
+    const { ctx, parent } = await setup([])
+    const ids = Array.from({ length: 10 }, (_, i) => brandString<SessionId>(`paged-child-${i}`))
+    for (const id of ids) {
+      await seedStoredSession(ctx.sessionPersistence, {
+        version: SESSION_FORMAT_VERSION, id, createdAt: 1, isSeeded: false,
+        origin: 'subagent', parentSession: parent.id,
+      }, [])
+    }
+    catalog(parent.session, ids.map((id, i) => ({
+      id, createdAt: i + 1, mode: 'continuable' as const, label: `task ${i}`, name: `w-${i}`,
+    })))
+    const observe = vi.spyOn(ctx.sessionQuery, 'observeSession')
+    const page = await ctx.subagents.listDescendantsPage(parent.id, { offset: 2, limit: 3 })
+    expect(page.hasMore).toBe(true)
+    expect(page.entries.map(entry => entry.id)).toEqual(ids.slice(2, 5))
+    // Root + first 6 children (2 skipped + 3 collected + 1 lookahead), leaving the tail untouched.
+    expect(observe.mock.calls.length).toBeLessThanOrEqual(7)
+  })
+
+  it('resolves direct cold children and nested cold grandchildren via parentSession without scanning siblings', async () => {
+    const { ctx, parent } = await setup([])
+    const branchId = brandString<SessionId>('branch-a')
+    const grandchildId = brandString<SessionId>('grandchild-a')
+    const noiseIds = Array.from({ length: 8 }, (_, i) => brandString<SessionId>(`noise-${i}`))
+    await seedStoredSession(ctx.sessionPersistence, {
+      version: SESSION_FORMAT_VERSION, id: branchId, createdAt: 1, isSeeded: false,
+      origin: 'subagent', parentSession: parent.id,
+    }, [{
+      type: 'subagent/catalog', seq: SessionSeq(0), time: 2,
+      data: { version: 3, childId: grandchildId, childCreatedAt: 2, mode: 'continuable', name: 'checker', label: 'check' },
+    }])
+    await seedStoredSession(ctx.sessionPersistence, {
+      version: SESSION_FORMAT_VERSION, id: grandchildId, createdAt: 2, isSeeded: false,
+      origin: 'subagent', parentSession: branchId,
+    }, [])
+    for (const id of noiseIds) {
+      await seedStoredSession(ctx.sessionPersistence, {
+        version: SESSION_FORMAT_VERSION, id, createdAt: 3, isSeeded: false,
+        origin: 'subagent', parentSession: parent.id,
+      }, [])
+    }
+    catalog(parent.session, [
+      ...noiseIds.map((id, i) => ({ id, createdAt: i + 1, mode: 'continuable' as const, label: 'noise', name: `noise-${i}` })),
+      { id: branchId, createdAt: 20, mode: 'continuable', label: 'branch', name: 'reviewer' },
+    ])
+
+    const observe = vi.spyOn(ctx.sessionQuery, 'observeSession')
+    const resolved = await ctx.subagents.resolveContinuableDescendant(parent, grandchildId)
+    expect(resolved).toEqual({ id: grandchildId, path: 'reviewer/checker' })
+    // None of the 8 noise sibling logs were opened.
+    const observedIds = new Set(observe.mock.calls.map(([id]) => id))
+    for (const noiseId of noiseIds) expect(observedIds.has(noiseId)).toBe(false)
+
+    // Unknown id returns undefined without scanning siblings.
+    observe.mockClear()
+    expect(await ctx.subagents.resolveContinuableDescendant(parent, brandString<SessionId>('absent-id'))).toBeUndefined()
+    expect(observe.mock.calls.map(([id]) => id)).toEqual([parent.id])
   })
 })

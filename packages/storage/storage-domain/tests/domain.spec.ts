@@ -86,6 +86,14 @@ describe('defineDomain', () => {
     // The default (single) layout is absent from the descriptor.
     expect(descriptorOf(spec)).not.toHaveProperty('layout')
   })
+
+  it('rejects a non-boolean compact hint and projects declared compact values onto the descriptor', () => {
+    expect(() => defineDomain({ name: 'ok', version: 1, compact: 'yes' as never, tables: {} }))
+      .toThrow(/compact/)
+    expect(descriptorOf(defineDomain({ name: 'cmp', version: 1, compact: true, tables: {} })))
+      .toMatchObject({ name: 'cmp', compact: true })
+    expect(descriptorOf(spec)).not.toHaveProperty('compact')
+  })
 })
 
 describe('DomainFacility.open', () => {

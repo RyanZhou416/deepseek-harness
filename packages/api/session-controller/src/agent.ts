@@ -10,10 +10,11 @@ import type {} from '@deepseek-ai/dsh-jobs'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import type { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionSeq, type Session, type SessionId } from '@deepseek-ai/dsh-session'
 import { SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-typert-registry'
+import { SESSION_WINDOW_FIRST_EVENTS } from './history.ts'
 
 /** The parts of a Session observation a resume reads: its header and projection values. */
 type ResumeObservation = Pick<SessionObservation, 'header' | 'projections'>
@@ -144,10 +145,12 @@ export class ApiSessionAgentController {
   /**
    * @param ctx - Host context carrying Agent, model, persistence, and Typert services.
    * @param idleSessionRetentionMs - milliseconds an owned idle Agent remains live; `0` disables eviction.
+   * @param tailWindowLimit - maximum trailing events folded past a checkpoint cut before falling back to a full read.
    */
   constructor(
     private readonly ctx: Context,
     private readonly idleSessionRetentionMs = 0,
+    private readonly tailWindowLimit = SESSION_WINDOW_FIRST_EVENTS,
   ) {
     this.ctx.on('agent/created', ({ agent }) => {
       for (const { agent: parent } of this.ownedHandles.values()) {
@@ -490,9 +493,10 @@ export class ApiSessionAgentController {
   }
 
   /**
-   * Read the header and agent preset of a stored Session without its log when the log ends at the cut of its last
-   * checkpoint, so the checkpoint values are exact. A log that continues past that cut, or a checkpoint without a
-   * resume row or a preset value, needs the complete observation.
+   * Read the header and agent preset of a stored Session without reading its complete log when a window-resume plan
+   * exists and the stored log ends at or within a bounded tail past the checkpoint cut. Any trailing events after the
+   * checkpoint are folded for `agent-preset/selected` without recomputing unrelated projection views; larger lags,
+   * identity mismatches, or missing checkpoints fall back to the complete observation.
    * @param sessionId - the stored Session to resume.
    * @returns the header and checkpoint values, or `undefined`.
    */
@@ -501,11 +505,47 @@ export class ApiSessionAgentController {
     if (plan === undefined) return undefined
     const metadata = await this.ctx.sessionQuery.observeSessionMetadata(sessionId, { projectionKeys: ['agentPreset'] })
     const projections = metadata.projections
-    if (projections === undefined || projections.asOfSeq !== plan.resume.throughSeq
-      || !Object.hasOwn(projections.values, 'agentPreset')) return undefined
-    const tail = await this.ctx.sessionQuery.readWindow(sessionId, { maxEvents: 1 })
-    if (tail?.window.cursor !== plan.resume.throughSeq) return undefined
-    return { header: metadata.header, projections }
+    if (projections === undefined || !Object.hasOwn(projections.values, 'agentPreset')) return undefined
+    const tail = await this.ctx.sessionQuery.readWindow(sessionId, { maxEvents: 1, projections: false })
+    if (tail === undefined) return undefined
+    const endSeq = tail.window.cursor
+    if (!plan.matches(tail.window.header, tail.window.inheritedEventCount)) return undefined
+    const asOfSeq = projections.asOfSeq
+    if (endSeq < asOfSeq) return undefined
+    if (endSeq === asOfSeq) return { header: tail.window.header, projections }
+    const lag = endSeq - Number(asOfSeq)
+    if (lag > this.tailWindowLimit) return undefined
+    const windowRead = lag === 1
+      ? tail
+      : await this.ctx.sessionQuery.readWindow(sessionId, { maxEvents: lag, projections: false })
+    if (windowRead === undefined) return undefined
+    if (!plan.matches(windowRead.window.header, windowRead.window.inheritedEventCount)) return undefined
+    const windowEnd = windowRead.window.cursor
+    const startSeq = Number(asOfSeq) + 1
+    const events = windowRead.window.events
+    const firstSeq = events[0]?.seq
+    const lastSeq = events.at(-1)?.seq
+    if (windowEnd < Number(asOfSeq)
+      || firstSeq === undefined
+      || Number(firstSeq) > startSeq
+      || Number(lastSeq) !== windowEnd
+      || events.length !== Number(lastSeq) - Number(firstSeq) + 1) {
+      return undefined
+    }
+    const initialPreset = projections.values.agentPreset
+    if (initialPreset === undefined) return undefined
+    let agentPreset: string | null = initialPreset
+    for (const event of events) {
+      if (Number(event.seq) < startSeq) continue
+      if (event.type === 'agent-preset/selected') agentPreset = event.data.agentPreset
+    }
+    return {
+      header: windowRead.window.header,
+      projections: {
+        asOfSeq: SessionSeq(windowEnd),
+        values: { ...projections.values, agentPreset },
+      },
+    }
   }
 
   private async resumeObserved(

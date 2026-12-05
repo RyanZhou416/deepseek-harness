@@ -2661,12 +2661,36 @@ Source: [`packages/subagent/tool-subagent-control/src/index.ts`](../packages/sub
 
 ### `list_agents`
 
-List your entire subagent tree: the root agent and all reachable continuable descendants, including yourself. Shared capacity reports running/limit; do not spawn more agents when capacity is limited. Rows carry names, descriptions, and status. A descendant's name is its path from the root, such as reviewer/checker. You can message any other agent in the subagent tree. running means it is working; inactive means no turn is executing; it does not indicate task completion, success, or failure. corrupt, unsupported, or unavailable means this row's own descendants could not be read; the row itself is still a member you can message. While you remain active, you will be notified when a direct child finishes; there is no need to keep checking its status. Use send_message to continue the conversation.
+List your entire subagent tree: the root agent and reachable continuable descendants, including yourself. Shared capacity reports running/limit; do not spawn more agents when capacity is limited. Rows carry names, descriptions, and status. A descendant's name is its path from the root, such as reviewer/checker. You can message any other agent in the subagent tree. running means it is working; inactive means no turn is executing; it does not indicate task completion, success, or failure. corrupt, unsupported, or unavailable means this row's own descendants could not be read; the row itself is still a member you can message. Supports optional status/query filters and limit/offset pagination (default 100); pass status="running" to inspect active agents without scanning inactive history. While you remain active, you will be notified when a direct child finishes; there is no need to keep checking its status. Use send_message to continue the conversation.
 
 ```json
 {
   "type": "object",
-  "properties": {}
+  "properties": {
+    "status": {
+      "type": "string",
+      "description": "Optional status filter. Pass \"running\" to list active agents without scanning inactive history.",
+      "enum": [
+        "running",
+        "inactive",
+        "corrupt",
+        "unsupported",
+        "unavailable"
+      ]
+    },
+    "query": {
+      "type": "string",
+      "description": "Optional case-insensitive substring filter matching agent name or description."
+    },
+    "limit": {
+      "type": "integer",
+      "description": "Page size from 1 to 500; defaults to 100."
+    },
+    "offset": {
+      "type": "integer",
+      "description": "Number of matching agents to skip; defaults to 0."
+    }
+  }
 }
 ```
 
