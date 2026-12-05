@@ -63,7 +63,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-agent-default-model`
 
 - `refs`: `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/core/agent-default-model/src/index.ts:35`](../packages/core/agent-default-model/src/index.ts)
+- `source`: [`packages/core/agent-default-model/src/index.ts:25`](../packages/core/agent-default-model/src/index.ts)
 
 ```ts config-catalog
 /** Default model selection supplied by plugin configuration. */
@@ -74,18 +74,6 @@ export interface Config {
   model: Volatile<string>
   /** Adapter-owned reasoning effort; omission follows the provider default. */
   reasoningEffort: Volatile<string | undefined>
-  /** Optional forced route for the `session` create action; false inherits the call/global choice. */
-  sessionCreateModelOverride: Volatile<SessionCreateModelOverride | false>
-}
-
-/** One exact model route a deployment may force onto the `session` create action Sessions. */
-export interface SessionCreateModelOverride {
-  /** Registered provider route. */
-  provider: string
-  /** Provider-owned model id. */
-  model: string
-  /** Adapter-owned reasoning effort; omission follows the model default. */
-  reasoningEffort?: string
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-agent-default-model -->
@@ -132,7 +120,7 @@ export interface Config {
 
 - `inject`: `agents` · `sessions` · `llm` · `tools` · `systemPrompt` · `sessionProjections`
 - `refs`: [`AgentOptions`](subsystems/core.zh.md) · [`SessionId`](subsystems/core.zh.md) · `Volatile` (`@deepseek-ai/cosmokit`)
-- `source`: [`packages/core/agent-loop/src/index.ts:252`](../packages/core/agent-loop/src/index.ts)
+- `source`: [`packages/core/agent-loop/src/index.ts:251`](../packages/core/agent-loop/src/index.ts)
 
 ```ts config-catalog
 /** Agent-loop plugin configuration. */
@@ -142,11 +130,6 @@ export interface Config {
    * omission defaults to {@link DEFAULT_MAX_PARALLEL_TOOL_CALLS}.
    */
   maxParallelToolCalls: Volatile<number>
-  /**
-   * Stored events from which a resume loads only the trailing window its checkpoint names instead of the complete log.
-   * The window must also be at most half the log; smaller or other logs use the complete read. `0` disables it.
-   */
-  windowResumeMinEvents: number
   /** Agents created or resumed at plugin startup; a resumed agent records its configured route as the Session's model selection. */
   agents: (AgentOptions & {
     /** Stable config label used in logs and as the fresh combined-id prefix. */
@@ -189,8 +172,8 @@ export type Config = PresetDefinition
 ```ts config-catalog
 /** Registry selection policy. */
 export interface Config {
-  /** Deployment default when the caller omits a preset. */
-  default: string
+  /** Deployment default when the caller omits a preset. Without one, such a caller fails. */
+  default?: string
   /** User-selected default; edited through Settings. */
   selectedDefault: Volatile<string | undefined>
 }
@@ -227,7 +210,7 @@ export interface Config {
 ```ts config-catalog
 /**
  * Plugin config.
- * @deprecated Select the native or PTC executor plugin directly instead of configuring a mode.
+ * @deprecated Select the native or PTC root registry plugin directly instead of configuring a mode.
  */
 export interface Config {
   /**
@@ -248,7 +231,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-api-gateway`
 
 - `inject`: `typert` · `remoteAccess`
-- `source`: [`packages/api/gateway/src/index.ts:164`](../packages/api/gateway/src/index.ts)
+- `source`: [`packages/api/gateway/src/index.ts:158`](../packages/api/gateway/src/index.ts)
 
 ```ts config-catalog
 /** Gateway transport configuration. */
@@ -264,18 +247,6 @@ export interface Config {
   readonly streamOutboxBytes?: number
   /** Per-message compression for the Remote stream WebSocket; `'none'` disables the extension. @default 'deflate' */
   readonly websocketCompression?: 'none' | 'deflate'
-  /**
-   * Shortest outbound frame, in JSON text characters, the Host compresses when
-   * `websocketCompression` is `'deflate'`. Context takeover lets even small
-   * frames such as Assistant chunks compress to a few bytes. @default 1024
-   */
-  readonly websocketCompressionThreshold?: number
-  /**
-   * Longest time, in milliseconds, one call or stream open waits for pending loader work (a plugin reload or profile
-   * change) when its Service or endpoint is unavailable, before it fails with that error. A call arriving while the
-   * loader is idle fails at once. `0` disables the wait. @default 30000
-   */
-  readonly loaderSettleWaitMs?: number
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-api-gateway -->
@@ -305,47 +276,15 @@ export interface Config {
 ## `@deepseek-ai/dsh-api-session-controller`
 
 - `inject`: `agentDefaultModel` · `agents` · `attachments` · `fileUploads` · `fs` · `llm` · `remoteAccess` · `sessions` · `sessionProjections` · `sessionQuery` · `typert` · `typertGateway` · `workspaceRegistry`
-- `source`: [`packages/api/session-controller/src/index.ts:87`](../packages/api/session-controller/src/index.ts)
+- `source`: [`packages/api/session-controller/src/index.ts:83`](../packages/api/session-controller/src/index.ts)
 
 ```ts config-catalog
 /** Session Controller deployment policy. */
 export interface Config {
   /** Override platform desktop-opener detection. */
   readonly nativeOpen?: boolean
-  /** Milliseconds an owned, durable idle Session remains live after activity; zero disables eviction. */
-  readonly idleSessionRetentionMs?: number
   /** Positive integral milliseconds of list work before yielding between complete rows. */
   readonly listWorkSliceMs?: number
-  /** Projection keys the catalog omits before rendering its hint values. */
-  readonly listProjectionExcludeKeys?: string[]
-  /** Positive integral number of cold list rows whose projection-cache records are read at once. */
-  readonly listCacheReadConcurrency?: number
-  /**
-   * Positive integral number of stored-log folds `session.projectionPage` runs at once for Sessions
-   * whose checkpoint lacks the paged key; further reads wait their turn.
-   */
-  readonly projectionPageFoldConcurrency?: number
-  /**
-   * Serialized UTF-8 bytes of records one history page may carry before it
-   * stops extending backwards at a message boundary. The budget overrides the
-   * caller's message and Turn minima and always keeps the newest message group;
-   * `0` disables the cap and keeps the message/Turn limits alone. It bounds one
-   * frame's client-side decode and parse cost, not a whole Session.
-   */
-  readonly historyPageMaxBytes?: number
-  /**
-   * Event count the first stored window read of a page or opening requests when
-   * `historyPageMaxBytes` is set; each retry multiplies it by four up to the
-   * alignment bound. A bound too small for the log's final Turn costs one more
-   * read of the same tail.
-   */
-  readonly historyWindowFirstEvents?: number
-  /**
-   * Milliseconds a window-first opening of a stored Session must stay followed before its Agent is resumed in the
-   * background, so the first prompt does not wait for the complete log to load. A follower that leaves earlier
-   * resumes nothing; resuming a large log occupies the Host's main thread for seconds.
-   */
-  readonly windowActivationDelayMs?: number
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-api-session-controller -->
@@ -442,7 +381,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-api-workspace-files`
 
 - `inject`: `fs` · `sandboxPolicy` · `sessions` · `typert`
-- `source`: [`packages/api/workspace-files/src/index.ts:100`](../packages/api/workspace-files/src/index.ts)
+- `source`: [`packages/api/workspace-files/src/index.ts:104`](../packages/api/workspace-files/src/index.ts)
 
 ```ts config-catalog
 /** Deployment caps on one page, one listing, or one search. */
@@ -770,6 +709,63 @@ export interface ContextMenuConfig {
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-client-ui-context-menu -->
 
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-client-ui-office-frame-forwarding -->
+<a id="deepseek-aidsh-client-ui-office-frame-forwarding"></a>
+
+## `@deepseek-ai/dsh-client-ui-office-frame-forwarding`
+
+- `inject`: `fs` · `sandboxPolicy`
+- `source`: [`packages/experimental/client-ui-office-frame-forwarding/src/config.ts:34`](../packages/experimental/client-ui-office-frame-forwarding/src/config.ts)
+
+```ts config-catalog
+/** Resolved settings passed to the Host service. */
+export interface Config {
+  /** Render-window margin on each side, as a fraction of the visible viewport, from 0 to 1. */
+  overscanViewports: number
+  /** Fraction of the overscan margin reserved before reanchoring, from 0 to 1. */
+  reanchorHysteresis: number
+  /** Milliseconds without a zoom change before requesting a new render window; 0 redraws immediately. */
+  zoomSettleMs: number
+  /** Consecutive texture-credit timeouts before requesting a visibility reset to reclaim idle surfaces. */
+  creditRetryLimit: number
+  /** Maximum RGBA bytes in one page preview and total bytes retained in the document's page-preview cache. */
+  maxPagePreviewBytes: number
+  /**
+   * Native GPU rendering backend: `ganesh` selects Skia Ganesh and `graphite` selects Skia Graphite through WebGPU.
+   * Opening fails when the selected GPU backend is unavailable; the view uses its format-specific fallback.
+   */
+  renderBackend: OfficeRenderBackend
+  /** Native slideshow scheduling target in frames per second; delivery may be slower. */
+  presentationFrameRate: number
+  /** Maximum source document size in bytes. */
+  maxDocumentBytes: number
+  /** Milliseconds an open document can wait for its first or next renderer lease. */
+  orphanRetentionMs: number
+  /** Deadline for the initial open and for each native operation after an editor has started. */
+  operationTimeoutMs: number
+  /**
+   * Deadline for an engine to connect to its frame-forwarding channel; shorter than `operationTimeoutMs`, whose expiry
+   * ends the engine.
+   */
+  channelConnectTimeoutMs: number
+  /** Renderer deadline for a requested frame and for the first slideshow frame of each viewport, in milliseconds. */
+  frameTimeoutMs: number
+  /**
+   * Channels a document may replace without the user asking within `automaticReconnectWindowMs`, after Desktop lost
+   * its frames; 0 leaves every replacement to the user. A frame of the new channel can crash Chromium's GPU process
+   * again, and Chromium stops compositing on the GPU after 3 recent crashes, forgiving one every 5 minutes; one
+   * replacement per 10 minutes keeps the crashes such replacements cause below that limit.
+   */
+  automaticReconnects: number
+  /** Sliding window of `automaticReconnects`, in milliseconds. */
+  automaticReconnectWindowMs: number
+}
+
+/** Native GPU drawing backend: Skia Ganesh or Skia Graphite through WebGPU. */
+export type OfficeRenderBackend = 'ganesh' | 'graphite'
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-client-ui-office-frame-forwarding -->
+
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-client-ui-plugin-manager -->
 <a id="deepseek-aidsh-client-ui-plugin-manager"></a>
 
@@ -1025,7 +1021,7 @@ export interface ToolResultPruneConfig {
 ## `@deepseek-ai/dsh-cordis-host-runner`
 
 - `inject`: `tools`
-- `source`: [`packages/extensions/cordis-host-runner/src/index.ts:107`](../packages/extensions/cordis-host-runner/src/index.ts)
+- `source`: [`packages/extensions/cordis-host-runner/src/index.ts:109`](../packages/extensions/cordis-host-runner/src/index.ts)
 
 ```ts config-catalog
 /** Runner configuration. */
@@ -1139,6 +1135,8 @@ export interface Config extends CuaConfig {
   windowsPowerShellPath: string
   /** Milliseconds between application-readiness and clipboard-release observations. */
   pollIntervalMs: number
+  /** Maximum distinct UIA notifications per diff read. The Windows helper defaults to 50. */
+  maxDiffNotifications?: number
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-cua-windows -->
@@ -1149,7 +1147,7 @@ export interface Config extends CuaConfig {
 ## `@deepseek-ai/dsh-deepseek-account`
 
 - `inject`: `credentials` · `authorization`
-- `source`: [`packages/account/deepseek-account/src/index.ts:53`](../packages/account/deepseek-account/src/index.ts)
+- `source`: [`packages/account/deepseek-account/src/index.ts:39`](../packages/account/deepseek-account/src/index.ts)
 
 ```ts config-catalog
 /** Deployment-specific platform and request deadlines. */
@@ -1233,6 +1231,132 @@ export interface Config {
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-dingtalk -->
+
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-environment -->
+<a id="deepseek-aidsh-environment"></a>
+
+## `@deepseek-ai/dsh-environment`
+
+- `source`: [`packages/experimental/environment/src/index.ts:34`](../packages/experimental/environment/src/index.ts)
+
+```ts config-catalog
+/** Connection and execution bounds shared by registered environments. */
+export interface Config {
+  /** Largest frame in either direction; a larger message travels as several frames. At least 1024 and at most `maxMessageBytes`. */
+  maxFrameBytes: number
+  /**
+   * Largest encoded message in either direction: a run's source, arguments and method names, its result, or one origin
+   * call or result. It also bounds `exec` output. At least 1024.
+   */
+  maxMessageBytes: number
+  /** Largest number of outstanding runs, and of outstanding host calls from the daemon. */
+  maxPending: number
+  /**
+   * Time the daemon has to answer a cancelled run before the connection closes and the next run reconnects. The daemon
+   * terminates the worker thread of a run that has not stopped within half of it.
+   */
+  cancelGraceMs: number
+  /** Time between SIGTERM and SIGKILL for the process groups of a run's remaining `exec` calls. */
+  killGraceMs: number
+  /** Time to open a channel and complete the handshake, excluding time a person spends confirming trust. */
+  connectTimeoutMs: number
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-environment -->
+
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-environment-local -->
+<a id="deepseek-aidsh-environment-local"></a>
+
+## `@deepseek-ai/dsh-environment-local`
+
+- `inject`: `environments` · `subprocess`
+- `source`: [`packages/experimental/environment-local/src/index.ts:16`](../packages/experimental/environment-local/src/index.ts)
+
+```ts config-catalog
+/** One local execution environment. */
+export interface Config {
+  /** Stable provider-owned registry key. */
+  handle: string
+  /** Name shown to users. */
+  displayName: string
+  /** Absolute working directory of the execution process. */
+  cwd: string
+  /** Node executable used to start the execution process. */
+  node: string
+  /** Daemon entry; omission uses the installed environment package's bundle. */
+  daemon?: string
+  /** Additional daemon termination grace after allowing its exec process groups their negotiated grace. */
+  killGraceMs: number
+  /** Retained bytes of daemon standard error. */
+  maxStderrBytes: number
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-environment-local -->
+
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-environment-ssh -->
+<a id="deepseek-aidsh-environment-ssh"></a>
+
+## `@deepseek-ai/dsh-environment-ssh`
+
+- `inject`: `environments` · `subprocess`
+- `source`: [`packages/experimental/environment-ssh/src/index.ts:31`](../packages/experimental/environment-ssh/src/index.ts)
+
+```ts config-catalog
+/** One SSH environment; no model argument selects these values. */
+export interface Config {
+  /** Provider-owned registry key; omission derives it from the SSH destination. */
+  handle?: string
+  /** User-facing name; omission uses the SSH destination. */
+  displayName?: string
+  /** OpenSSH configuration file; omission uses the normal OpenSSH search. */
+  configFile?: string
+  /** OpenSSH destination or `ssh_config` alias; user, key and proxy settings come from the user's OpenSSH configuration. */
+  host: string
+  /** Absolute daemon destination; omission uses ~/.cache/dsh/environment/daemon.js on the remote machine. */
+  daemonPath?: string
+  /** Node executable on the destination. */
+  node: string
+  /** `SHA256:` host-key fingerprints trusted without confirmation when the host is not yet in known_hosts. */
+  hostKeys: string[]
+  /** Absolute known_hosts file where trusted keys are recorded; read before the user's own files. Omission uses the DSH state directory. */
+  knownHostsFile?: string
+  /** `ssh` argv prefix; it cannot contain options, so the transport's host-key options always apply. Use ssh_config for options. */
+  ssh: string[]
+  /** `ssh-keygen` argv prefix. */
+  sshKeygen: string[]
+  /** Grace between termination and forced kill of OpenSSH processes. */
+  killGraceMs: number
+  /** Retained bytes of OpenSSH standard error and helper output. */
+  maxOutputBytes: number
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-environment-ssh -->
+
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-environment-ssh-config -->
+<a id="deepseek-aidsh-environment-ssh-config"></a>
+
+## `@deepseek-ai/dsh-environment-ssh-config`
+
+- `inject`: `environments`
+- `refs`: [`SshEnvironment`](../packages/experimental/environment-ssh/src/index.ts)
+- `source`: [`packages/experimental/environment-ssh-config/src/index.ts:19`](../packages/experimental/environment-ssh-config/src/index.ts)
+
+```ts config-catalog
+/** Discovery source and common SSH-provider configuration. */
+export interface Config {
+  /** User SSH configuration; Include paths follow OpenSSH's user-directory rules. */
+  file: string
+  /** Stable prefix used before each declared Host alias. */
+  handlePrefix?: string
+  /** Optional alias allowlist; an empty list selects all concrete aliases. */
+  hosts: string[]
+  /** Milliseconds without further changes to the watched files and directories before discovery runs again. */
+  debounceMs: number
+  /** Common daemon and transport settings; each alias supplies host, handle, displayName and configFile. */
+  ssh: Omit<Partial<SshEnvironment.Config>, 'host' | 'handle' | 'displayName' | 'configFile'>
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-environment-ssh-config -->
 
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-experimental-api-speech-to-text -->
 <a id="deepseek-aidsh-experimental-api-speech-to-text"></a>
@@ -1329,7 +1453,7 @@ export interface StagehandModelConfig {
 ## `@deepseek-ai/dsh-experimental-claude-code-mods`
 
 - `inject`: `workingDirectory` · `agents`
-- `source`: [`packages/experimental/claude-code-mods/src/index.ts:55`](../packages/experimental/claude-code-mods/src/index.ts)
+- `source`: [`packages/experimental/claude-code-mods/src/index.ts:54`](../packages/experimental/claude-code-mods/src/index.ts)
 
 ```ts config-catalog
 /** Plugin config: the limits mod hooks run under. */
@@ -1384,7 +1508,7 @@ export interface CotTranslationPreferences {
 ## `@deepseek-ai/dsh-experimental-client-ui-forge`
 
 - `inject`: `forge` · `forgeSession` · `sessionProjections` · `workingDirectory` · `fs` · `subprocess` · `sandbox` · `sandboxPolicy` · `agents`
-- `source`: [`packages/experimental/client-ui-forge/src/types.ts:587`](../packages/experimental/client-ui-forge/src/types.ts)
+- `source`: [`packages/experimental/client-ui-forge/src/types.ts:659`](../packages/experimental/client-ui-forge/src/types.ts)
 
 ```ts config-catalog
 /** Host settings of the forge panel Remote. */
@@ -1452,7 +1576,7 @@ export interface Config {
   reviewListIntervalMs?: number
   /** Milliseconds between two reads of the review page's navigation count while it is shown. */
   reviewCountIntervalMs?: number
-  /** Largest delay in milliseconds between two reads of the review page's lists or count after consecutive failures. */
+  /** Largest delay in milliseconds between two reads of the review page's lists or count on one host after its consecutive failed reads. */
   reviewMaxBackoffMs?: number
   /** Most change requests one review page list shows, capped by each provider's own limit. */
   reviewPageSize?: number
@@ -1489,7 +1613,7 @@ export interface Config {
 
 ## `@deepseek-ai/dsh-experimental-forge`
 
-- `source`: [`packages/experimental/forge/src/types.ts:833`](../packages/experimental/forge/src/types.ts)
+- `source`: [`packages/experimental/forge/src/types.ts:932`](../packages/experimental/forge/src/types.ts)
 
 ```ts config-catalog
 /** Poll cadence and fetch deadline for watched change requests. */
@@ -1512,15 +1636,19 @@ export interface Config {
 ## `@deepseek-ai/dsh-experimental-forge-github`
 
 - `inject`: `forge`
-- `source`: [`packages/experimental/forge-github/src/index.ts:19`](../packages/experimental/forge-github/src/index.ts)
+- `refs`: `Volatile` (`@deepseek-ai/cordis`)
+- `source`: [`packages/experimental/forge-github/src/index.ts:22`](../packages/experimental/forge-github/src/index.ts)
 
 ```ts config-catalog
 /** GitHub CLI executable, served hosts, and invocation limits. */
 export interface Config {
   /** GitHub CLI executable name or absolute host path. */
   ghCommand?: string
-  /** Host names this provider serves; list GitHub Enterprise hosts explicitly. */
-  hosts?: string[]
+  /**
+   * Host names this provider serves, at least one; list GitHub Enterprise hosts explicitly. Editable live: the
+   * provider registers again with the new list.
+   */
+  hosts: Volatile<string[]>
   /** Deadline in milliseconds for one `gh` invocation. */
   timeoutMs?: number
   /** Maximum captured bytes per `gh` output stream and combined JSON bytes of one complete check read or review read. */
@@ -1639,13 +1767,15 @@ export interface InspectorOptions {
 ## `@deepseek-ai/dsh-experimental-speech-to-text`
 
 - `refs`: `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/experimental/speech-to-text/src/index.ts:20`](../packages/experimental/speech-to-text/src/index.ts)
+- `source`: [`packages/experimental/speech-to-text/src/index.ts:31`](../packages/experimental/speech-to-text/src/index.ts)
 
 ```ts config-catalog
 /** Live selection read before a transcription starts; `configure()` writes it through the profile. */
 export interface Config {
-  /** Registered provider selected when the caller omits an id. */
+  /** Registered provider selected when the caller omits an id, or `auto` to follow `autoOrder`. */
   defaultProvider: Volatile<string>
+  /** Provider ids considered by automatic selection, in preference order; required while `defaultProvider` is `auto`. */
+  autoOrder: string[]
   /** Provider language hint selected when the caller omits one. */
   language: Volatile<string>
 }
@@ -1807,7 +1937,7 @@ export type PaidTranslationProvider = 'deepseek-account' | 'deepseek-official'
 
 - `inject`: `workingDirectory` · `fs` · `subprocess` · `sandbox` · `sandboxPolicy` · `sessionProjections`
 - `refs`: `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/experimental/worktree/src/index.ts:45`](../packages/experimental/worktree/src/index.ts)
+- `source`: [`packages/experimental/worktree/src/index.ts:46`](../packages/experimental/worktree/src/index.ts)
 
 ```ts config-catalog
 /** Worktree location, generated names, executables, subprocess resource limits, and the archive cleanup switch. */
@@ -1841,13 +1971,16 @@ export interface Config {
 
 ## `@deepseek-ai/dsh-feishu`
 
-- `inject`: `cliAccounts` · `skills`
-- `source`: [`packages/connector/feishu/src/index.ts:30`](../packages/connector/feishu/src/index.ts)
+- `inject`: `cliAccounts` · `skills` · `subprocess`
+- `source`: [`packages/connector/feishu/src/index.ts:33`](../packages/connector/feishu/src/index.ts)
 
 ```ts config-catalog
 /** Where lark-cli is. */
 export interface Config {
-  /** Absolute directory holding the `lark-cli` executable; defaults to the installed `@larksuite/cli` package. */
+  /**
+   * Absolute directory holding the `lark-cli` executable, which the plugin then never downloads. Defaults to the
+   * installed `@larksuite/cli` package.
+   */
   binDir?: string
 }
 ```
@@ -1859,7 +1992,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-file-reference-local`
 
 - `inject`: `agents` · `workingDirectory`
-- `source`: [`packages/context/file-reference-local/src/index.ts:27`](../packages/context/file-reference-local/src/index.ts)
+- `source`: [`packages/context/file-reference-local/src/index.ts:26`](../packages/context/file-reference-local/src/index.ts)
 
 ```ts config-catalog
 /** Local file-reference discovery configuration. */
@@ -1880,15 +2013,19 @@ export interface Config {
 ## `@deepseek-ai/dsh-forge-gitlab`
 
 - `inject`: `forge`
-- `source`: [`packages/experimental/forge-gitlab/src/index.ts:19`](../packages/experimental/forge-gitlab/src/index.ts)
+- `refs`: `Volatile` (`@deepseek-ai/cordis`)
+- `source`: [`packages/experimental/forge-gitlab/src/index.ts:22`](../packages/experimental/forge-gitlab/src/index.ts)
 
 ```ts config-catalog
 /** GitLab CLI executable, served hosts, and read limits. */
 export interface Config {
   /** GitLab CLI executable name or absolute host path. */
   glabCommand?: string
-  /** Host names this provider serves; list self-managed GitLab hosts explicitly. */
-  hosts?: string[]
+  /**
+   * Host names this provider serves, at least one; list self-managed GitLab hosts explicitly. Editable live: the
+   * provider registers again with the new list.
+   */
+  hosts: Volatile<string[]>
   /** Deadline in milliseconds for one `glab` invocation. */
   timeoutMs?: number
   /** Maximum captured bytes per `glab` output stream and combined JSON bytes of one complete check read or review read. */
@@ -1897,7 +2034,11 @@ export interface Config {
   maxReviewThreads?: number
   /** Most commits one merge request commit listing returns, the oldest ones when there are more. */
   maxCommits?: number
-  /** Most merge requests one status query reads; GitLab refuses a query over its complexity limit, which halves the batch. */
+  /**
+   * Most merge requests one status query reads, 1 by default: in a query that reads several, GitLab 19.5 reports a
+   * mergeable merge request after the first as conflicting. GitLab refuses a query over its complexity limit, which
+   * halves the batch.
+   */
   statusBatchSize?: number
   /** Most `glab` processes one status fetch runs at once. */
   maxConcurrentRequests?: number
@@ -1907,12 +2048,49 @@ export interface Config {
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-forge-gitlab -->
 
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-frame-forwarding -->
+<a id="deepseek-aidsh-frame-forwarding"></a>
+
+## `@deepseek-ai/dsh-frame-forwarding`
+
+- `source`: [`packages/experimental/frame-forwarding/src/config.ts:13`](../packages/experimental/frame-forwarding/src/config.ts)
+
+```ts config-catalog
+/** Receiver limits passed to the Host service. */
+export interface Config {
+  /** Maximum surfaces per channel. Video needs one displayed surface, one in flight and one for the producer to render into. */
+  maxFrames: number
+  /**
+   * Native surface allocation budget that every channel of the Desktop window shares, including idle pooled surfaces:
+   * `auto` is half of physical memory and at least 256 MiB. The budget never exceeds physical memory; a larger byte
+   * count is reduced to it with a Host warning when the first channel opens. A producer whose allocation does not fit
+   * waits until other channels return surfaces.
+   */
+  maxBytes: 'auto' | number
+  /**
+   * Deadline for adapter detection, native frame delivery including each Desktop shared-texture exchange, producer
+   * handshakes, and producer acknowledgements, in milliseconds. A frame's presentation through Desktop waits at most
+   * 30000 of them, Desktop's limit.
+   */
+  requestTimeoutMs: number
+  /** Maximum control requests per producer connection awaiting acknowledgement. */
+  maxPendingRequests: number
+  /**
+   * Channel events retained for a renderer that has not read them yet. A newer state of a channel replaces its queued
+   * one; beyond the limit the unread events become one snapshot of every channel's state, including unread closures of
+   * channels already torn down, and unread frame errors are dropped.
+   */
+  maxQueuedEvents: number
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-frame-forwarding -->
+
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-fs-local -->
 <a id="deepseek-aidsh-fs-local"></a>
 
 ## `@deepseek-ai/dsh-fs-local`
 
-- `source`: [`packages/fs/fs-local/src/index.ts:52`](../packages/fs/fs-local/src/index.ts)
+- `source`: [`packages/fs/fs-local/src/index.ts:53`](../packages/fs/fs-local/src/index.ts)
 
 ```ts config-catalog
 /** Configuration for the local filesystem backend. */
@@ -2010,11 +2188,6 @@ export interface HmrConfig extends ChokidarOptions {
   debounce: number
   /** Glob patterns excluded from module watching. */
   ignored: string[]
-  /**
-   * Whether the launch overlays (`--patch` files) are watched beside the profile patches. When `false`, an overlay
-   * change applies at the next restart or with the next profile reload.
-   */
-  watchOverlays: boolean
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-hmr -->
@@ -2142,7 +2315,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-host-frontend-static`
 
 - `inject`: `webServer` · `connection`
-- `source`: [`packages/host/frontend-static/src/index.ts:43`](../packages/host/frontend-static/src/index.ts)
+- `source`: [`packages/host/frontend-static/src/index.ts:34`](../packages/host/frontend-static/src/index.ts)
 
 ```ts config-catalog
 /** Plugin config: the dist anchor. */
@@ -2275,12 +2448,200 @@ export interface TlsConfig {
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-host-webserver -->
 
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-im -->
+<a id="deepseek-aidsh-im"></a>
+
+## `@deepseek-ai/dsh-im`
+
+- `inject`: `satori` · `agents` · `sessions` · `sessionPersistence` · `storageDomain` · `attachments`
+- `source`: [`packages/experimental/im/src/api.ts:314`](../packages/experimental/im/src/api.ts)
+
+```ts config-catalog
+/**
+ * Deployment configuration of the IM host: the admission rules plus the limits the store, the send pipeline and the
+ * `im_*` tools enforce. The schemastery value with the field defaults lives in `config.ts`.
+ */
+export interface ImConfig {
+  /** Ordered admission rules; the first match admits. Chats matched by no source are neither stored nor emitted. */
+  sources: ImSourceConfig[]
+  /** Minimum age before settled records may expire, ms. */
+  retentionMs: number
+  /** Maximum retained message records per chat. */
+  maxRecords: number
+  /** Maximum UTF-8 bytes of one stored inbound record. */
+  maxInputBytes: number
+  /** Interval of the dispatch loop, delivery recovery and retention sweep, ms. */
+  retryIntervalMs: number
+  /** Deadline of one platform request this service makes (a message re-read, the text of a quoted reply), ms. */
+  platformTimeoutMs: number
+  /**
+   * Delay in ms before logging a warning when the Loader composition has not settled and IM intake and delivery
+   * recovery remain held (default 30 s).
+   */
+  compositionWarnMs: number
+  /** Inbound media admission: whether admitted images and files are downloaded for the model, and their bounds. */
+  media: {
+    /** Download admitted images and files so the model can read them; `false` keeps only their labels. */
+    download: boolean
+    /** Maximum bytes of one downloaded resource (default 10 MiB). */
+    maxBytes: number
+    /** Maximum resources downloaded for one message (default 9). */
+    maxItems: number
+    /** Deadline of the address lookup of one inbound fetch, and then of the fetch with its body, ms (default 30 s). */
+    timeoutMs: number
+    /**
+     * Sources a received message may make this host fetch. A message is written by a chat member, not by the session
+     * that reads it, so the two sources that reach past the platform are off by default.
+     */
+    source: {
+      /** Accept a `file:` source, which names a path of this host the chat member chose (default off). */
+      file: boolean
+      /** Accept an http(s) source whose host is, or resolves to, a loopback, private, link-local or multicast
+       * address (default off). */
+      internal: boolean
+    }
+  }
+  /** Outbound publication limits. */
+  send: {
+    /** Maximum bytes inlined for a media file of another execution world (default 10 MiB). */
+    maxMediaBytes: number
+    /** Deadline of one publication operation in milliseconds (default 30 s). */
+    operationTimeoutMs: number
+  }
+  /** `im_*` tools (registered when the `tools` service exists). */
+  tools: {
+    /** Register only the read tools, so the session never publishes or records a task status. */
+    readOnly: boolean
+    /** Maximum UTF-8 bytes of one tool result text (default 64 KiB). */
+    maxReadBytes: number
+    /** Maximum messages of one `im_history` page (default 50). */
+    maxHistoryItems: number
+    /** Maximum members one `im_members` call lists, across platform pages (default 200). */
+    maxMembers: number
+    /** Maximum platform roster pages one `im_members` call reads before stopping (default 10). */
+    maxMemberPages: number
+    /**
+     * Session-relative directory `im_read_file` writes a downloaded file into (default
+     * `.dsh/im`); the path a chat file is staged at stays inside the working directory so
+     * the model's own file tools and its subagents can read it.
+     */
+    fileDir: string
+  }
+  /**
+   * Default dispatcher: the innermost `im/message` listener. Absent, a message no listener handled is ignored;
+   * present, every addressed message no listener handled reaches one shared hosted session (`im:dispatcher`).
+   */
+  defaultDispatch?: ImDispatcherConfig | undefined
+}
+
+/**
+ * One ordered admission rule: the first rule matching a chat admits it, and a chat matched by no rule is neither
+ * stored nor emitted. `writable` grants sessions the right to publish into the chat.
+ */
+export interface ImSourceConfig {
+  /** Stable operator id (branded as {@link ImSourceId} on `ImChat.source`). */
+  id: string
+  /** Bot id `lark:cli_xxx` | `qq:102106848` | `*`. */
+  bot: string
+  /** Platform chat ids; absent or empty = any chat of the bot. */
+  chats?: string[]
+  /** Sender allowlist (platform user ids); absent or empty = any. */
+  users?: string[]
+  /** Sessions may publish into these chats. */
+  writable: boolean
+  /** `all` (default; history needs non-addressed messages) or only addressed messages. */
+  store: 'all' | 'addressed'
+}
+
+/**
+ * The default dispatcher of messages no other listener handled: one hosted session (key `im:dispatcher`, owner
+ * `dispatcher`) that accumulates a binding per chat it hears and reads every message with a chat header.
+ */
+export interface ImDispatcherConfig {
+  /** Agent preset of the dispatcher session. */
+  agentPreset: string
+  /** Explicit model-provider route. */
+  provider: string
+  /** Model id on the configured provider route. */
+  model: string
+  /** Absolute working directory of the dispatcher session. */
+  cwd: string
+  /** Output renderer id (default `none`: only the agent's own IM tools publish). */
+  output: string
+  /** How a dispatched message reaches the agent (default `steer`). */
+  delivery: ImDeliveryMode
+  /**
+   * Global tools the dispatcher session keeps visible (the composition's `restrict`). The dispatcher answers chats
+   * that share one history, so an operator can withdraw tools that must not act for every chat at once.
+   */
+  restrict?: {
+    /** Global tool names that stay visible; everything else is removed. */
+    allow?: string[]
+    /** Global tool names removed from visibility. */
+    deny?: string[]
+  } | undefined
+  /** The prompt section rendered for the dispatcher session only. */
+  prompt: {
+    /** Unique section name in the system prompt (default `im:dispatcher`). */
+    name: string
+    /** Position among the sections (default 81, right after `tool:im`). */
+    order: number
+    /** Guidance text of the dispatcher session. */
+    text: string
+  }
+}
+
+/** How a delivery reaches the session's agent: wake or join the running turn, queue a turn, or add context without waking. */
+export type ImDeliveryMode = 'steer' | 'followup' | 'inject'
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-im -->
+
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-im-session-commands -->
+<a id="deepseek-aidsh-im-session-commands"></a>
+
+## `@deepseek-ai/dsh-im-session-commands`
+
+- `inject`: `im` · `commands` · `agents` · `storageDomain`
+- `source`: [`packages/experimental/im-session-commands/src/config.ts:11`](../packages/experimental/im-session-commands/src/config.ts)
+
+```ts config-catalog
+/** Operator configuration of the slash commands: who may act, which names pass through, reply language, and receipt retention. */
+export interface SessionCommandsConfig {
+  /** `all` lets every sender act; `admins` restricts privileged commands to {@link admins}. */
+  allow: SessionCommandAllow
+  /**
+   * Sender ids allowed to run privileged commands when `allow` is `admins`: a bare platform user id
+   * (`ou_xxx`), or `botId|userId` to pin one platform.
+   */
+  admins: string[]
+  /** Command names forwarded to the dsh command registry (`/compact` by default). */
+  passthrough: string[]
+  /** Session owners `/clear` and `/new` may reset (the default dispatch session is owned by `dispatcher`). */
+  resettable: string[]
+  /** Reply language; `zh` by default. */
+  locale: SessionCommandsLocale
+  /** How long recorded command receipts (`done` and `pending`) are kept before pruning (ms). */
+  retentionMs: number
+}
+
+/** Who may run a privileged command (`/stop`, `/clear`, `/new`, passthrough). */
+export type SessionCommandAllow = 'all' | 'admins'
+
+/**
+ * Reply strings of the session-commands plugin: every reply the plugin publishes goes through one table so an operator
+ * can switch language with `config.locale` (`zh` by default).
+ */
+
+export type SessionCommandsLocale = 'zh' | 'en'
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-im-session-commands -->
+
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-jobs-local -->
 <a id="deepseek-aidsh-jobs-local"></a>
 
 ## `@deepseek-ai/dsh-jobs-local`
 
-- `source`: [`packages/jobs/jobs-local/src/index.ts:49`](../packages/jobs/jobs-local/src/index.ts)
+- `source`: [`packages/jobs/jobs-local/src/index.ts:47`](../packages/jobs/jobs-local/src/index.ts)
 
 ```ts config-catalog
 /** Configuration for the process-local job registry. */
@@ -2300,10 +2661,6 @@ export interface Config {
   settledRetainBytes?: number
   /** Poll interval for a job's pull sources, in milliseconds; omission defaults to 150. */
   pumpPollMs?: number
-  /** Terminal-record idle retention in milliseconds; omission keeps records until owner or service disposal. */
-  terminalJobRetentionMs?: number
-  /** Target terminal records per exact owner; only model-read records are count-pruned. */
-  maxRetainedTerminalJobsPerOwner?: number
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-jobs-local -->
@@ -2326,150 +2683,6 @@ export interface Config {
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-linear -->
-
-<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-llm-cc-pool -->
-<a id="deepseek-aidsh-llm-cc-pool"></a>
-
-## `@deepseek-ai/dsh-llm-cc-pool`
-
-- `inject`: `llm`
-- `refs`: [`PiAiCacheMarkerPolicy`](../packages/llm/llm-pi-ai/src/index.ts) · [`PiAiRequestLogProfile`](../packages/llm/llm-pi-ai/src/index.ts) · `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/llm/llm-cc-pool/src/config.ts:54`](../packages/llm/llm-cc-pool/src/config.ts)
-
-```ts config-catalog
-/** Loader configuration for the mac-pool route. */
-export interface Config {
-  /**
-   * Optional durable NDJSON sink for the same request/response diagnostics the
-   * plugin logger records. It is off by default: a pool route carrying session
-   * headers does not imply a file, because a deployment may collect the logger
-   * or another provider's sink instead. Configure `requestLog` — `enabled:
-   * true` or any field such as `path` — to turn it on. Without `path` the pool
-   * route writes to `$DSH_HOME/logs/llm-cc-pool-requests.jsonl`, its own file,
-   * so an enabled pi-ai sink on its default path never gains a second writer.
-   * `enabled: false` turns the file off, and `maxFileBytes` and `maxFiles`
-   * bound the retained set. Records carry identity and outcome only: the
-   * endpoint is reduced to its origin and path, and no message, cause, request
-   * body, credential, token count, or session title is written. Loader
-   * configuration is read when the plugin mounts.
-   */
-  requestLog?: PiAiRequestLogProfile
-  /**
-   * Prompt-cache TTL this route declares for a main or subagent request's
-   * `cache_control` markers: `1h` asks for the extended lifetime and `none`
-   * sends no marker. A helper request (`compaction`, `auxiliary`) always keeps
-   * the API's default five-minute lifetime whatever this field selects, so it
-   * sends `{type: "ephemeral"}` with no `ttl` and declares no extended beta.
-   * The default `1h` is the lifetime the route serves main and subagent
-   * requests now. `5m` is not a loader choice: the default
-   * {@link cacheMarkerPolicy} (`cc3`) always writes one-hour markers for those
-   * requests and requires `cacheTtl: "1h"`, so no loader configuration can
-   * serve it; a programmatic profile that omits the marker policy can still
-   * select it. `none` is this route's caching-disabled state: it has no marker
-   * placement, so the configured marker policy is not applicable and is dropped
-   * during resolution. Because that policy also owns the Claude Code identity
-   * system block, the pinned top-level field order, and the `metadata`
-   * placeholder, a `none` request omits all three along with the markers and
-   * the extended beta, and with {@link ccWireParity} it declares cache intent
-   * `off` instead of the worker's main plan. The value reaches the wire only
-   * through this route's profile, so no other provider's request changes.
-   */
-  cacheTtl: CcPoolLoaderCacheTtl
-  /**
-   * Declare `extended-cache-ttl-2025-04-11` on this route's Anthropic Messages
-   * requests. The default `true` is what the default `cacheTtl: 1h` and
-   * {@link cacheMarkerPolicy} require; an explicit `false` is refused instead
-   * of producing a request the provider would reject. A helper request keeps
-   * the API's default five-minute lifetime, so it declares no beta.
-   */
-  extendedCacheBeta: boolean
-  /**
-   * Prompt-cache marker placement this route asks pi-ai to perform. The
-   * default `cc3` places the Claude Code 2.1.288 layout — the client identity
-   * system block, the harness system block, and the last cacheable user content
-   * block — with `{type: "ephemeral", ttl: "1h"}` on each slot of a main or
-   * subagent request, and `{type: "ephemeral"}` — the API's default five-minute
-   * lifetime — on a helper (`compaction`, `auxiliary`) request, which declares no
-   * extended beta. It places no marker on any tool declaration or on a message
-   * before the last user turn. The policy owns placement, so it takes precedence
-   * over the lifetime {@link cacheTtl} selects, and it also writes the pinned
-   * client's top-level field order with an empty `metadata` placeholder in its
-   * canonical slot for the pool's `user_id` splice. It requires `cacheTtl: "1h"`
-   * and {@link extendedCacheBeta}: an impossible combination is refused at load
-   * and on a settings write, never at request time. A `cacheTtl` of `none` drops
-   * the policy, so the identity block, the pinned field order, and the
-   * `metadata` placeholder are absent with it. No other provider route reads
-   * this value.
-   */
-  cacheMarkerPolicy?: PiAiCacheMarkerPolicy
-  /**
-   * Ask this route for the CC wire parity wire. The request is a preference, not a
-   * grant: the route advertises wire parity on its profile only after the deployed
-   * pool's member endpoint answers `GET /v1/capabilities` with
-   * `{protocol: 2, ccWireParity: 1, buildId}` using this route's member credential.
-   * `buildId` is the pool build's own stable identity; the proof is kept only
-   * for the endpoint and build that answered, so an old pool or an unpackaged
-   * build that reports none binds nothing and leaves the route on the default
-   * wire. A missing credential, a refused or malformed answer, a timeout, or an
-   * unreachable endpoint leaves the route on its current three-marker bytes.
-   * Wire parity changes what the pi-ai adapter writes; this plugin only publishes
-   * the proved capability on the profile and never rewrites a request body or
-   * header. The profile keeps the configured cache policy alongside the flag,
-   * because a wire-parity-off request keeps that wire, and it also declares the
-   * cache intent the wire-parity-on request sends: {@link cacheTtl} `none` — the
-   * route's caching-disabled state — becomes intent `off`, so the worker writes
-   * no marker, no TTL, and no cache beta, while every other lifetime becomes
-   * intent `main`, the worker's own cache plan. The wire-parity body itself
-   * carries no marker in either case, so wire parity does not constrain which
-   * policy the route may configure. The default `false` keeps the current wire
-   * exactly. It does not disable the capability probe: a one-hour policy needs
-   * the pool build's live `aOffHipaaCache: "downgrade"` lease for the non-parity
-   * wire, so the same probe asks for both facts and a reply without that
-   * permission (or with one whose lease expired) refuses the one-hour A-off
-   * request before it reaches the pool. Only a caching-disabled
-   * (`cacheTtl: none`) route that also leaves this `false` sends no probe.
-   */
-  ccWireParity: boolean
-  /**
-   * The catalogue selector surfaces offer, replacing the built-in four-model
-   * catalogue wholesale. Absent, or reset through the settings service, serves
-   * the built-in catalogue. A provided list resolves through this package's
-   * strict catalogue check: at least one model, every non-empty id once,
-   * non-empty names, positive integer capacities, and a default effort among
-   * the five pool levels. Invalid input fails the plugin at load and is refused
-   * before a settings write persists.
-   */
-  models: Volatile<CcPoolModel[]>
-}
-
-/** One prompt-cache lifetime the loader admits; see {@link LOADER_CACHE_TTLS}. */
-export type CcPoolLoaderCacheTtl = (typeof LOADER_CACHE_TTLS)[number]
-
-/**
- * A mac-pool model catalogue entry: the deployable facts of one wire model id.
- * `defaultReasoning` is that model's default effort, materialized by the seam
- * into a request that names none.
- */
-export interface CcPoolModel {
-  /** Wire model id sent to the pool; non-empty and unique within the catalogue. */
-  id: string
-  /** Display name selector surfaces show; non-empty. */
-  name: string
-  /** Maximum combined request and response context in tokens. */
-  contextWindow: number
-  /** Maximum output tokens; also this model's per-request default cap. */
-  maxTokens: number
-  /** Default thinking level this model starts from; one of {@link REASONING_LEVELS}. */
-  defaultReasoning: CcPoolReasoningLevel
-}
-
-/**
- * A default thinking level a pool model starts from. The pool offers the five
- * escalating levels below; `off` and `minimal` are not part of its catalogue.
- */
-export type CcPoolReasoningLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
-```
-<!-- END GENERATED config-catalog:@deepseek-ai/dsh-llm-cc-pool -->
 
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-llm-deepseek-account -->
 <a id="deepseek-aidsh-llm-deepseek-account"></a>
@@ -2507,6 +2720,23 @@ export interface Config extends ProtocolConfig, ModelListingConfig {
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-llm-deepseek-api-key -->
 
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-llm-mock -->
+<a id="deepseek-aidsh-llm-mock"></a>
+
+## `@deepseek-ai/dsh-llm-mock`
+
+- `inject`: `llm`
+- `source`: [`packages/experimental/llm-mock/src/index.ts:17`](../packages/experimental/llm-mock/src/index.ts)
+
+```ts config-catalog
+/** Mock route settings. */
+export interface Config {
+  /** Text every model call returns. */
+  reply: string
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-llm-mock -->
+
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-llm-pi-ai -->
 <a id="deepseek-aidsh-llm-pi-ai"></a>
 
@@ -2514,7 +2744,7 @@ export interface Config extends ProtocolConfig, ModelListingConfig {
 
 - `inject`: `llm`
 - `refs`: `Api` (`@earendil-works/pi-ai`) · `CacheRetention` (`@earendil-works/pi-ai`) · `Model` (`@earendil-works/pi-ai`) · `ModelThinkingLevel` (`@earendil-works/pi-ai`) · `OpenAICompletionsCompat` (`@earendil-works/pi-ai`) · [`RetryPolicyConfig`](../packages/llm/llm/src/index.ts) · `ThinkingBudgets` (`@earendil-works/pi-ai`) · `Transport` (`@earendil-works/pi-ai`) · `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/llm/llm-pi-ai/src/config.ts:467`](../packages/llm/llm-pi-ai/src/config.ts)
+- `source`: [`packages/llm/llm-pi-ai/src/config.ts:259`](../packages/llm/llm-pi-ai/src/config.ts)
 
 ```ts config-catalog
 /** Plugin configuration: the provider routes this instance owns. */
@@ -2525,36 +2755,6 @@ export interface Config {
    * and registers them the moment a settings section supplies profiles.
    */
   providers: Volatile<Record<string, PiAiProviderProfile>>
-  /**
-   * Provider routes whose requests carry the Claude Code session identity a
-   * conversation-aware endpoint reads: `X-Claude-Code-Session-Id` from the
-   * request's `sessionId`, `x-cc-session-name` from its display name when it has
-   * one, and one `x-client-request-id` per deliberate attempt, so a retry never
-   * resends the id the endpoint already recorded. These names are adapter-owned
-   * on such a route: a profile header spelled the same way in any casing is
-   * replaced rather than sent beside them. The display name is sanitized to the
-   * pool's accepted display set (no control, bidi, or zero-width scalars, and no
-   * reserved placeholder such as 空闲 or 未知) before it is encoded. One route
-   * name or a list of them; a route not named here is left alone. A name
-   * matching no configured route has no effect, because the route set is
-   * settings-owned and may be supplied after this composition layer.
-   */
-  sessionHeaders?: string | string[]
-  /**
-   * Optional durable NDJSON file for the same request diagnostics the plugin
-   * logger records. With no configuration, routes named by `sessionHeaders`
-   * still persist their records to `$DSH_HOME/logs/llm-pi-ai-requests.jsonl`,
-   * so a pool route keeps client-side evidence without extra configuration;
-   * `enabled: true` extends persistence to every route, and `enabled: false`
-   * turns the file off entirely. The file never carries messages, request
-   * bodies, credentials, token counts, session titles, or provider failure
-   * text: an endpoint is reduced to its origin and path, and the process logger
-   * remains the place to read a failure's message and cause. Loader
-   * configuration is read when the plugin mounts, so a change takes effect at
-   * the next start. A fixed-route plugin owns its own file and default, which is
-   * why this one never writes the `llm-cc-pool` route's log.
-   */
-  requestLog?: PiAiRequestLogProfile
 }
 
 /** Configuration for one pi-ai provider route; the `providers` dict key IS the route. */
@@ -2619,108 +2819,12 @@ export interface PiAiProviderProfile {
   defaultInput?: PiAiModality[]
   /** Provider request headers, validated against Fetch when the profile resolves; Harness attribution wins reserved names. */
   headers?: Record<string, string>
-  /**
-   * Route-level default pi-ai reasoning level: described as the default effort
-   * of every model on this route that configures no {@link PiAiModelProfile.reasoning}
-   * of its own, and materialized into a request that names no effort. A level
-   * describes only where the model offers it, so one model that cannot take it
-   * does not hide the rest; a request asking for such a level still fails
-   * before provider I/O.
-   */
+  /** Provider-neutral pi-ai reasoning level. */
   reasoning?: ModelThinkingLevel
   /** Token budgets used by reasoning providers that support them. */
   thinkingBudgets?: ThinkingBudgets
   /** Prompt-cache retention preference. */
   cacheRetention?: CacheRetention
-  /**
-   * Add `extended-cache-ttl-2025-04-11` to the `anthropic-beta` header of an
-   * Anthropic Messages request. Opt-in and independent of
-   * {@link cacheRetention}: `long` retention writes `ttl: "1h"` on the cache
-   * markers but does not declare the beta, so a route that needs the extended
-   * lifetime sets both. The beta joins the request's `betas` list before the
-   * Anthropic SDK serializes it, which keeps every automatic beta pi-ai derives
-   * for the route. On a `cc3` route it permits the one-hour lifetime that
-   * policy writes on a main or subagent request; a helper request keeps the API
-   * default five-minute lifetime and declares no beta. Refused when no model on
-   * the route speaks `anthropic-messages`.
-   */
-  extendedCacheBeta?: boolean
-  /**
-   * Prompt-cache marker placement this route's adapter performs on an Anthropic
-   * Messages request. Omission keeps pi-ai's placement from
-   * {@link cacheRetention}. `cc3` places the Claude Code 2.1.288 layout — the
-   * client's identity system block, the caller's filtered prompt block, and the
-   * last cacheable user content block — and discards every other marker on the
-   * route.
-   * The harness-describing sections (`harness:source`, `app:web-surface`) are
-   * never forwarded, and `harness:identity` is replaced by the pinned line, on
-   * every request class that states a matching section assembly; the caller's
-   * other sections are kept in assembly order. A main or subagent request marks
-   * each slot with
-   * `{type: "ephemeral", ttl: "1h"}`; a helper request (`compaction`,
-   * `auxiliary`) keeps the API's default five-minute lifetime with
-   * `{type: "ephemeral"}` and no extended beta. It marks no tool declaration and
-   * no message before the last user turn, and the billing block the pool places
-   * ahead of the identity block stays unmarked too. It owns placement outright,
-   * so it takes precedence over `cacheRetention` and over
-   * `compat.supportsCacheControlOnTools`; a request with no caller system prompt
-   * marks the identity and last-user slots. The policy also writes the pinned
-   * client's top-level field order with `stream` last, and an absent `metadata`
-   * gains the empty object a pool's `user_id` splice fills in its canonical
-   * slot. It adds no `scope` field and no scope beta, and
-   * {@link extendedCacheBeta} stays a separate explicit opt-in. Refused when no
-   * model on the route speaks `anthropic-messages`.
-   */
-  cacheMarkerPolicy?: PiAiCacheMarkerPolicy
-  /**
-   * Claude Code wire parity on this route's Anthropic Messages requests (default
-   * `false`): the member body and the three `x-cc-*` headers a wire-parity
-   * endpoint reads. The adapter builds `[identity, static, dynamic]` from the
-   * request's `systemSections` — the pinned interactive identity line, the
-   * reordered `stable` sections, then the session-specific remainder — and
-   * applies the pinned top-level field order, the `updates` thinking display,
-   * and the cache-beta removals while keeping a transport's
-   * `eager_input_streaming` flag — a model that withholds that per-tool field
-   * also has pi-ai's derived fine-grained tool-streaming beta removed, because
-   * the pinned client declares neither — with no
-   * `cache_control` of its own. The cache-beta removal covers both the request's
-   * `betas` list and a deployment `anthropic-beta` header, which pi-ai would
-   * otherwise send unchanged and from which it derives the list: non-cache betas
-   * stay, and a header with no remaining beta is removed rather than sent empty.
-   * A helper class (`compaction`, `auxiliary`)
-   * keeps the caller's non-harness system, layout `none`, and no markers, so it
-   * under-emits the subscription helper form (billing, identity, three five-minute
-   * markers) that the worker's frame does not admit. A helper that states no
-   * matching section assembly drops the exact DSH identity, source, and
-   * Web-surface paragraphs by their owned texts, leaving every other caller
-   * paragraph untouched; a main or
-   * subagent request that cannot state a real boundary, or that names no class
-   * at all, is served as the current non-wire-parity request instead of a
-   * partial wire-parity body. The three header names are adapter-owned on every
-   * route, and the flag replaces {@link cacheMarkerPolicy} `cc3` on a
-   * wire-parity request while a wire-parity-off request keeps that policy's
-   * body. {@link ccWireParityCache} selects the cache intent a main or subagent
-   * request declares. Resolution refuses the flag unless the plugin that
-   * probed the route's endpoint supplies a capability proof whose origin covers
-   * {@link baseURL}, so loader configuration cannot enable this wire; a proof
-   * for a different origin is refused rather than carried over. Refused when no
-   * model on the route speaks `anthropic-messages`.
-   */
-  ccWireParity?: boolean
-  /**
-   * Cache intent a wire-parity route's `main` and `subagent` requests declare
-   * (default `main`), and with it whether the pool's worker writes cache
-   * markers: `main` keeps the worker's main cache plan, while `off` is the
-   * wire-parity-on form of a deployment that disabled prompt caching — the same
-   * member body, class, and layout with `x-cc-cache-intent: off`, so the worker
-   * writes no marker, no TTL, and no cache beta. Both modes already send a body
-   * with no `cache_control` and no caller cache beta; `off` withholds the
-   * worker's plan instead of adding anything. Helpers always declare `helper`.
-   * The field is only meaningful with {@link ccWireParity}: resolution refuses
-   * it on a route that does not send the wire-parity headers, because no request
-   * would read it.
-   */
-  ccWireParityCache?: PiAiCcWireParityCache
   /** Streaming transport preference. */
   transport?: Transport
   /** HTTP/provider SDK timeout in milliseconds. */
@@ -2760,32 +2864,8 @@ export interface PiAiProviderProfile {
    * Omission uses the catalog budget converted to raw bytes, or 1 MiB without catalog metadata.
    */
   requestImageMaxBytes?: number
-  /**
-   * Provider-owned model-request retry policy. Omission uses normal mode with
-   * five retries over the harness transient codes plus the pool codes this
-   * adapter classifies; a configured `retryableCodes` list is used exactly as
-   * written.
-   */
+  /** Provider-owned model-request retry policy; omission uses normal mode with five retries. */
   retryPolicy?: RetryPolicyConfig
-}
-
-/**
- * Durable request-diagnostic log settings.
- *
- * Records rotate by size and the retained set stays within 128 MiB: the
- * effective per-file bound is the smaller of `maxFileBytes` and that total, and
- * the effective file count is the smaller of `maxFiles` and the total divided
- * by the per-file bound. The oldest rotation is deleted first.
- */
-export interface PiAiRequestLogProfile {
-  /** Absolute NDJSON file path; defaults to `$DSH_HOME/logs/llm-pi-ai-requests.jsonl`. */
-  path?: string
-  /** Bytes one file holds before it rotates (default 16 MiB). */
-  maxFileBytes?: number
-  /** Files retained including the active one (default 8). */
-  maxFiles?: number
-  /** Persist every route rather than only `sessionHeaders` routes (default false). */
-  enabled?: boolean
 }
 
 /** One configured model entry: an id plus the catalog fields it overrides. */
@@ -2823,14 +2903,6 @@ export interface PiAiModelProfile {
    * declares the offered levels and their wire spellings.
    */
   reasoningEfforts?: false | PiAiReasoningEfforts
-  /**
-   * Default thinking level for this model, preferred over the route-level
-   * `reasoning` when a caller names no effort. It must be a level the model
-   * offers — one declared in {@link reasoningEfforts}, or, when that field is
-   * absent, one the installed catalog entry declares — and only a reasoning
-   * model may set it. The seam materializes it as this model's `defaultEffort`.
-   */
-  reasoning?: ModelThinkingLevel
   /** pi-ai wire-compatibility switches for this model, winning over the route's per field; one its protocol does not declare is refused. */
   compat?: PiAiCompatProfile
 }
@@ -2939,12 +3011,6 @@ export interface PiAiCompatProfile {
 /** One request modality a pi-ai model may accept. */
 export type PiAiModality = Model<Api>['input'][number]
 
-/** One placement policy from {@link CACHE_MARKER_POLICIES}. */
-export type PiAiCacheMarkerPolicy = (typeof CACHE_MARKER_POLICIES)[number]
-
-/** One wire-parity cache intent from {@link CC_WIRE_PARITY_CACHE_MODES}. */
-export type PiAiCcWireParityCache = (typeof CC_WIRE_PARITY_CACHE_MODES)[number]
-
 /**
  * Selectable reasoning efforts for one model: each key is a level the model
  * offers (and selectors show), and its value is the wire spelling dispatch
@@ -3045,30 +3111,6 @@ export interface ReplayModelConfig {
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-llm-replay -->
-
-<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-llm-request-record -->
-<a id="deepseek-aidsh-llm-request-record"></a>
-
-## `@deepseek-ai/dsh-llm-request-record`
-
-- `inject`: `sessions`
-- `source`: [`packages/llm/llm-request-record/src/index.ts:76`](../packages/llm/llm-request-record/src/index.ts)
-
-```ts config-catalog
-/** Loader configuration of the recording service. */
-export interface Config {
-  /**
-   * Milliseconds a prepared record may wait for `SessionStore.flush` before its
-   * producer is told the record is not durable.
-   *
-   * Required, never defaulted: the bound is what keeps a stalled durability
-   * listener from holding a model request open indefinitely, so a deployment
-   * states it instead of inheriting a compiled-in number.
-   */
-  readonly flushTimeoutMs: number
-}
-```
-<!-- END GENERATED config-catalog:@deepseek-ai/dsh-llm-request-record -->
 
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-llm-retry -->
 <a id="deepseek-aidsh-llm-retry"></a>
@@ -3248,7 +3290,7 @@ export interface McpOAuthConfig {
 
 - `inject`: `tools`
 - `refs`: [`McpOAuthConfigInput`](../packages/mcp/mcp-client/src/index.ts) · [`ReconnectConfig`](../packages/mcp/mcp-client/src/index.ts) · `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/mcp/mcp-manager/src/index.ts:77`](../packages/mcp/mcp-manager/src/index.ts)
+- `source`: [`packages/mcp/mcp-manager/src/index.ts:44`](../packages/mcp/mcp-manager/src/index.ts)
 
 ```ts config-catalog
 /** Manager configuration with live server entries. */
@@ -3337,7 +3379,7 @@ export interface Config {
 
 ## `@deepseek-ai/dsh-office-kit`
 
-- `source`: [`packages/document/office-kit/src/index.ts:38`](../packages/document/office-kit/src/index.ts)
+- `source`: [`packages/document/office-kit/src/index.ts:54`](../packages/document/office-kit/src/index.ts)
 
 ```ts config-catalog
 /** Provider concurrency and kit rendering/font configuration. */
@@ -3364,7 +3406,7 @@ export interface Config {
   outputRetentionMs: number
   /** Maximum bytes across retained converted and recalculated files; the oldest leave first. */
   maxOutputStoreBytes: number
-  /** Conversion deadline in milliseconds; excludes the DSH queue. */
+  /** Deadline in milliseconds of one conversion, or of all Poppler processes of one rendering; excludes the DSH queue. */
   timeoutMs: number
   /** Maximum authorized source bytes. */
   maxInputBytes: number
@@ -3386,7 +3428,30 @@ export interface Config {
   maxFontFileBytes: number
   /** Maximum original font bytes loaded for a conversion. */
   maxLoadedFontBytes: number
+  /**
+   * Image rendering backends tried in order for requests without `renderer`, per input type. Each list is nonempty
+   * and duplicate-free.
+   */
+  renderers: {
+    /** Order for every input except PDF; excludes `poppler`, which renders only PDF. */
+    office: DocumentRenderer[]
+    /** Order for PDF input. */
+    pdf: DocumentRenderer[]
+  }
+  /** Poppler executables used by the `poppler` renderer. */
+  poppler: {
+    /** `pdftoppm` executable: a bare name looked up on the subprocess provider's PATH, or an absolute path there. */
+    pdftoppm: string
+    /** `pdfinfo` executable: a bare name looked up on the subprocess provider's PATH, or an absolute path there. */
+    pdfinfo: string
+  }
 }
+
+/**
+ * Image rendering backend: `libreoffice` renders every image input in the provider's LibreOffice Kit converter;
+ * `poppler` renders PDF only, through short-lived `pdfinfo` and `pdftoppm` subprocesses.
+ */
+export type DocumentRenderer = 'libreoffice' | 'poppler'
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-office-kit -->
 
@@ -3466,7 +3531,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-plan-mode`
 
 - `inject`: `tools` · `systemPrompt` · `sessionProjections` · `agents`
-- `source`: [`packages/plan/plan-mode/src/index.ts:69`](../packages/plan/plan-mode/src/index.ts)
+- `source`: [`packages/plan/plan-mode/src/index.ts:73`](../packages/plan/plan-mode/src/index.ts)
 
 ```ts config-catalog
 /** Deployment-owned plan guidance. */
@@ -3484,7 +3549,7 @@ export interface PlanModeConfig {
 
 - `inject`: `loader` · `profileContext`
 - `refs`: [`NpmFileSource`](subsystems/boot.zh.md)
-- `source`: [`packages/boot/plugin-manager/src/index.ts:56`](../packages/boot/plugin-manager/src/index.ts)
+- `source`: [`packages/boot/plugin-manager/src/index.ts:57`](../packages/boot/plugin-manager/src/index.ts)
 
 ```ts config-catalog
 /** The pnpm executable, registries, and limits for diagnostics, lookups and connection checks. */
@@ -3698,6 +3763,25 @@ export type Config = LocalConfig
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-pwsh-sandbox -->
 
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-read-aloud -->
+<a id="deepseek-aidsh-read-aloud"></a>
+
+## `@deepseek-ai/dsh-read-aloud`
+
+- `inject`: `textToSpeech` · `typert` · `sessions` · `sessionPersistence`
+- `source`: [`packages/experimental/read-aloud/src/index.ts:31`](../packages/experimental/read-aloud/src/index.ts)
+
+```ts config-catalog
+/** Pacing of one reading; both values trade cost after an early stop against the number of requests. */
+export interface Config {
+  /** Estimated spoken length, in seconds, of the text one synthesis request carries. */
+  segmentSeconds: number
+  /** The Client requests the next segment once this many seconds of received audio, or fewer, remain unplayed. */
+  dispatchBelowSeconds: number
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-read-aloud -->
+
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-repeat-tool-reminder -->
 <a id="deepseek-aidsh-repeat-tool-reminder"></a>
 
@@ -3710,7 +3794,7 @@ export type Config = LocalConfig
  * Plugin config, validated by the same-named schemastery schema plus the
  * load-time checks in `apply` (misconfiguration fails loud: an empty
  * `thresholds` list, a non-integer, a value below 2, or a duplicate throws at
- * plugin load, never a silent fall-back). `include`/`exclude` entries are
+ * plugin load, never a silent fall-back). `include`/`exclude`/`restartCountAfter` entries are
  * `*`-wildcard predicates over tool names at call time, not references to
  * registry entries — a pattern matching no currently registered tool is valid
  * (`exclude: [mcp_*]` must stay legal in a deployment that loads no MCP tools).
@@ -3722,6 +3806,13 @@ export interface Config {
   include?: string[]
   /** Tool-name patterns transparent to the chain (neither count nor reset). */
   exclude?: string[]
+  /**
+   * Tool-name patterns whose successful calls end the chain without counting,
+   * such as waits and job reads that observe changing state, so repeating them
+   * or repeating a call between them is not reported. Matched before
+   * `include`/`exclude`; a failed call is counted like any other call.
+   */
+  restartCountAfter?: string[]
   /**
    * Maximum characters of canonical arguments quoted in the DETAILED reminder
    * (default 500). Large payloads (a `write` body, a long command) would
@@ -3813,7 +3904,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-schedule`
 
 - `inject`: `agents` · `sessions` · `storageDomain` · `sessionPersistence`
-- `source`: [`packages/schedule/schedule/src/index.ts:81`](../packages/schedule/schedule/src/index.ts)
+- `source`: [`packages/schedule/schedule/src/index.ts:87`](../packages/schedule/schedule/src/index.ts)
 
 ```ts config-catalog
 /** Configuration for the Host Schedule domain. */
@@ -3861,13 +3952,15 @@ export interface Config {
 
 - `inject`: `agents` · `workingDirectory`
 - `refs`: `Readable` (`node:stream`) · `Writable` (`node:stream`)
-- `source`: [`packages/sdk/server/src/index.ts:25`](../packages/sdk/server/src/index.ts)
+- `source`: [`packages/sdk/server/src/index.ts:26`](../packages/sdk/server/src/index.ts)
 
 ```ts config-catalog
 /** JSON-RPC deployment config plus runtime-only test hooks. */
 export interface JsonRpcConfig {
   /** Report max-token turn/subagent termination as a successful SDK result. */
   maxTokensAsSuccess?: boolean
+  /** Longest `initialize` wait, in milliseconds, for startup work that finishes after Loader settlement; `0` skips it. */
+  startupWaitMs?: number
   /** Transport input override; production uses `process.stdin`. */
   input?: Readable
   /** Transport output override; production uses `process.stdout`. */
@@ -3894,7 +3987,7 @@ export interface RuntimeProcessEvents {
 
 - `inject`: `deepseekLlmApiExtensions` · `sessions`
 - `refs`: `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/session/session-log-deepseek/src/index.ts:47`](../packages/session/session-log-deepseek/src/index.ts)
+- `source`: [`packages/session/session-log-deepseek/src/index.ts:49`](../packages/session/session-log-deepseek/src/index.ts)
 
 ```ts config-catalog
 /** Session-log request contribution configuration. */
@@ -3936,7 +4029,7 @@ export type SessionLogCompressionLevel = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9
 
 ## `@deepseek-ai/dsh-session-persistence-jsonl`
 
-- `source`: [`packages/session/session-persistence-jsonl/src/index.ts:119`](../packages/session/session-persistence-jsonl/src/index.ts)
+- `source`: [`packages/session/session-persistence-jsonl/src/index.ts:107`](../packages/session/session-persistence-jsonl/src/index.ts)
 
 ```ts config-catalog
 /** Plugin config for the JSONL backend's root, physical encoding, and listing concurrency. */
@@ -3951,21 +4044,12 @@ export interface Config {
   root: string
   /** Physical encoding; defaults to checksummed Zstandard frames. */
   compression?: JsonlCompression
-  /** Idle milliseconds a decoded cold log stays reusable; zero disables the memo. Defaults to 10000. */
-  coldLogMemoRetentionMs?: number
   /**
-   * Maximum directory, header, and stat reads in flight in each of the
-   * backend's two listing queues: complete listings (`list()`/`listHeaders()`
-   * without exclusions, historical fingerprints) share one, and listings that
-   * skip excluded Session directories share the other. Defaults to 3.
+   * Maximum directory, header, and stat reads in flight across all concurrent
+   * listings of this backend (`list()`, the root encoding check, and historical
+   * fingerprints). Defaults to 3.
    */
   listConcurrency?: number
-  /**
-   * Smallest Zstandard generation, in bytes, for which a complete read persists a frame table beside it, so later
-   * trailing windows read only the table and the newest frames. Zero persists one for every generation. Defaults to
-   * 4 MiB.
-   */
-  frameTableMinBytes?: number
 }
 
 /** Physical encoding selected for JSONL session artifacts. */
@@ -3979,18 +4063,19 @@ export type JsonlCompression = 'zstd' | 'none'
 ## `@deepseek-ai/dsh-session-persistence-sqlite`
 
 - `refs`: [`JsonlConfigOptions`](#deepseek-aidsh-session-persistence-jsonl)
-- `source`: [`packages/session/session-persistence-sqlite/src/index.ts:19`](../packages/session/session-persistence-sqlite/src/index.ts)
+- `source`: [`packages/session/session-persistence-sqlite/src/index.ts:13`](../packages/session/session-persistence-sqlite/src/index.ts)
 
 ```ts config-catalog
-/** Storage root, JSONL settings used when importing legacy Sessions, and the frame size for new writes. */
-export interface Config extends JsonlConfigOptions {
-  /**
-   * Maximum events stored per frame. One frame is the unit of compression and
-   * of decoding, so this bounds both the compression ratio and the cost of
-   * reading a slice; stored frames keep the size they were written with.
-   */
-  frameEvents?: number
+/** Storage root, the JSONL settings used when importing legacy Sessions, and the database recovery mode. */
+export type Config = JsonlConfigOptions & {
+  /** What an open does when the database cannot be used; see {@link Recovery}. */
+  recovery?: Recovery
+  /** Days without an open or append before archiving an idle Session, or `0` to disable archiving. Defaults to `30`. */
+  coldAfterDays?: number
 }
+
+/** How an open recovers a database it cannot use; see {@link SqliteStoreOptions.recovery}. */
+export type Recovery = 'replace' | 'report'
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-session-persistence-sqlite -->
 
@@ -4000,7 +4085,7 @@ export interface Config extends JsonlConfigOptions {
 ## `@deepseek-ai/dsh-session-projection-cache`
 
 - `inject`: `storageDomain` · `sessionProjections` · `sessions`
-- `source`: [`packages/session/session-projection-cache/src/index.ts:119`](../packages/session/session-projection-cache/src/index.ts)
+- `source`: [`packages/session/session-projection-cache/src/index.ts:76`](../packages/session/session-projection-cache/src/index.ts)
 
 ```ts config-catalog
 /**
@@ -4015,35 +4100,6 @@ export interface Config {
   writeEveryEvents: number
   /** Longest time (milliseconds) a dirty checkpoint may stay unwritten between mandatory points. */
   writeIntervalMs: number
-  /**
-   * Largest total serialized checkpoint payload the cache keeps resident
-   * across all Sessions. Records are loaded on demand — a Session's row is
-   * read when a listing, fold, or resume needs it — and stay resident in
-   * least-recently-used order until this budget needs the space, so a long
-   * history never costs heap for records nothing uses. Releasing a record only
-   * costs the next read of it; the medium keeps every value. Defaults to
-   * {@link DEFAULT_MAX_RETAINED_BYTES}.
-   *
-   * The background retention pass also bounds the medium with this budget: the
-   * newest records by checkpoint watermark stay complete, and every older one
-   * is replaced by a record holding only its listing hint rows (or deleted
-   * when it has none). Defaults beyond the fallback resolve from the schema.
-   */
-  maxRetainedBytes?: number
-  /**
-   * Records one background retention pass reads between event-loop yields. Each
-   * record is one medium read plus one schema validation, so the batch bounds
-   * the pass's longest synchronous slice; a deployment on slower media lowers
-   * it. Defaults to {@link DEFAULT_COMPACTION_BATCH_SIZE}.
-   */
-  compactionBatchSize?: number
-  /**
-   * Delay (milliseconds) after init before the background retention pass starts,
-   * so the Host can serve its first listings and session opens before the pass
-   * competes for the event loop. Defaults to
-   * {@link DEFAULT_COMPACTION_START_DELAY_MS}.
-   */
-  compactionStartDelayMs?: number
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-session-projection-cache -->
@@ -4055,7 +4111,7 @@ export interface Config {
 
 - `inject`: `sessions` · `sessionProjections`
 - `refs`: [`SessionQueryConfig`](../packages/session-query/session-query/src/index.ts)
-- `source`: [`packages/session-query/session-query-sqlite/src/index.ts:94`](../packages/session-query/session-query-sqlite/src/index.ts)
+- `source`: [`packages/session-query/session-query-sqlite/src/index.ts:92`](../packages/session-query/session-query-sqlite/src/index.ts)
 
 ```ts config-catalog
 /** Combined session-query configuration backed by SQLite full-text search. */
@@ -4086,8 +4142,6 @@ export interface Config extends SessionQueryConfig {
   persistedReadConcurrency?: number
   /** Maximum cold prepared-Session observations the inherited reader retains for reuse. Defaults to 5. */
   preparedSessionCacheSize?: number
-  /** Maximum physical artifact size retained by the inherited cold reader. Defaults to 4 MiB. */
-  preparedSessionCacheMaxArtifactBytes?: number
 }
 
 /** SQLite module/handle opening phase; `never` disables full-text search entirely. */
@@ -4128,7 +4182,7 @@ export interface Config {
 
 - `inject`: `sessions` · `otel`
 - `refs`: [`LogExporterOptions`](../packages/telemetry/otel/src/index.ts) · [`SessionLogProcessorOptions`](../packages/telemetry/otel/src/index.ts)
-- `source`: [`packages/session/session-telemetry-otel/src/index.ts:85`](../packages/session/session-telemetry-otel/src/index.ts)
+- `source`: [`packages/session/session-telemetry-otel/src/index.ts:180`](../packages/session/session-telemetry-otel/src/index.ts)
 
 ```ts config-catalog
 /**
@@ -4158,6 +4212,19 @@ export interface Config {
   shutdownTimeoutMillis?: number
   /** Uncompressed OTLP request byte limit, at most 4,000,000. */
   maxRequestBytes?: number
+  /**
+   * OTLP record granularity. `per-event` (default) reports one record per
+   * canonical Session event, preserving the existing collector format;
+   * `per-batch` reports one record per contiguous Session sequence range with
+   * a `delivery.*` attribute set and an `events` array body.
+   */
+  recordFormat?: SessionLogRecordFormat
+  /** `per-batch` only: maximum events per record. Defaults to 128. */
+  maxBatchEvents?: number
+  /** `per-batch` only: maximum record body JSON bytes; a larger single event still travels as its own batch. Defaults to 1,048,576. */
+  maxBatchBytes?: number
+  /** `per-batch` only: maximum age of the oldest buffered event before a record is emitted. Defaults to 1,000. */
+  batchDelayMillis?: number
 }
 
 /** Session-sharing policy selected by {@link Config.mode}. */
@@ -4165,6 +4232,9 @@ export enum SessionTelemetryMode {
   FEEDBACK_ONLY = 'FEEDBACK_ONLY',
   DISABLED = 'DISABLED',
 }
+
+/** OTLP record granularity selected by the recordFormat Config field. */
+export type SessionLogRecordFormat = 'per-event' | 'per-batch'
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-session-telemetry-otel -->
 
@@ -4229,32 +4299,6 @@ export interface Config extends SessionTitleLlmConfig {
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-session-title-first-prompt-llm -->
 
-<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-session-turn-outline -->
-<a id="deepseek-aidsh-session-turn-outline"></a>
-
-## `@deepseek-ai/dsh-session-turn-outline`
-
-- `inject`: `sessionProjections`
-- `source`: [`packages/session/session-turn-outline/src/index.ts:33`](../packages/session/session-turn-outline/src/index.ts)
-
-```ts config-catalog
-/** Configuration with its default applied by {@link Config}. */
-export interface ResolvedConfig extends Config {
-  /** Newest outline items every Client payload carries. */
-  hintTurns: number
-}
-
-/** Plugin configuration. */
-export interface Config {
-  /**
-   * Newest outline items every Client payload carries (follow openings and
-   * explicit reads); a Client reads older items by page. @default 200
-   */
-  hintTurns?: number
-}
-```
-<!-- END GENERATED config-catalog:@deepseek-ai/dsh-session-turn-outline -->
-
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-shell-env -->
 <a id="deepseek-aidsh-shell-env"></a>
 
@@ -4293,7 +4337,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-skill-filesystem`
 
 - `inject`: `skills`
-- `source`: [`packages/skill/skill-filesystem/src/index.ts:50`](../packages/skill/skill-filesystem/src/index.ts)
+- `source`: [`packages/skill/skill-filesystem/src/index.ts:49`](../packages/skill/skill-filesystem/src/index.ts)
 
 ```ts config-catalog
 /** Local filesystem skill provider configuration. */
@@ -4356,6 +4400,31 @@ export interface Config {
 export type PythonEnvironment = 'workspace-dependencies' | 'user'
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-skill-office -->
+
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-speech-to-text-deepseek -->
+<a id="deepseek-aidsh-speech-to-text-deepseek"></a>
+
+## `@deepseek-ai/dsh-speech-to-text-deepseek`
+
+- `inject`: `speechToText` · `deepseekAuth`
+- `source`: [`packages/experimental/speech-to-text-deepseek/src/config.ts:7`](../packages/experimental/speech-to-text-deepseek/src/config.ts)
+
+```ts config-catalog
+/** Registration id and the limits of one recognition request; `ctx.deepseekAuth` supplies the endpoint and credential. */
+export interface Config {
+  /** Unique registration id; `speech-to-text` selects this exact id. */
+  providerId: string
+  /** Deadline for the request, including its response body. */
+  timeoutMs: number
+  /** Largest recording, in bytes, sent to the service; the service rejects files over 8 MiB. */
+  maxRequestBytes: number
+  /** Longest recording, in seconds, sent to the service; the service rejects recordings over 120 seconds. */
+  maxDurationSeconds: number
+  /** Maximum response body bytes read from the service. */
+  maxResponseBytes: number
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-speech-to-text-deepseek -->
 
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-spill-local -->
 <a id="deepseek-aidsh-spill-local"></a>
@@ -4458,7 +4527,7 @@ export type HelperLaunch = {
 ## `@deepseek-ai/dsh-storage-domain`
 
 - `inject`: `storage`
-- `source`: [`packages/storage/storage-domain/src/index.ts:56`](../packages/storage/storage-domain/src/index.ts)
+- `source`: [`packages/storage/storage-domain/src/index.ts:52`](../packages/storage/storage-domain/src/index.ts)
 
 ```ts config-catalog
 /**
@@ -4546,7 +4615,7 @@ export type JournalMode = 'wal' | 'delete' | 'truncate' | 'persist'
 
 - `inject`: `workingDirectory` · `sessionProjections`
 - `refs`: `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/subagent/subagent/src/index.ts:192`](../packages/subagent/subagent/src/index.ts)
+- `source`: [`packages/subagent/subagent/src/index.ts:190`](../packages/subagent/subagent/src/index.ts)
 
 ```ts config-catalog
 /** Host configuration for continuable subagent capacity. */
@@ -4555,18 +4624,6 @@ export interface Config {
   maxActiveSubagents: Volatile<number>
   /** Default delegation depth for tools without an explicit limit; defaults to 1. */
   maxDepth: Volatile<number>
-  /** Forced model for new children except AgentTeams members; false disables it, unsupported backends reject while enabled. */
-  modelOverride: Volatile<SubagentModelOverride | false>
-}
-
-/** User-selected model configuration for newly created Harness-managed children. */
-export interface SubagentModelOverride {
-  /** Registered LLM provider id. */
-  readonly provider: string
-  /** Exact model id owned by that provider. */
-  readonly model: string
-  /** Explicit reasoning effort; omission selects this model's default without parent inheritance. */
-  readonly reasoningEffort?: string
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-subagent -->
@@ -4775,7 +4832,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-system-prompt`
 
 - `inject`: `sessionProjections`
-- `source`: [`packages/core/system-prompt/src/index.ts:331`](../packages/core/system-prompt/src/index.ts)
+- `source`: [`packages/core/system-prompt/src/index.ts:316`](../packages/core/system-prompt/src/index.ts)
 
 ```ts config-catalog
 /** Plugin config: the deployment-authored fragment of the system prompt (see {@link Config.personaPrefix} for its contract). */
@@ -4796,8 +4853,10 @@ export interface Config {
   personaSuffix?: string
   /**
    * Model-facing tool names in order, with {@link TOOL_ORDER_REST} exactly once.
-   * Invalid fields fail at load and unknown names fail at assembly; known names
-   * hidden in one scope may be absent there. Omitted means lexicographic order.
+   * Invalid fields fail at load. At assembly each listed name must be offered
+   * by the scope's own or inherited contributions or declared by its root, and
+   * any other name fails the assembly; a known name the scope does not declare
+   * is absent from its order. Omitted means lexicographic order.
    */
   toolOrder?: string[]
 }
@@ -4943,13 +5002,51 @@ export interface Config {
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-terminal-panel -->
 
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-text-to-speech -->
+<a id="deepseek-aidsh-text-to-speech"></a>
+
+## `@deepseek-ai/dsh-text-to-speech`
+
+- `refs`: `Volatile` (`@deepseek-ai/cordis`)
+- `source`: [`packages/experimental/text-to-speech/src/index.ts:24`](../packages/experimental/text-to-speech/src/index.ts)
+
+```ts config-catalog
+/** Composition choice and the live voice preference, both read when a synthesis is resolved. */
+export interface Config {
+  /** Id of the registered provider that speaks every request. */
+  defaultProvider: string
+  /** Saved voice id, written by `configure()`; absent, or a voice the provider does not offer, selects the provider's default. */
+  voice: Volatile<string | undefined>
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-text-to-speech -->
+
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-text-to-speech-deepseek -->
+<a id="deepseek-aidsh-text-to-speech-deepseek"></a>
+
+## `@deepseek-ai/dsh-text-to-speech-deepseek`
+
+- `inject`: `textToSpeech` · `deepseekAuth`
+- `source`: [`packages/experimental/text-to-speech-deepseek/src/config.ts:8`](../packages/experimental/text-to-speech-deepseek/src/config.ts)
+
+```ts config-catalog
+/** Registration id and the wait bound of one synthesis request; `ctx.deepseekAuth` supplies the endpoint and credential. */
+export interface Config {
+  /** Unique registration id; `text-to-speech` selects this exact id. */
+  providerId: string
+  /** Longest wait, in milliseconds, for the next audio bytes while a consumer is asking, the first bytes included. */
+  idleTimeoutMs: number
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-text-to-speech-deepseek -->
+
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-time-context -->
 <a id="deepseek-aidsh-time-context"></a>
 
 ## `@deepseek-ai/dsh-time-context`
 
 - `inject`: `agents` · `sessionProjections`
-- `source`: [`packages/context/time-context/src/index.ts:52`](../packages/context/time-context/src/index.ts)
+- `source`: [`packages/context/time-context/src/index.ts:50`](../packages/context/time-context/src/index.ts)
 
 ```ts config-catalog
 /** Request-preparation clock formatting and append scheduling. Invalid values fail plugin load. */
@@ -5091,8 +5188,8 @@ export type TokenMeterConfig = Record<string, never>
 
 ## `@deepseek-ai/dsh-tool-agent-team`
 
-- `inject`: `agentTeams` · `subagents` · `tools` · `systemPrompt`
-- `source`: [`packages/team/tool-agent-team/src/index.ts:18`](../packages/team/tool-agent-team/src/index.ts)
+- `inject`: `agentTeams` · `subagents` · `tools` · `systemPrompt` · `agents`
+- `source`: [`packages/team/tool-agent-team/src/index.ts:19`](../packages/team/tool-agent-team/src/index.ts)
 
 ```ts config-catalog
 /** The Team tool plugin takes no configuration. */
@@ -5106,7 +5203,7 @@ export type Config = Record<never, never>
 ## `@deepseek-ai/dsh-tool-ask-user`
 
 - `inject`: `tools` · `userQuestions`
-- `source`: [`packages/interaction/tool-ask-user/src/index.ts:17`](../packages/interaction/tool-ask-user/src/index.ts)
+- `source`: [`packages/interaction/tool-ask-user/src/index.ts:16`](../packages/interaction/tool-ask-user/src/index.ts)
 
 ```ts config-catalog
 /** Cordis row selecting the tool schema and its default foreground wait. */
@@ -5172,24 +5269,30 @@ export interface Config {
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-tool-bash-persistent -->
 
-<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-tool-executor-ptc -->
-<a id="deepseek-aidsh-tool-executor-ptc"></a>
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-tool-document -->
+<a id="deepseek-aidsh-tool-document"></a>
 
-## `@deepseek-ai/dsh-tool-executor-ptc`
+## `@deepseek-ai/dsh-tool-document`
 
-- `inject`: `tools` · `systemPrompt` · `ptcRuntime`
-- `source`: [`packages/core/tool-executor-ptc/src/config.ts:5`](../packages/core/tool-executor-ptc/src/config.ts)
+- `inject`: `tools` · `fs` · `workingDirectory` · `agents`
+- `source`: [`packages/document/tool-document/src/index.ts:44`](../packages/document/tool-document/src/index.ts)
 
 ```ts config-catalog
-/** Program execution limits. */
+/** Activation skills and render bounds; lower deployment attachment limits take precedence. */
 export interface Config {
-  /** Nested tool-call attempts per minute of resolved runtime timeout, including failed calls. */
-  maxSubCallsPerMinute: number
-  /** Maximum overlapping concurrency-safe program subcalls. */
-  maxParallelSubCalls: number
+  /** Skill names whose successful loading admits all three tools from the following step. */
+  activationSkills: string[]
+  /** Maximum images one render returns, including worksheet fragments. */
+  maxImages: number
+  /** Maximum pixels of each image. */
+  maxImagePixels: number
+  /** Maximum width and height of each image in pixels. */
+  maxImageDimension: number
+  /** Maximum PNG bytes across all images of one render. */
+  maxImageBytes: number
 }
 ```
-<!-- END GENERATED config-catalog:@deepseek-ai/dsh-tool-executor-ptc -->
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-tool-document -->
 
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-tool-fs -->
 <a id="deepseek-aidsh-tool-fs"></a>
@@ -5210,7 +5313,7 @@ export interface Config {
   write?: boolean
   /** Register `edit` and its guidance. Defaults to true. */
   edit?: boolean
-  /** Register `apply_patch` and its guidance beside `edit`. Defaults to false; shipped compositions set it on their `tool-fs` rows. */
+  /** Register `apply_patch` and its guidance. Defaults to the resolved `edit` value. */
   applyPatch?: boolean
   /** Default and maximum number of lines returned by one `read` call. */
   readLimit?: number
@@ -5218,8 +5321,6 @@ export interface Config {
   readMaxLineLength?: number
   /** Maximum bytes returned for the selected lines of one `read` call. */
   readMaxBytes?: number
-  /** Maximum serialized bytes of the UI-only presentation meta persisted with one `read` result. */
-  readMaxMetaBytes?: number
   /** Files at or above this size stream instead of loading whole into memory. */
   readStreamMinSize?: number
 }
@@ -5344,31 +5445,6 @@ export interface Config {
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-tool-lsp -->
 
-<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-tool-office -->
-<a id="deepseek-aidsh-tool-office"></a>
-
-## `@deepseek-ai/dsh-tool-office`
-
-- `inject`: `tools` · `fs` · `workingDirectory` · `agents`
-- `source`: [`packages/document/tool-office/src/index.ts:43`](../packages/document/tool-office/src/index.ts)
-
-```ts config-catalog
-/** Activation skills and render bounds; lower deployment attachment limits take precedence. */
-export interface Config {
-  /** Skill names whose successful loading admits all three tools from the following step. */
-  activationSkills: string[]
-  /** Maximum images one render returns, including worksheet fragments. */
-  maxImages: number
-  /** Maximum pixels of each image. */
-  maxImagePixels: number
-  /** Maximum width and height of each image in pixels. */
-  maxImageDimension: number
-  /** Maximum PNG bytes across all images of one render. */
-  maxImageBytes: number
-}
-```
-<!-- END GENERATED config-catalog:@deepseek-ai/dsh-tool-office -->
-
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-tool-present -->
 <a id="deepseek-aidsh-tool-present"></a>
 
@@ -5462,6 +5538,25 @@ export interface Config {
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-tool-ralph -->
 
+<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-tool-registry-ptc -->
+<a id="deepseek-aidsh-tool-registry-ptc"></a>
+
+## `@deepseek-ai/dsh-tool-registry-ptc`
+
+- `inject`: `tools` · `systemPrompt` · `ptcRuntime`
+- `source`: [`packages/core/tool-registry-ptc/src/config.ts:5`](../packages/core/tool-registry-ptc/src/config.ts)
+
+```ts config-catalog
+/** Program execution limits. */
+export interface Config {
+  /** Nested tool-call attempts per minute of resolved runtime timeout, including failed calls. */
+  maxSubCallsPerMinute: number
+  /** Maximum overlapping concurrency-safe program subcalls. */
+  maxParallelSubCalls: number
+}
+```
+<!-- END GENERATED config-catalog:@deepseek-ai/dsh-tool-registry-ptc -->
+
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-tool-session-query -->
 <a id="deepseek-aidsh-tool-session-query"></a>
 
@@ -5496,14 +5591,6 @@ export interface Config {
   catalogDescriptionMaxLength?: number
   /** Exact skill names omitted from this tool's catalog, named loads and user invocations. */
   excludedSkills?: string[]
-  /**
-   * Whether the model sees the `skill` loader tool and its session catalog.
-   * `false` registers neither, so no catalog enters the context; user `/name`
-   * invocations still inject a skill's instructions. A Session that already
-   * received a catalog receives one empty replacement.
-   * @default true
-   */
-  modelCatalog?: boolean
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-tool-skill -->
@@ -5534,7 +5621,7 @@ export interface Config {
 
 - `inject`: `tools` · `subagents` · `systemPrompt`
 - `refs`: [`AgentOptions`](subsystems/core.zh.md)
-- `source`: [`packages/subagent/tool-subagent/src/index.ts:46`](../packages/subagent/tool-subagent/src/index.ts)
+- `source`: [`packages/subagent/tool-subagent/src/index.ts:49`](../packages/subagent/tool-subagent/src/index.ts)
 
 ```ts config-catalog
 /** Config: which registered provider this tool delegates to, plus child defaults. */
@@ -5627,7 +5714,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-tool-todo`
 
 - `inject`: `tools` · `sessionProjections`
-- `source`: [`packages/todo/tool-todo/src/index.ts:29`](../packages/todo/tool-todo/src/index.ts)
+- `source`: [`packages/todo/tool-todo/src/index.ts:54`](../packages/todo/tool-todo/src/index.ts)
 
 ```ts config-catalog
 /** Model-facing todo tool configuration. */
@@ -5640,6 +5727,18 @@ export interface Config {
    * rejected.
    */
   allowParallelInProgress: boolean
+  /** Optional stale-list update reminder policy; disabled by default until opted in. */
+  reminder?: ReminderConfig
+}
+
+/** Advisory stale-list reminder configuration. */
+export interface ReminderConfig {
+  /** Whether to inject stale-list update reminders on accepted steps; defaults to false. */
+  enabled?: boolean
+  /** Completed model steps (`assistant/message` events) between reminders; defaults to 64. */
+  intervalSteps?: number
+  /** Maximum characters in one complete model-visible reminder; defaults to 16384. */
+  maxReminderChars?: number
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-tool-todo -->
@@ -5649,8 +5748,8 @@ export interface Config {
 
 ## `@deepseek-ai/dsh-tool-web`
 
-- `inject`: `tools` · `web` · `systemPrompt`
-- `source`: [`packages/web/tool-web/src/index.ts:39`](../packages/web/tool-web/src/index.ts)
+- `inject`: `tools` · `web` · `systemPrompt` · `agents`
+- `source`: [`packages/web/tool-web/src/index.ts:41`](../packages/web/tool-web/src/index.ts)
 
 ```ts config-catalog
 /** Plugin config: which web tools to register, search bounds, per-tool budgets, and the fetch output cap. */
@@ -5741,23 +5840,6 @@ export interface Config {
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-typert-loader -->
-
-<!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-unattended-mode -->
-<a id="deepseek-aidsh-unattended-mode"></a>
-
-## `@deepseek-ai/dsh-unattended-mode`
-
-- `refs`: `Volatile` (`@deepseek-ai/cordis`)
-- `source`: [`packages/interaction/unattended-mode/src/index.ts:20`](../packages/interaction/unattended-mode/src/index.ts)
-
-```ts config-catalog
-/** Deployment configuration for the switch. */
-export interface Config {
-  /** Whether no human is available to answer. Defaults to false. */
-  enabled: Volatile<boolean>
-}
-```
-<!-- END GENERATED config-catalog:@deepseek-ai/dsh-unattended-mode -->
 
 <!-- BEGIN GENERATED config-catalog:@deepseek-ai/dsh-upstream-skills -->
 <a id="deepseek-aidsh-upstream-skills"></a>
@@ -6122,12 +6204,14 @@ export interface Config {
 | `@deepseek-ai/dsh-client-ui-chat` | — | [`packages/client/ui-chat/src/index.ts`](../packages/client/ui-chat/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-commands` | — | [`packages/client/ui-commands/src/index.ts`](../packages/client/ui-commands/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-connector-account` | — | [`packages/client/ui-connector-account/src/index.ts`](../packages/client/ui-connector-account/src/index.ts) |
+| `@deepseek-ai/dsh-client-ui-connectors` | — | [`packages/experimental/client-ui-connectors/src/index.ts`](../packages/experimental/client-ui-connectors/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-conversation` | — | [`packages/client/ui-conversation/src/index.ts`](../packages/client/ui-conversation/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-cordis` | — | [`packages/extensions/ui-cordis/src/index.ts`](../packages/extensions/ui-cordis/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-creation-recommendations` | — | [`packages/client/ui-creation-recommendations/src/index.ts`](../packages/client/ui-creation-recommendations/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-deliverables` | `connection` · `sessionQuery` · `sessionController` · `workspaceFiles` · `fs` · `sandboxPolicy` · `workspaceChanges` | [`packages/client/ui-deliverables/src/index.ts`](../packages/client/ui-deliverables/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-directory-picker-browse` | — | [`packages/client/ui-directory-picker-browse/src/index.ts`](../packages/client/ui-directory-picker-browse/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-directory-picker-native` | — | [`packages/client/ui-directory-picker-native/src/index.ts`](../packages/client/ui-directory-picker-native/src/index.ts) |
+| `@deepseek-ai/dsh-client-ui-dockkit` | — | [`packages/client/ui-dockkit/src/index.js`](../packages/client/ui-dockkit/src/index.js) |
 | `@deepseek-ai/dsh-client-ui-entry-customization` | — | [`packages/client/ui-entry-customization/src/index.ts`](../packages/client/ui-entry-customization/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-file-actions` | — | [`packages/client/ui-file-actions/src/index.ts`](../packages/client/ui-file-actions/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-file-drag` | — | [`packages/client/ui-file-drag/src/index.ts`](../packages/client/ui-file-drag/src/index.ts) |
@@ -6142,8 +6226,11 @@ export interface Config {
 | `@deepseek-ai/dsh-client-ui-plan` | — | [`packages/client/ui-plan/src/index.ts`](../packages/client/ui-plan/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-plugin-market` | — | [`packages/client/ui-plugin-market/src/index.ts`](../packages/client/ui-plugin-market/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-plugin-recommendations` | — | [`packages/client/ui-plugin-recommendations/src/index.ts`](../packages/client/ui-plugin-recommendations/src/index.ts) |
+| `@deepseek-ai/dsh-client-ui-primitives` | — | [`packages/client/ui-primitives/src/index.js`](../packages/client/ui-primitives/src/index.js) |
+| `@deepseek-ai/dsh-client-ui-read-aloud` | — | [`packages/experimental/client-ui-read-aloud/src/index.ts`](../packages/experimental/client-ui-read-aloud/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-reference` | — | [`packages/client/ui-reference/src/index.ts`](../packages/client/ui-reference/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-renderer` | — | [`packages/client/ui-renderer/src/index.ts`](../packages/client/ui-renderer/src/index.ts) |
+| `@deepseek-ai/dsh-client-ui-responsive` | — | [`packages/client/ui-responsive/src/index.ts`](../packages/client/ui-responsive/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-schedule` | — | [`packages/client/ui-schedule/src/index.ts`](../packages/client/ui-schedule/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-secret-mask` | — | [`packages/client/ui-secret-mask/src/index.ts`](../packages/client/ui-secret-mask/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-session` | — | [`packages/client/ui-session/src/index.ts`](../packages/client/ui-session/src/index.ts) |
@@ -6151,7 +6238,6 @@ export interface Config {
 | `@deepseek-ai/dsh-client-ui-session-status` | `remoteAccess` · `sessions` · `sessionPersistence` · `typert` | [`packages/client/ui-session-status/src/index.ts`](../packages/client/ui-session-status/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-settings` | — | [`packages/client/ui-settings/src/index.ts`](../packages/client/ui-settings/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-settings-agent-loop` | — | [`packages/client/ui-settings-agent-loop/src/index.ts`](../packages/client/ui-settings-agent-loop/src/index.ts) |
-| `@deepseek-ai/dsh-client-ui-settings-cc-pool` | — | [`packages/client/ui-settings-cc-pool/src/index.ts`](../packages/client/ui-settings-cc-pool/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-settings-general` | — | [`packages/client/ui-settings-general/src/index.ts`](../packages/client/ui-settings-general/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-settings-session-log` | — | [`packages/client/ui-settings-session-log/src/index.ts`](../packages/client/ui-settings-session-log/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-settings-shell` | — | [`packages/client/ui-settings-shell/src/index.ts`](../packages/client/ui-settings-shell/src/index.ts) |
@@ -6163,7 +6249,9 @@ export interface Config {
 | `@deepseek-ai/dsh-client-ui-sidebar-files` | — | [`packages/client/ui-sidebar-files/src/index.ts`](../packages/client/ui-sidebar-files/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-sidebar-right` | — | [`packages/client/ui-sidebar-right/src/index.ts`](../packages/client/ui-sidebar-right/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-sidebar-terminal` | — | [`packages/client/ui-sidebar-terminal/src/index.ts`](../packages/client/ui-sidebar-terminal/src/index.ts) |
+| `@deepseek-ai/dsh-client-ui-sidechat` | — | [`packages/experimental/client-ui-sidechat/src/index.ts`](../packages/experimental/client-ui-sidechat/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-skill` | — | [`packages/client/ui-skill/src/index.ts`](../packages/client/ui-skill/src/index.ts) |
+| `@deepseek-ai/dsh-client-ui-slots` | — | [`packages/client/ui-slots/src/index.js`](../packages/client/ui-slots/src/index.js) |
 | `@deepseek-ai/dsh-client-ui-subagent` | — | [`packages/client/ui-subagent/src/index.ts`](../packages/client/ui-subagent/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-tool` | — | [`packages/client/ui-tool/src/index.ts`](../packages/client/ui-tool/src/index.ts) |
 | `@deepseek-ai/dsh-client-ui-user-questions` | — | [`packages/client/ui-user-questions/src/index.ts`](../packages/client/ui-user-questions/src/index.ts) |
@@ -6203,12 +6291,15 @@ export interface Config {
 | `@deepseek-ai/dsh-message-quotes` | — | [`packages/session/message-quotes/src/index.ts`](../packages/session/message-quotes/src/index.ts) |
 | `@deepseek-ai/dsh-otel` | — | [`packages/telemetry/otel/src/index.ts`](../packages/telemetry/otel/src/index.ts) |
 | `@deepseek-ai/dsh-plugin-recommendations` | `pluginManager` · `agents` · `skills` · `actionCards` | [`packages/extensions/plugin-recommendations/src/index.ts`](../packages/extensions/plugin-recommendations/src/index.ts) |
+| `@deepseek-ai/dsh-sandbox-policy-git` | `fs` · `sandboxPolicy` · `workingDirectory` | [`packages/experimental/sandbox-policy-git/src/index.ts`](../packages/experimental/sandbox-policy-git/src/index.ts) |
 | `@deepseek-ai/dsh-sandbox-ssh` | `ssh` | [`packages/ssh/sandbox-ssh/src/index.ts`](../packages/ssh/sandbox-ssh/src/index.ts) |
 | `@deepseek-ai/dsh-session` | — | [`packages/core/session/src/index.ts`](../packages/core/session/src/index.ts) |
 | `@deepseek-ai/dsh-session-checkpoint-policy` | `llm` · `sessionPersistence` · `sessions` · `tools` | [`packages/session/session-checkpoint-policy/src/index.ts`](../packages/session/session-checkpoint-policy/src/index.ts) |
 | `@deepseek-ai/dsh-session-projection` | — | [`packages/session/session-projection/src/index.ts`](../packages/session/session-projection/src/index.ts) |
 | `@deepseek-ai/dsh-session-stats` | `sessionProjections` | [`packages/session/session-stats/src/index.ts`](../packages/session/session-stats/src/index.ts) |
+| `@deepseek-ai/dsh-session-turn-outline` | `sessionProjections` | [`packages/session/session-turn-outline/src/index.ts`](../packages/session/session-turn-outline/src/index.ts) |
 | `@deepseek-ai/dsh-settings` | `configEditor` · `profileContext` | [`packages/settings/settings/src/index.ts`](../packages/settings/settings/src/index.ts) |
+| `@deepseek-ai/dsh-shared-texture` | — | [`packages/shared-texture/shared-texture/src/index.ts`](../packages/shared-texture/shared-texture/src/index.ts) |
 | `@deepseek-ai/dsh-skill-badge` | `skills` | [`packages/experimental/skill-badge/src/index.ts`](../packages/experimental/skill-badge/src/index.ts) |
 | `@deepseek-ai/dsh-storage` | — | [`packages/storage/storage/src/index.ts`](../packages/storage/storage/src/index.ts) |
 | `@deepseek-ai/dsh-subprocess-local` | — | [`packages/subprocess/subprocess-local/src/index.ts`](../packages/subprocess/subprocess-local/src/index.ts) |
@@ -6216,11 +6307,10 @@ export interface Config {
 | `@deepseek-ai/dsh-terminal` | — | [`packages/terminal/terminal/src/index.ts`](../packages/terminal/terminal/src/index.ts) |
 | `@deepseek-ai/dsh-tool-call-timeout-policy` | `tools` | [`packages/guard/timeout-policy/src/index.ts`](../packages/guard/timeout-policy/src/index.ts) |
 | `@deepseek-ai/dsh-tool-cordis` | `tools` · `cordisInspect` | [`packages/extensions/tool-cordis/src/index.ts`](../packages/extensions/tool-cordis/src/index.ts) |
-| `@deepseek-ai/dsh-tool-executor-native` | `tools` | [`packages/core/tool-executor-native/src/index.ts`](../packages/core/tool-executor-native/src/index.ts) |
+| `@deepseek-ai/dsh-tool-registry-native` | `tools` | [`packages/core/tool-registry-native/src/index.ts`](../packages/core/tool-registry-native/src/index.ts) |
 | `@deepseek-ai/dsh-tool-schedule` | `tools` · `systemPrompt` | [`packages/schedule/tool-schedule/src/index.ts`](../packages/schedule/tool-schedule/src/index.ts) |
 | `@deepseek-ai/dsh-tool-session-control` | `tools` · `sessionController` · `workspaceRegistry` | [`packages/session/tool-session-control/src/index.ts`](../packages/session/tool-session-control/src/index.ts) |
 | `@deepseek-ai/dsh-tool-session-list` | `tools` · `sessions` · `sessionQuery` · `workspaceRegistry` · `sessionProjections` | [`packages/session-query/tool-session-list/src/index.ts`](../packages/session-query/tool-session-list/src/index.ts) |
-| `@deepseek-ai/dsh-tool-session-message` | `tools` · `agents` · `sessionController` · `sessionReferenceResolver` · `permissionPresets` · `agentDefaultModel` · `llm` | [`packages/api/tool-session-message/src/index.ts`](../packages/api/tool-session-message/src/index.ts) |
 | `@deepseek-ai/dsh-tools` | `systemPrompt` | [`packages/core/tools/src/index.ts`](../packages/core/tools/src/index.ts) |
 | `@deepseek-ai/dsh-user-questions` | — | [`packages/interaction/user-questions/src/index.ts`](../packages/interaction/user-questions/src/index.ts) |
 | `@deepseek-ai/dsh-webhook` | `agents` · `agentDefaultModel` · `agentPresets` · `permissionPresets` · `sessionTitle` · `workspaceRegistry` | [`packages/experimental/webhook/src/index.ts`](../packages/experimental/webhook/src/index.ts) |
@@ -6267,9 +6357,6 @@ export interface Config {
 | `@deepseek-ai/dsh-chunked-list` | — | [`packages/util/chunked-list/src/index.ts`](../packages/util/chunked-list/src/index.ts) |
 | `@deepseek-ai/dsh-client-store` | — | [`packages/client/store/src/index.ts`](../packages/client/store/src/index.ts) |
 | `@deepseek-ai/dsh-client-test-runtime` | — | [`packages/test-support/client-runtime/src/index.ts`](../packages/test-support/client-runtime/src/index.ts) |
-| `@deepseek-ai/dsh-client-ui-dockkit` | — | [`packages/client/ui-dockkit/src/index.ts`](../packages/client/ui-dockkit/src/index.ts) |
-| `@deepseek-ai/dsh-client-ui-primitives` | — | [`packages/client/ui-primitives/src/index.ts`](../packages/client/ui-primitives/src/index.ts) |
-| `@deepseek-ai/dsh-client-ui-slots` | — | [`packages/client/ui-slots/src/index.ts`](../packages/client/ui-slots/src/index.ts) |
 | `@deepseek-ai/dsh-client-web` | — | [`packages/client/web/src/index.ts`](../packages/client/web/src/index.ts) |
 | `@deepseek-ai/dsh-cmdline` | — | [`packages/boot/cmdline/src/index.ts`](../packages/boot/cmdline/src/index.ts) |
 | `@deepseek-ai/dsh-cua-bundle` | — | [`packages/experimental/cua-bundle/src/index.ts`](../packages/experimental/cua-bundle/src/index.ts) |
@@ -6294,17 +6381,20 @@ export interface Config {
 | `@deepseek-ai/dsh-home-paths` | — | [`packages/util/home-paths/src/index.ts`](../packages/util/home-paths/src/index.ts) |
 | `@deepseek-ai/dsh-hook-protocol` | — | [`packages/experimental/hook-protocol/src/index.ts`](../packages/experimental/hook-protocol/src/index.ts) |
 | `@deepseek-ai/dsh-http-proxy` | — | [`packages/util/http-proxy/src/index.ts`](../packages/util/http-proxy/src/index.ts) |
+| `@deepseek-ai/dsh-im-bundle` | — | [`packages/experimental/im-bundle/src/index.ts`](../packages/experimental/im-bundle/src/index.ts) |
 | `@deepseek-ai/dsh-launch-environment` | — | [`packages/util/launch-environment/src/index.ts`](../packages/util/launch-environment/src/index.ts) |
 | `@deepseek-ai/dsh-lazy-require` | — | [`packages/util/lazy-require/src/index.ts`](../packages/util/lazy-require/src/index.ts) |
 | `@deepseek-ai/dsh-llm-deepseek` | — | [`packages/llm/llm-deepseek/src/index.ts`](../packages/llm/llm-deepseek/src/index.ts) |
 | `@deepseek-ai/dsh-llm-mock-server` | — | [`packages/test-support/llm-mock-server/src/index.ts`](../packages/test-support/llm-mock-server/src/index.ts) |
 | `@deepseek-ai/dsh-loader-smoke` | — | [`packages/test-support/loader-smoke/src/index.ts`](../packages/test-support/loader-smoke/src/index.ts) |
 | `@deepseek-ai/dsh-native-command` | — | [`packages/util/native-command/src/index.ts`](../packages/util/native-command/src/index.ts) |
+| `@deepseek-ai/dsh-office-frame-forwarding-bundle` | — | [`packages/experimental/office-frame-forwarding-bundle/src/index.ts`](../packages/experimental/office-frame-forwarding-bundle/src/index.ts) |
 | `@deepseek-ai/dsh-official-bundles` | — | [`packages/util/official-bundles/src/index.ts`](../packages/util/official-bundles/src/index.ts) |
 | `@deepseek-ai/dsh-output-retention` | — | [`packages/util/output-retention/src/index.ts`](../packages/util/output-retention/src/index.ts) |
 | `@deepseek-ai/dsh-package-manifest` | — | [`packages/util/package-manifest/src/index.ts`](../packages/util/package-manifest/src/index.ts) |
 | `@deepseek-ai/dsh-plugin-detail` | — | [`packages/util/plugin-detail/src/index.ts`](../packages/util/plugin-detail/src/index.ts) |
 | `@deepseek-ai/dsh-plugin-market-index` | — | [`packages/util/plugin-market-index/src/index.ts`](../packages/util/plugin-market-index/src/index.ts) |
+| `@deepseek-ai/dsh-read-aloud-bundle` | — | [`packages/experimental/read-aloud-bundle/src/index.ts`](../packages/experimental/read-aloud-bundle/src/index.ts) |
 | `@deepseek-ai/dsh-remote-mock` | — | [`packages/test-support/remote-mock/src/index.ts`](../packages/test-support/remote-mock/src/index.ts) |
 | `@deepseek-ai/dsh-sandbox-windows-acl` | — | [`packages/sandbox/sandbox-windows-acl/src/index.ts`](../packages/sandbox/sandbox-windows-acl/src/index.ts) |
 | `@deepseek-ai/dsh-scope` | — | [`packages/core/scope/src/index.ts`](../packages/core/scope/src/index.ts) |

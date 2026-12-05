@@ -28,8 +28,6 @@
  * @module @deepseek-ai/dsh-subagent
  */
 import type { Volatile } from '@deepseek-ai/cordis'
-import type { SubagentModelOverride } from './model-override-types.ts'
-import type { PreparedSubagentModel } from './types.ts'
 
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
@@ -39,13 +37,13 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
 import type { Scoped } from '@deepseek-ai/dsh-scope'
 import { assertObjectJsonSchema } from '@deepseek-ai/dsh-tools'
-import { ReasoningEffortId, type ContentBlock, type MessageId, type MessageSource } from '@deepseek-ai/dsh-llm'
-import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
+import type { ContentBlock, MessageId, MessageSource, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { canonicalClientTimeZone } from '@deepseek-ai/dsh-util-time'
 import { Remote, RemoteError, TypertRemoteService, principalOf, type Principal } from '@deepseek-ai/dsh-typert-protocol'
 import {
-  rejectPrompt, validateControlRequest,
+  rejectModelSelection, rejectPrompt, validateControlRequest,
 } from './control.ts'
 import type {
   SubagentDelivery,
@@ -53,6 +51,8 @@ import type {
   SubagentPromptReceipt,
   SubagentPromptRequest,
   SubagentPromptRequestId,
+  SubagentSelectModelReceipt,
+  SubagentSelectModelRequest,
 } from './control-types.ts'
 import type {
   SubagentCapabilities,
@@ -194,8 +194,6 @@ export interface Config {
   maxActiveSubagents: Volatile<number>
   /** Default delegation depth for tools without an explicit limit; defaults to 1. */
   maxDepth: Volatile<number>
-  /** Forced model for new children except AgentTeams members; false disables it, unsupported backends reject while enabled. */
-  modelOverride: Volatile<SubagentModelOverride | false>
 }
 
 /** Named provider registry with managed activations, durable discovery, and local child messaging. */
@@ -203,14 +201,6 @@ export class SubagentRuntime extends TypertRemoteService {
   static Config = z.object({
     maxDepth: z.number().step(1).min(0).max(Number.MAX_SAFE_INTEGER).default(1).volatile(),
     maxActiveSubagents: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(8).volatile(),
-    modelOverride: z.union([
-      z.const(false),
-      z.object({
-        provider: z.string().min(1).required(),
-        model: z.string().min(1).required(),
-        reasoningEffort: z.string().min(1),
-      }),
-    ]).default(false).volatile(),
   })
   static inject = ['workingDirectory', 'sessionProjections']
   private providers = new Map<string, SubagentProvider>()
@@ -286,20 +276,6 @@ export class SubagentRuntime extends TypertRemoteService {
    * @throws PROVIDER_CHANGED if the selected provider is removed or replaced before dispatch.
    */
   async startActivation(spec: SubagentActivationSpec): Promise<SubagentActivation> {
-    return this.launchActivation(spec, true)
-  }
-
-  /**
-   * Create an AgentTeams member under the plugin's own model policy, bypassing
-   * the user override that applies to ordinary delegations.
-   * @param spec - member creation with the plugin's resolved execution options.
-   * @returns the accepted member activation.
-   */
-  protected [startAgentTeamsMember](spec: SubagentActivationSpec): Promise<SubagentActivation> {
-    return this.launchActivation(spec, false)
-  }
-
-  private async launchActivation(spec: SubagentActivationSpec, applyOverride: boolean): Promise<SubagentActivation> {
     const provider = this.expectProvider(spec.provider)
     if (spec.childId !== undefined && provider.prepareContinuable === undefined) {
       throw new SubagentError('reserved child ids require a local backend', 'UNSUPPORTED_CAPABILITY')
@@ -311,68 +287,30 @@ export class SubagentRuntime extends TypertRemoteService {
       throw new SubagentError('subagent creation requires the exact live parent agent', 'UNAUTHORIZED')
     }
     if (spec.outputSchema !== undefined) assertObjectJsonSchema(spec.outputSchema)
-    const { override, agentOptions } = applyOverride
-      ? this.prepareModel(spec.provider, spec.agentOptions)
-      : { override: null, agentOptions: spec.agentOptions }
-    if (override !== null) {
-      spec.signal.throwIfAborted()
-      const llm = this.ctx.get('llm')
-      if (llm === undefined) throw new Error('subagent model override requires the llm service')
-      await llm.resolveCallConfig({
-        provider: override.provider,
-        model: override.model,
-        ...override.reasoningEffort === undefined ? {} : { reasoningEffort: ReasoningEffortId(override.reasoningEffort) },
-      }, spec.signal)
-      this.assertProviderCurrent(provider)
-    }
-    const selected: SubagentActivationSpec = agentOptions === undefined && override === null
-      ? spec
-      : {
-        ...spec,
-        ...agentOptions === undefined ? {} : { agentOptions },
-        ...override === null ? {} : { inheritReasoningEffort: false },
-      }
     const prepare = provider.prepareContinuable?.bind(provider)
     if (prepare !== undefined) {
-      return manager.startLocal(selected, (request) => {
+      return manager.startLocal(spec, (request) => {
         this.assertProviderCurrent(provider)
         return prepare(request)
       })
     }
     // oxlint-disable-next-line typescript/no-non-null-assertion -- registerProvider requires start when prepareContinuable is absent.
     const start = provider.start!.bind(provider)
-    return manager.startExternal(selected, (request) => {
+    return manager.startExternal(spec, (request) => {
       this.assertProviderCurrent(provider)
       return start(request)
     })
   }
 
   /**
-   * Read effective model options for tool validation. Creation resolves the current policy again.
-   * Providers without Agent-option support reject creation while the override is enabled.
-   * @param name - registered subagent backend.
-   * @param requested - caller-selected options before the user override.
-   * @returns detached effective options and the applied override.
+   * Create an AgentTeams member through the host-only member symbol.
+   * With upstream's default Subagent model replacing the fork's global override,
+   * this forwards directly to `startActivation`.
+   * @param spec - member creation with the plugin's resolved execution options.
+   * @returns the accepted member activation.
    */
-  prepareModel(name: string, requested?: AgentOptions): PreparedSubagentModel {
-    const provider = this.expectProvider(name)
-    const configured = this.config.modelOverride.get()
-    if (configured !== false && !provider.capabilities.agentOptions) {
-      throw new SubagentError(`subagent provider "${name}" cannot enforce the configured model override`, 'UNSUPPORTED_CAPABILITY')
-    }
-    const override = configured === false ? null : Object.freeze({ ...configured })
-    let agentOptions = requested === undefined ? undefined : { ...requested }
-    if (override !== null) {
-      const { reasoningEffort: _effort, ...options } = agentOptions ?? {}
-      agentOptions = {
-        ...options,
-        provider: override.provider,
-        model: override.model,
-        ...override.reasoningEffort === undefined ? {} : { reasoningEffort: ReasoningEffortId(override.reasoningEffort) },
-      }
-    }
-    if (agentOptions !== undefined) Object.freeze(agentOptions)
-    return { agentOptions, override }
+  protected [startAgentTeamsMember](spec: SubagentActivationSpec): Promise<SubagentActivation> {
+    return this.startActivation(spec)
   }
 
   /**
@@ -487,8 +425,6 @@ export class SubagentRuntime extends TypertRemoteService {
     signal: AbortSignal,
     delivery: SubagentDelivery,
   ): Promise<MessageId> {
-    // The in-process adapter is trusted host code; the target still has to be a
-    // member of the parent's tree, which the manager verifies while resolving it.
     if (this.ctx.get('agents')?.get(parent.id) !== parent) {
       return Promise.reject(new SubagentError('host prompt delivery requires the exact live parent agent', 'UNAUTHORIZED'))
     }
@@ -512,6 +448,28 @@ export class SubagentRuntime extends TypertRemoteService {
    */
   interrupt(targetSessionId: SessionId, authority: SubagentInterruptAuthority): void {
     this.manager?.interrupt(targetSessionId, authority)
+  }
+
+  /**
+   * Record a local child's complete model choice for future steps without
+   * adding a message or changing user defaults. Selection and image admission
+   * share the child's operation order; an already prepared step retains its model.
+   * @param childId - durable continuable child Session id.
+   * @param selection - complete choice; omitted effort follows adapter defaults.
+   * @param authority - trusted user operation or exact live creation ancestor.
+   * @param signal - cancellation before selection is recorded.
+   * @returns the recorded choice after its durability barrier completes.
+   * @throws {LlmError} when the LLM runtime rejects the selected route or effort.
+   * @throws {SubagentError} when access or child availability fails;
+   * PERSISTENCE_UNCONFIRMED means the choice may have changed but durability is unknown.
+   */
+  async selectModel(
+    childId: SessionId,
+    selection: Readonly<ModelSelection>,
+    authority: SubagentInterruptAuthority,
+    signal: AbortSignal,
+  ): Promise<ModelSelection> {
+    return this.requireManager().selectModel(childId, selection, authority, signal)
   }
 
   /**
@@ -627,9 +585,48 @@ export class SubagentRuntime extends TypertRemoteService {
     try {
       this.interrupt(childSessionId, { kind: 'user' })
     } catch (error: unknown) {
-      throw new RemoteError('gateway/internal', 'subagent interrupt failed', {}, { cause: error })
+      throw new RemoteError('gateway/internal', `subagent interrupt failed: ${String(error)}`, {}, { cause: error })
     }
     return { accepted: true }
+  }
+
+  /**
+   * Select a local child's model under the caller's target-Session permission.
+   * Like Session model selection, it accepts only a model its provider lists in the
+   * current catalog. No message or global default is changed. A successful receipt
+   * confirms the child's persistence barrier; an unconfirmed failure may follow a live change.
+   * @param request - target and complete model choice; omitted effort uses adapter defaults.
+   * @param signal - caller cancellation before selection is recorded.
+   * @returns the recorded choice after confirmed persistence.
+   * @throws {RemoteError} validation, authorization, availability, cancellation,
+   * or subagent/model-selection-unconfirmed when the durable outcome is unknown.
+   */
+  @Remote({ name: 'selectModelByUser', resources: { session: request => request.childSessionId } })
+  async selectModelByUser(request: SubagentSelectModelRequest, signal: AbortSignal): Promise<SubagentSelectModelReceipt> {
+    validateControlRequest('subagent.selectModel', request)
+    const selection: ModelSelection = {
+      provider: request.provider,
+      model: request.model,
+      ...request.reasoningEffort === undefined ? {} : { reasoningEffort: brandString<ReasoningEffortId>(request.reasoningEffort) },
+    }
+    try {
+      await this.assertListedModel(selection)
+      const selected = await this.selectModel(request.childSessionId, selection, { kind: 'user' }, signal)
+      return { selected }
+    } catch (error: unknown) {
+      return rejectModelSelection(error, request.childSessionId, signal)
+    }
+  }
+
+  /** Refuse a user choice that the provider catalog does not list. */
+  private async assertListedModel(selection: ModelSelection): Promise<void> {
+    const llm = this.ctx.get('llm')
+    if (llm === undefined) {
+      throw new SubagentError('cannot validate the selected subagent model because the LLM service is unavailable', 'MODEL_UNAVAILABLE')
+    }
+    if (!await llm.isModelInCatalog(selection.provider, selection.model)) {
+      throw new SubagentError(`provider "${selection.provider}" does not list model "${selection.model}"`, 'MODEL_UNAVAILABLE')
+    }
   }
 
   /**
@@ -706,7 +703,7 @@ export class SubagentRuntime extends TypertRemoteService {
       )
     }
     const needs: { when: boolean; cap: keyof SubagentCapabilities }[] = [
-      { when: request.agentOptions !== undefined || request.inheritReasoningEffort !== undefined, cap: 'agentOptions' },
+      { when: request.agentOptions !== undefined, cap: 'agentOptions' },
       { when: request.outputSchema !== undefined, cap: 'outputSchema' },
       { when: request.maxDepth !== undefined, cap: 'depthLimit' },
     ]

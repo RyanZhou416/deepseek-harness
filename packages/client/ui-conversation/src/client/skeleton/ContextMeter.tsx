@@ -4,13 +4,12 @@
  * Renders nothing until a provider reports both pressure and a route
  * capacity. */
 
-import { useEffect, useId, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import type { SessionSnapshot, UseProjection } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { MaybeSnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots'
+import type { MaybeSnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots/client'
 // Type-only: the `contextPressure` / `contextBreakdown` projection key merges.
 import type {} from '@deepseek-ai/dsh-token-meter/client'
-import { Tooltip, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Tooltip, useDismissOnOutsidePointer } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ComposerBarProps } from '../contract/slots.ts'
 import { contextOccupancy } from '../context-occupancy.ts'
 import css from './ContextMeter.module.css'
@@ -56,10 +55,12 @@ export interface ContextMeterProps {
   requestExactProjections?: (() => void) | undefined
   /** The owning bar's locale seat, passed down as a plain prop. */
   t: ComposerBarProps['t']
+  /** The owning bar's application-document portal, which holds the breakdown panel. */
+  Portal: ReturnType<ComposerBarProps['useDocumentPortal']>
 }
 
 export function ContextMeter({
-  useProjection, useProjectionAvailability, requestExactProjections, t,
+  useProjection, useProjectionAvailability, requestExactProjections, t, Portal,
 }: ContextMeterProps) {
   const pressure = useProjection('contextPressure')
   const breakdown = useProjection('contextBreakdown')
@@ -72,7 +73,7 @@ export function ContextMeter({
   const panelRef = useRef<HTMLDivElement | null>(null)
   const context = contextOccupancy(pressure)
   const available = context !== null
-  const anchorName = `--dsh-context-${useId().replaceAll(':', '')}`
+  const anchorName = `--dsh-context-${useId().replace(/[^\w-]/g, '')}`
   useDismissOnOutsidePointer(rootRef, open && available, setOpen, panelRef)
 
   // A model switch can temporarily remove capacity while this component stays
@@ -81,14 +82,9 @@ export function ContextMeter({
     if (!available && open) setOpen(false)
   }, [available, open])
 
-  useEffect(() => {
-    if (!open || !available) return
-    const onKeyDown = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') setOpen(false)
-    }
-    document.addEventListener('keydown', onKeyDown)
-    return () => { document.removeEventListener('keydown', onKeyDown) }
-  }, [available, open])
+  const closeOnEscape = useCallback((e: KeyboardEvent): void => {
+    if (e.key === 'Escape') setOpen(false)
+  }, [])
 
   if (availability !== undefined && availability.state !== 'exact') {
     // A cached or window-scoped reading is not whole-session occupancy. Keep
@@ -160,7 +156,8 @@ export function ContextMeter({
           <span>{reading}</span>
         </button>
       </Tooltip>
-      {open && createPortal(
+      {/* Escape anywhere closes the panel. */}
+      {open && <Portal onKeyDown={closeOnEscape}>
         <div
           ref={panelRef}
           className={css.panel}
@@ -202,9 +199,8 @@ export function ContextMeter({
               ))}
             </dl>
           )}
-        </div>,
-        document.body,
-      )}
+        </div>
+      </Portal>}
     </span>
   )
 }

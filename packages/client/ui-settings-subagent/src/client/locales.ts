@@ -1,6 +1,6 @@
 /** Locale bundles for the Subagent settings page. */
 
-import type { SettingsFormLabels } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { SettingsFormLabels } from '@deepseek-ai/dsh-client-ui-primitives/client'
 
 /** Locale keys the page renders. */
 export type SubagentSettingsLocaleKey =
@@ -15,18 +15,12 @@ export type SubagentSettingsLocaleKey =
   | 'subagentDepthInvalid'
   | 'subagentCapacityInvalid'
   | 'subagentModelSelectionTitle'
+  | 'subagentDefaultModel' | 'subagentDefaultModelInherit' | 'subagentDefaultModelHint'
   | 'subagentModelSelectionToggle' | 'subagentModelSelectionChoose' | 'subagentModelSelectionAllowed'
   | 'subagentModelSelectionLoading' | 'subagentModelSelectionLoadFailed' | 'subagentModelSelectionRetry'
   | 'subagentModelSelectionPartial' | 'subagentModelSelectionUnavailable'
   | 'subagentModelSelectionUnavailableGroup' | 'subagentModelSelectionEmpty'
   | 'subagentModelSelectionRequired' | 'subagentModelSelectionConflict' | 'subagentModelSelectionOff'
-  | 'subagentOverrideGeneralModel' | 'subagentOverrideGeneralEffort'
-  | 'subagentOverrideGeneralTitle' | 'subagentOverrideGeneralDescription'
-  | 'subagentOverrideOff' | 'subagentOverrideSaveFailed' | 'subagentOverrideTitle'
-  | 'subagentOverrideToggle' | 'subagentOverrideScope' | 'subagentOverrideProvider'
-  | 'subagentOverrideModel' | 'subagentOverrideEffort' | 'subagentOverrideChoose'
-  | 'subagentOverrideDefaultEffort' | 'subagentOverrideRequired'
-  | 'subagentOverrideUnavailable' | 'subagentOverrideCatalogFailed'
 
 /** English copy. */
 export const en: Record<SubagentSettingsLocaleKey, string> = {
@@ -52,6 +46,9 @@ export const en: Record<SubagentSettingsLocaleKey, string> = {
   subagentDepthInvalid: 'Enter a whole number of 0 or more.',
   subagentCapacityInvalid: 'Enter a whole number of 1 or more.',
   subagentModelSelectionTitle: 'Model selection',
+  subagentDefaultModel: 'Default Subagent model',
+  subagentDefaultModelInherit: 'Same as parent agent',
+  subagentDefaultModelHint: 'Used when an agent starts a Subagent without choosing a model. A delegation tool with its own configured model keeps that model.',
   subagentModelSelectionToggle: 'Allow agents to choose models for Subagents',
   subagentModelSelectionChoose: 'When enabled, agents can choose a provider, model, and reasoning effort for each Subagent from the authorized models below. Changes apply immediately to every session.',
   subagentModelSelectionAllowed: 'Models agents may choose',
@@ -65,23 +62,7 @@ export const en: Record<SubagentSettingsLocaleKey, string> = {
   subagentModelSelectionRequired: 'Select at least one model before saving.',
   subagentModelSelectionConflict: 'Settings changed elsewhere. Discard your draft and try again.',
   subagentModelSelectionOff: 'Subagents use configured defaults or inherit the parent agent\'s model. Saved model choices are retained.',
-  subagentOverrideGeneralModel: 'Subagent override model',
-  subagentOverrideGeneralEffort: 'Subagent reasoning effort',
-  subagentOverrideGeneralTitle: 'Subagent model override',
-  subagentOverrideGeneralDescription: 'Applies to new ordinary Subagents',
-  subagentOverrideOff: 'No override',
-  subagentOverrideSaveFailed: 'Could not save. Please try again.',
-  subagentOverrideTitle: 'Forced model',
-  subagentOverrideToggle: 'Force a model for new Subagents',
-  subagentOverrideScope: 'Overrides agent choices for new Subagents, including those created from existing sessions. AgentTeams members keep their own settings. Existing Subagents keep their saved models. Backends that cannot apply this override reject new requests.',
-  subagentOverrideProvider: 'Provider',
-  subagentOverrideModel: 'Model',
-  subagentOverrideEffort: 'Reasoning effort',
-  subagentOverrideChoose: 'Select…',
-  subagentOverrideDefaultEffort: 'Model default',
-  subagentOverrideRequired: 'Select a provider and model before saving.',
-  subagentOverrideUnavailable: 'This saved model is not advertised by the current directory. Its selection is retained; creation fails if the provider cannot resolve it.',
-  subagentOverrideCatalogFailed: 'Some models could not be loaded. Your selection is retained.' }
+}
 
 /** Simplified Chinese copy. */
 export const zh: Record<SubagentSettingsLocaleKey, string> = {
@@ -107,6 +88,9 @@ export const zh: Record<SubagentSettingsLocaleKey, string> = {
   subagentDepthInvalid: '请输入不小于 0 的整数。',
   subagentCapacityInvalid: '请输入不小于 1 的整数。',
   subagentModelSelectionTitle: '模型选择',
+  subagentDefaultModel: '子智能体默认模型',
+  subagentDefaultModelInherit: '与父 Agent 相同',
+  subagentDefaultModelHint: '父智能体未指定模型时使用此项。',
   subagentModelSelectionToggle: '允许 Agent 为子智能体选择模型',
   subagentModelSelectionChoose: '开启后，Agent 可以从下方授权模型中，为每个子智能体选择提供方、模型和推理强度。修改会立即对所有会话生效。',
   subagentModelSelectionAllowed: 'Agent 可选择的模型',
@@ -119,24 +103,8 @@ export const zh: Record<SubagentSettingsLocaleKey, string> = {
   subagentModelSelectionEmpty: '当前没有模型提供方公布模型。',
   subagentModelSelectionRequired: '保存前请至少选择一个模型。',
   subagentModelSelectionConflict: '设置已在其他位置更新。请放弃修改后重试。',
-  subagentModelSelectionOff: '关闭后，子智能体使用配置的默认模型或继承父 Agent 的模型；已选模型会保留。',
-  subagentOverrideGeneralModel: 'Subagent 覆盖模型',
-  subagentOverrideGeneralEffort: 'Subagent 推理强度',
-  subagentOverrideGeneralTitle: 'Subagent 模型覆盖',
-  subagentOverrideGeneralDescription: '仅影响新建的普通 Subagent',
-  subagentOverrideOff: '不覆盖',
-  subagentOverrideSaveFailed: '未能保存，请重试',
-  subagentOverrideTitle: '强制模型覆盖',
-  subagentOverrideToggle: '为新建 Subagent 强制指定模型',
-  subagentOverrideScope: '优先于 Agent 的模型选择，也适用于已有会话新建的 Subagent。AgentTeams 成员使用自己的设置；已有 Subagent 保留已保存的模型。不支持应用覆盖的后端会拒绝新的创建请求',
-  subagentOverrideProvider: '提供方',
-  subagentOverrideModel: '模型',
-  subagentOverrideEffort: '推理强度',
-  subagentOverrideChoose: '请选择…',
-  subagentOverrideDefaultEffort: '模型默认值',
-  subagentOverrideRequired: '保存前请选择提供方和模型',
-  subagentOverrideUnavailable: '当前目录未公布这个已保存的模型，选择仍会保留；如果提供方无法解析该模型，创建请求会失败',
-  subagentOverrideCatalogFailed: '部分模型无法加载，已保留你的选择' }
+  subagentModelSelectionOff: '关闭后，子智能体使用配置的默认模型或继承父 Agent 的模型。',
+}
 
 /**
  * The form frame's copy, read from this page's dictionary.
@@ -171,6 +139,9 @@ export const ja = {
   'subagentDepthInvalid': '0以上の整数を入力してください。',
   'subagentCapacityInvalid': '1以上の整数を入力してください。',
   'subagentModelSelectionTitle': 'モデル選択',
+  'subagentDefaultModel': 'サブエージェントのデフォルトモデル',
+  'subagentDefaultModelInherit': '親エージェントと同じ',
+  'subagentDefaultModelHint': 'エージェントがモデルを指定せずにサブエージェントを開始するときに使用されます。独自のモデルが設定された委任ツールは、そのモデルを使い続けます。',
   'subagentModelSelectionToggle': 'エージェントによるサブエージェントのモデル選択を許可',
   'subagentModelSelectionChoose': '有効にすると、エージェントは以下の許可されたモデルからサブエージェントごとにプロバイダー、モデル、推論強度を選択できます。変更はすべてのセッションに直ちに適用されます。',
   'subagentModelSelectionAllowed': 'エージェントが選択可能なモデル',
@@ -184,23 +155,6 @@ export const ja = {
   'subagentModelSelectionRequired': '保存する前に少なくとも1つのモデルを選択してください。',
   'subagentModelSelectionConflict': '設定が別の場所で変更されました。下書きを破棄して再試行してください。',
   'subagentModelSelectionOff': 'サブエージェントは設定済みのデフォルトを使用するか、親エージェントのモデルを継承します。保存済みのモデル選択は保持されます。',
-  'subagentOverrideGeneralModel': 'サブエージェントの上書きモデル',
-  'subagentOverrideGeneralEffort': 'サブエージェントの推論強度',
-  'subagentOverrideGeneralTitle': 'サブエージェントのモデル上書き',
-  'subagentOverrideGeneralDescription': '新規の通常サブエージェントに適用されます',
-  'subagentOverrideOff': '上書きなし',
-  'subagentOverrideSaveFailed': '保存できませんでした。もう一度お試しください。',
-  'subagentOverrideTitle': '強制モデル',
-  'subagentOverrideToggle': '新規サブエージェントにモデルを強制する',
-  'subagentOverrideScope': '既存セッションから作成されるものを含め、新規サブエージェントでエージェントの選択を上書きします。AgentTeams のメンバーは独自の設定を保持します。既存のサブエージェントは保存済みのモデルを保持します。この上書きを適用できないバックエンドは新規リクエストを拒否します。',
-  'subagentOverrideProvider': 'プロバイダー',
-  'subagentOverrideModel': 'モデル',
-  'subagentOverrideEffort': '推論強度',
-  'subagentOverrideChoose': '選択…',
-  'subagentOverrideDefaultEffort': 'モデルのデフォルト',
-  'subagentOverrideRequired': '保存する前にプロバイダーとモデルを選択してください。',
-  'subagentOverrideUnavailable': 'この保存済みモデルは現在のディレクトリで公開されていません。選択は保持されますが、プロバイダーが解決できない場合、作成は失敗します。',
-  'subagentOverrideCatalogFailed': '一部のモデルを読み込めませんでした。選択は保持されます。',
 } satisfies Record<keyof typeof en, string>
 
 /** Spanish dictionary, checked against the English keys. */
@@ -227,6 +181,9 @@ export const es = {
   subagentDepthInvalid: 'Introduzca un número entero de 0 o más.',
   subagentCapacityInvalid: 'Introduzca un número entero de 1 o más.',
   subagentModelSelectionTitle: 'Selección de modelo',
+  subagentDefaultModel: 'Modelo predeterminado de Subagente',
+  subagentDefaultModelInherit: 'Igual que el agente principal',
+  subagentDefaultModelHint: 'Se usa cuando un agente inicia un Subagente sin elegir un modelo. Una herramienta de delegación con su propio modelo configurado conserva ese modelo.',
   subagentModelSelectionToggle: 'Permitir a los agentes elegir modelos para Subagentes',
   subagentModelSelectionChoose: 'Cuando está habilitado, los agentes pueden elegir un proveedor, modelo y esfuerzo de razonamiento para cada subagente entre los modelos autorizados a continuación. Los cambios se aplican de inmediato a todas las sesiones.',
   subagentModelSelectionAllowed: 'Los agentes modelos pueden elegir',
@@ -240,23 +197,6 @@ export const es = {
   subagentModelSelectionRequired: 'Seleccione al menos un modelo antes de guardar.',
   subagentModelSelectionConflict: 'La configuración cambió en otros lugares. Descarta tu borrador y vuelve a intentarlo.',
   subagentModelSelectionOff: 'Los subagentes utilizan valores predeterminados configurados o heredan el modelo del agente principal. Las opciones de modelo guardadas se conservan.',
-  subagentOverrideGeneralModel: 'Modelo de anulación del subagente',
-  subagentOverrideGeneralEffort: 'Esfuerzo de razonamiento del subagente',
-  subagentOverrideGeneralTitle: 'Anulación de modelo del subagente',
-  subagentOverrideGeneralDescription: 'Se aplica a los subagentes ordinarios nuevos',
-  subagentOverrideOff: 'Sin anulación',
-  subagentOverrideSaveFailed: 'No se pudo guardar. Inténtelo de nuevo.',
-  subagentOverrideTitle: 'Modelo forzado',
-  subagentOverrideToggle: 'Forzar un modelo para los subagentes nuevos',
-  subagentOverrideScope: 'Anula las elecciones del agente para los subagentes nuevos, incluidos los creados desde sesiones existentes. Los miembros de AgentTeams conservan su propia configuración. Los subagentes existentes conservan sus modelos guardados. Los backends que no pueden aplicar esta anulación rechazan las nuevas solicitudes.',
-  subagentOverrideProvider: 'Proveedor',
-  subagentOverrideModel: 'Modelo',
-  subagentOverrideEffort: 'Esfuerzo de razonamiento',
-  subagentOverrideChoose: 'Seleccionar…',
-  subagentOverrideDefaultEffort: 'Valor predeterminado del modelo',
-  subagentOverrideRequired: 'Seleccione un proveedor y un modelo antes de guardar.',
-  subagentOverrideUnavailable: 'El directorio actual no anuncia este modelo guardado. La selección se conserva; la creación falla si el proveedor no puede resolverlo.',
-  subagentOverrideCatalogFailed: 'No se pudieron cargar algunos modelos. La selección se conserva.',
 } satisfies Record<keyof typeof en, string>
 
 /** French dictionary, checked against the English keys. */
@@ -283,6 +223,9 @@ export const fr = {
   subagentDepthInvalid: 'Entrez un nombre entier de 0 ou plus.',
   subagentCapacityInvalid: 'Entrez un nombre entier de 1 ou plus.',
   subagentModelSelectionTitle: 'Sélection du modèle',
+  subagentDefaultModel: 'Modèle par défaut des sous-agents',
+  subagentDefaultModelInherit: "Identique à l'agent parent",
+  subagentDefaultModelHint: "Utilisé lorsqu'un agent démarre un sous-agent sans choisir de modèle. Un outil de délégation doté de son propre modèle configuré conserve ce modèle.",
   subagentModelSelectionToggle: 'Autoriser les agents à choisir des modèles pour les sous-agents',
   subagentModelSelectionChoose: "Lorsque cette option est activée, les agents peuvent choisir un fournisseur, un modèle et un effort de raisonnement pour chaque sous-agent parmi les modèles autorisés ci-dessous. Les modifications s'appliquent immédiatement à toutes les sessions.",
   subagentModelSelectionAllowed: 'Les agents modèles peuvent choisir',
@@ -296,23 +239,6 @@ export const fr = {
   subagentModelSelectionRequired: 'Sélectionnez au moins un modèle avant de sauvegarder.',
   subagentModelSelectionConflict: 'Paramètres modifiés ailleurs. Supprimez votre brouillon et réessayez.',
   subagentModelSelectionOff: "Les sous-agents utilisent les valeurs par défaut configurées ou héritent du modèle de l'agent parent. Les choix de modèles enregistrés sont conservés.",
-  subagentOverrideGeneralModel: 'Modèle forcé du sous-agent',
-  subagentOverrideGeneralEffort: 'Effort de raisonnement du sous-agent',
-  subagentOverrideGeneralTitle: 'Forçage du modèle du sous-agent',
-  subagentOverrideGeneralDescription: 'S’applique aux nouveaux sous-agents ordinaires',
-  subagentOverrideOff: 'Aucun forçage',
-  subagentOverrideSaveFailed: 'Échec de l’enregistrement. Veuillez réessayer.',
-  subagentOverrideTitle: 'Modèle forcé',
-  subagentOverrideToggle: 'Forcer un modèle pour les nouveaux sous-agents',
-  subagentOverrideScope: 'Remplace les choix de l’agent pour les nouveaux sous-agents, y compris ceux créés depuis des sessions existantes. Les membres AgentTeams conservent leurs propres réglages. Les sous-agents existants conservent leurs modèles enregistrés. Les backends qui ne peuvent pas appliquer ce forçage refusent les nouvelles demandes.',
-  subagentOverrideProvider: 'Fournisseur',
-  subagentOverrideModel: 'Modèle',
-  subagentOverrideEffort: 'Effort de raisonnement',
-  subagentOverrideChoose: 'Sélectionner…',
-  subagentOverrideDefaultEffort: 'Valeur par défaut du modèle',
-  subagentOverrideRequired: 'Sélectionnez un fournisseur et un modèle avant d’enregistrer.',
-  subagentOverrideUnavailable: 'Ce modèle enregistré n’est pas annoncé par le répertoire actuel. La sélection est conservée ; la création échoue si le fournisseur ne peut pas le résoudre.',
-  subagentOverrideCatalogFailed: 'Certains modèles n’ont pas pu être chargés. La sélection est conservée.',
 } satisfies Record<keyof typeof en, string>
 
 /** German dictionary, checked against the English keys. */
@@ -339,6 +265,9 @@ export const de = {
   subagentDepthInvalid: 'Geben Sie eine ganze Zahl von 0 oder mehr ein.',
   subagentCapacityInvalid: 'Geben Sie eine ganze Zahl von 1 oder mehr ein.',
   subagentModelSelectionTitle: 'Modellauswahl',
+  subagentDefaultModel: 'Standardmodell für Subagenten',
+  subagentDefaultModelInherit: 'Wie der übergeordnete Agent',
+  subagentDefaultModelHint: 'Wird verwendet, wenn ein Agent einen Subagenten startet, ohne ein Modell auszuwählen. Ein Delegationswerkzeug mit eigenem konfiguriertem Modell behält dieses Modell.',
   subagentModelSelectionToggle: 'Erlauben Sie Agenten, Modelle für Subagenten auszuwählen',
   subagentModelSelectionChoose: 'Wenn diese Option aktiviert ist, können Agenten aus den unten aufgeführten autorisierten Modellen einen Anbieter, ein Modell und einen Argumentationsaufwand für jeden Subagenten auswählen. Änderungen gelten sofort für alle Sitzungen.',
   subagentModelSelectionAllowed: 'Modelagenten können wählen',
@@ -352,23 +281,6 @@ export const de = {
   subagentModelSelectionRequired: 'Wählen Sie vor dem Speichern mindestens ein Modell aus.',
   subagentModelSelectionConflict: 'Einstellungen wurden an anderer Stelle geändert. Verwerfen Sie Ihren Entwurf und versuchen Sie es erneut.',
   subagentModelSelectionOff: 'Subagenten verwenden konfigurierte Standardwerte oder erben das Modell des übergeordneten Agenten. Gespeicherte Modellauswahlen bleiben erhalten.',
-  subagentOverrideGeneralModel: 'Überschreibungsmodell des Subagenten',
-  subagentOverrideGeneralEffort: 'Denkaufwand des Subagenten',
-  subagentOverrideGeneralTitle: 'Modellüberschreibung des Subagenten',
-  subagentOverrideGeneralDescription: 'Gilt für neue gewöhnliche Subagenten',
-  subagentOverrideOff: 'Keine Überschreibung',
-  subagentOverrideSaveFailed: 'Speichern fehlgeschlagen. Bitte erneut versuchen.',
-  subagentOverrideTitle: 'Erzwungenes Modell',
-  subagentOverrideToggle: 'Modell für neue Subagenten erzwingen',
-  subagentOverrideScope: 'Überschreibt die Auswahl des Agenten für neue Subagenten, auch für solche, die aus bestehenden Sitzungen erstellt werden. AgentTeams-Mitglieder behalten ihre eigenen Einstellungen. Bestehende Subagenten behalten ihre gespeicherten Modelle. Backends, die diese Überschreibung nicht anwenden können, lehnen neue Anfragen ab.',
-  subagentOverrideProvider: 'Anbieter',
-  subagentOverrideModel: 'Modell',
-  subagentOverrideEffort: 'Denkaufwand',
-  subagentOverrideChoose: 'Auswählen…',
-  subagentOverrideDefaultEffort: 'Modellstandard',
-  subagentOverrideRequired: 'Wählen Sie vor dem Speichern einen Anbieter und ein Modell.',
-  subagentOverrideUnavailable: 'Dieses gespeicherte Modell wird vom aktuellen Verzeichnis nicht angeboten. Die Auswahl bleibt erhalten; die Erstellung schlägt fehl, wenn der Anbieter es nicht auflösen kann.',
-  subagentOverrideCatalogFailed: 'Einige Modelle konnten nicht geladen werden. Ihre Auswahl bleibt erhalten.',
 } satisfies Record<keyof typeof en, string>
 
 /** Russian dictionary, checked against the English keys. */
@@ -395,6 +307,9 @@ export const ru = {
   subagentDepthInvalid: 'Введите целое число от 0 или более.',
   subagentCapacityInvalid: 'Введите целое число от 1 или более.',
   subagentModelSelectionTitle: 'Выбор модели',
+  subagentDefaultModel: 'Модель субагента по умолчанию',
+  subagentDefaultModelInherit: 'Как у родительского агента',
+  subagentDefaultModelHint: 'Используется, когда агент запускает субагента, не выбрав модель. Инструмент делегирования с собственной настроенной моделью сохраняет эту модель.',
   subagentModelSelectionToggle: 'Разрешить агентам выбирать модели для субагентов',
   subagentModelSelectionChoose: 'Если этот параметр включен, агенты могут выбирать поставщика, модель и усилия по обоснованию для каждого субагента из авторизованных моделей, указанных ниже. Изменения сразу применяются ко всем сеансам.',
   subagentModelSelectionAllowed: 'Модели агенты могут выбирать',
@@ -408,23 +323,6 @@ export const ru = {
   subagentModelSelectionRequired: 'Прежде чем сохранить, выберите хотя бы одну модель.',
   subagentModelSelectionConflict: 'Настройки изменены в другом месте. Отмените черновик и повторите попытку.',
   subagentModelSelectionOff: 'Субагенты используют настроенные значения по умолчанию или наследуют модель родительского агента. Сохраненные варианты моделей сохраняются.',
-  subagentOverrideGeneralModel: 'Переопределённая модель субагента',
-  subagentOverrideGeneralEffort: 'Усилие рассуждения субагента',
-  subagentOverrideGeneralTitle: 'Переопределение модели субагента',
-  subagentOverrideGeneralDescription: 'Действует для новых обычных субагентов',
-  subagentOverrideOff: 'Без переопределения',
-  subagentOverrideSaveFailed: 'Не удалось сохранить. Повторите попытку.',
-  subagentOverrideTitle: 'Принудительная модель',
-  subagentOverrideToggle: 'Принудительно задать модель для новых субагентов',
-  subagentOverrideScope: 'Переопределяет выбор агента для новых субагентов, включая созданных из существующих сессий. Участники AgentTeams сохраняют собственные настройки. Существующие субагенты сохраняют свои модели. Бэкенды, не поддерживающие это переопределение, отклоняют новые запросы.',
-  subagentOverrideProvider: 'Провайдер',
-  subagentOverrideModel: 'Модель',
-  subagentOverrideEffort: 'Усилие рассуждения',
-  subagentOverrideChoose: 'Выбрать…',
-  subagentOverrideDefaultEffort: 'По умолчанию для модели',
-  subagentOverrideRequired: 'Выберите провайдера и модель перед сохранением.',
-  subagentOverrideUnavailable: 'Текущий каталог не объявляет эту сохранённую модель. Выбор сохраняется; создание завершится ошибкой, если провайдер не сможет её разрешить.',
-  subagentOverrideCatalogFailed: 'Некоторые модели не удалось загрузить. Ваш выбор сохранён.',
 } satisfies Record<keyof typeof en, string>
 
 /** Portuguese dictionary, checked against the English keys. */
@@ -451,6 +349,9 @@ export const pt = {
   subagentDepthInvalid: 'Insira um número inteiro de 0 ou mais.',
   subagentCapacityInvalid: 'Insira um número inteiro de 1 ou mais.',
   subagentModelSelectionTitle: 'Seleção de modelo',
+  subagentDefaultModel: 'Modelo padrão de subagente',
+  subagentDefaultModelInherit: 'Igual ao agente pai',
+  subagentDefaultModelHint: 'Usado quando um agente inicia um subagente sem escolher um modelo. Uma ferramenta de delegação com seu próprio modelo configurado mantém esse modelo.',
   subagentModelSelectionToggle: 'Permitir que os agentes escolham modelos para subagentes',
   subagentModelSelectionChoose: 'Quando ativado, os agentes podem escolher um provedor, um modelo e um esforço de raciocínio para cada subagente dentre os modelos autorizados abaixo. As alterações se aplicam imediatamente a todas as sessões.',
   subagentModelSelectionAllowed: 'Os agentes de modelos podem escolher',
@@ -464,21 +365,4 @@ export const pt = {
   subagentModelSelectionRequired: 'Selecione pelo menos um modelo antes de salvar.',
   subagentModelSelectionConflict: 'Configurações alteradas em outro lugar. Descarte seu rascunho e tente novamente.',
   subagentModelSelectionOff: 'Os subagentes usam padrões configurados ou herdam o modelo do agente pai. As opções de modelo salvas são mantidas.',
-  subagentOverrideGeneralModel: 'Modelo de substituição do subagente',
-  subagentOverrideGeneralEffort: 'Esforço de raciocínio do subagente',
-  subagentOverrideGeneralTitle: 'Substituição de modelo do subagente',
-  subagentOverrideGeneralDescription: 'Aplica-se a novos subagentes comuns',
-  subagentOverrideOff: 'Sem substituição',
-  subagentOverrideSaveFailed: 'Não foi possível salvar. Tente novamente.',
-  subagentOverrideTitle: 'Modelo forçado',
-  subagentOverrideToggle: 'Forçar um modelo para novos subagentes',
-  subagentOverrideScope: 'Substitui as escolhas do agente para novos subagentes, incluindo os criados a partir de sessões existentes. Membros do AgentTeams mantêm as próprias configurações. Subagentes existentes mantêm seus modelos salvos. Backends que não podem aplicar esta substituição rejeitam novas solicitações.',
-  subagentOverrideProvider: 'Provedor',
-  subagentOverrideModel: 'Modelo',
-  subagentOverrideEffort: 'Esforço de raciocínio',
-  subagentOverrideChoose: 'Selecionar…',
-  subagentOverrideDefaultEffort: 'Padrão do modelo',
-  subagentOverrideRequired: 'Selecione um provedor e um modelo antes de salvar.',
-  subagentOverrideUnavailable: 'Este modelo salvo não é anunciado pelo diretório atual. A seleção é mantida; a criação falha se o provedor não conseguir resolvê-lo.',
-  subagentOverrideCatalogFailed: 'Alguns modelos não puderam ser carregados. Sua seleção foi mantida.',
 } satisfies Record<keyof typeof en, string>

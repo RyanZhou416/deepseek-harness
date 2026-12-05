@@ -28,26 +28,16 @@ function hasIntrinsicConstructor(prototype: object, name: 'Array' | 'Object'): b
   }
 }
 
-/** Whether a candidate is one realm's intrinsic `Object.prototype`. */
+/** Whether a candidate is this or another realm's intrinsic `Object.prototype`. */
 function isIntrinsicObjectPrototype(value: object): boolean {
-  return Object.getPrototypeOf(value) === null && hasIntrinsicConstructor(value, 'Object')
+  return value === Object.prototype
+    || Object.getPrototypeOf(value) === null && hasIntrinsicConstructor(value, 'Object')
 }
-
-/**
- * This realm's intrinsic prototypes, captured at module load. Values built here
- * (parsed JSON, object literals) reach them directly, so the walk accepts them
- * without re-reading their `constructor` and source text on every container;
- * prototypes from other realms still take the full intrinsic check.
- */
-const OWN_OBJECT_PROTOTYPE: object = Object.prototype
-const OWN_ARRAY_PROTOTYPE: object = Array.prototype
-const OWN_PROTOTYPES_INTRINSIC = hasIntrinsicConstructor(OWN_OBJECT_PROTOTYPE, 'Object')
-  && hasIntrinsicConstructor(OWN_ARRAY_PROTOTYPE, 'Array')
 
 /** Whether an array uses one realm's intrinsic `Array.prototype`, not a subclass or forged prototype. */
 function hasPlainArrayPrototype(value: unknown[]): boolean {
   const prototype: unknown = Object.getPrototypeOf(value)
-  if (prototype === OWN_ARRAY_PROTOTYPE && OWN_PROTOTYPES_INTRINSIC) return true
+  if (prototype === Array.prototype) return true
   if (!Array.isArray(prototype) || !hasIntrinsicConstructor(prototype, 'Array')) return false
   const objectPrototype: unknown = Object.getPrototypeOf(prototype)
   return typeof objectPrototype === 'object'
@@ -58,9 +48,22 @@ function hasPlainArrayPrototype(value: unknown[]): boolean {
 /** Whether an object is a plain or null-prototype record from any JavaScript realm. */
 function hasPlainObjectPrototype(value: object): boolean {
   const prototype: unknown = Object.getPrototypeOf(value)
-  if (prototype === OWN_OBJECT_PROTOTYPE && OWN_PROTOTYPES_INTRINSIC) return true
   return prototype === null
     || typeof prototype === 'object' && isIntrinsicObjectPrototype(prototype)
+}
+
+/**
+ * Test whether a value is a plain array or record from any JavaScript realm, such as an iframe:
+ * an array whose prototype is a realm's intrinsic `Array.prototype`, which inherits that realm's
+ * `Object.prototype`, or a non-array object whose prototype is `null` or a realm's intrinsic
+ * `Object.prototype`. Class instances, built-in objects, and objects that inherit any other
+ * prototype, which could supply `toJSON`, fail. Elements and property values are not inspected.
+ * @param value - candidate value from any realm.
+ * @returns whether the value is a plain array or a plain or null-prototype record.
+ */
+export function hasPlainPrototype(value: unknown): value is unknown[] | Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) return false
+  return Array.isArray(value) ? hasPlainArrayPrototype(value) : hasPlainObjectPrototype(value)
 }
 
 /** Return every JSON-visible object key, or reject own data JSON would discard. */

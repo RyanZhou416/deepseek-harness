@@ -47,7 +47,7 @@ Choose it when a composition runs the agent loop and wants durable request recov
 - name: '@deepseek-ai/dsh-llm-retry'
 ```
 
-Omission of `retryPolicy` uses normal mode: five retries for `EMPTY_RESPONSE`, `RATE_LIMIT`, `SERVER`, `TIMEOUT`, and `TRANSPORT`, with bounded exponential backoff from 500 ms to 10 seconds and 10 percent jitter. `maxDelayMs` bounds that backoff alone; a provider-disclosed wait is bounded by `providerWaitMaxMs`, which resolves to `maxDelayMs` when the policy omits it. A route that sits out a long rate-limit window sets both, and a route that backs off seconds apart leaves its disclosed-wait ceiling where it is. Normal mode can change its finite budget, eligible codes, and backoff; always mode asks downstream recovery first, then retries every model-request failure without an attempt limit, stopping only on success, cancellation, or plugin disposal.
+Omission of `retryPolicy` uses normal mode: five retries for `EMPTY_RESPONSE`, `INVALID_TOOL_ARGUMENTS`, `RATE_LIMIT`, `SERVER`, `TIMEOUT`, and `TRANSPORT`, with bounded exponential backoff from 500 ms to 10 seconds and 10 percent jitter. `maxDelayMs` bounds that backoff alone; a provider-disclosed wait is bounded by `providerWaitMaxMs`, which resolves to `maxDelayMs` when the policy omits it. A route that sits out a long rate-limit window sets both, and a route that backs off seconds apart leaves its disclosed-wait ceiling where it is. Normal mode can change its finite budget, eligible codes, and backoff; always mode asks downstream recovery first, then retries every model-request failure without an attempt limit, stopping only on success, cancellation, or plugin disposal.
 
 ### What you can observe
 

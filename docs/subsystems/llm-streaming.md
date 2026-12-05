@@ -35,8 +35,6 @@ The block interfaces (full fields in source): `TextBlock` (`text`), `ReasoningBl
 
 Image access belongs to request serialization rather than the durable attachment or deterministic request-image version. `resolveImageAttachmentAccess()` combines the attachment provider's optional host object path with a mapping supplied by the consumer for the current tool execution filesystem. The result is available only for that request and does not participate in `variantId`.
 
-`prepareRequestImages(messages, attachments, target, signal)` prepares a request-local map of image variants. Its `RequestImageTargetResolver` receives the immutable attachment and the total retained occurrence count, including tool results and duplicates. Each unique attachment is transformed once; offloaded occurrences are excluded before storage reads. Provider adapters own model and endpoint limits; the attachment provider owns deterministic variant caching.
-
 Source: [`packages/llm/llm/src/content.ts`](../../packages/llm/llm/src/content.ts)
 
 ```ts type-equiv
@@ -79,13 +77,6 @@ type Message = MessageRoleMap[keyof MessageRoleMap]
 Where a message came from is itself a merge-extensible sum type:
 
 ```ts type-equiv
-/** Human input origin; runtime owners extend this interface with durable admission metadata. */
-interface UserMessageSource {
-  readonly kind: 'user'
-}
-```
-
-```ts type-equiv
 /**
  * Where a message (or injected content) came from, in the harness's own
  * vocabulary. Merge-extensible sum type — each producer declares its own
@@ -94,7 +85,7 @@ interface UserMessageSource {
  * producer's kind, and consumers fall through unknown kinds.
  */
 interface MessageSourceMap {
-  user: UserMessageSource
+  user: { kind: 'user' }
   model: ModelMessageSource
   tool: ToolMessageSource
   'system-prompt': SystemPromptMessageSource
@@ -240,7 +231,7 @@ Process-local `agent/assistant-stream` frames carry live presentation. Durable r
 
 ## `LlmFailure`
 
-Every thrown or in-band final-adapter failure normalizes to one serializable provider-neutral payload. `providerRetryAfterMs` is a validated positive delay requested by the provider, not a retry decision; `ProviderRequestId` is an opaque branded string for diagnostics. `retryDisposition: 'forbid'` is the one hard-stop decision a failure can carry: the agent loop then never offers the failure to `agent/request-error` and refuses any retry action, and `dsh-llm-retry` schedules no wait, so `always` mode and listener registration order cannot dispatch a second request. `LlmRuntime.failureRecoveryVersion` is the Host build's declared version of that complete contract — normalization, durable retention, recovery scheduling, and the resend gate; it is absent on a build that does not implement it, and a caller wiring its own loop must enforce the disposition itself.
+Every thrown or in-band final-adapter failure normalizes to one serializable provider-neutral payload. `providerRetryAfterMs` is a validated positive delay requested by the provider, not a retry decision; `ProviderRequestId` is an opaque branded string for diagnostics.
 
 ```ts type-equiv
 /** Serializable provider or transport failure facts; policy decides whether they are retryable. */
@@ -262,24 +253,8 @@ interface LlmFailure {
    * selected occurrences in an `image/offload` event and retries the step.
    */
   readonly offloadImages?: number
-  /**
-   * `'forbid'` when the producer of this failure forbids every automatic
-   * resend of the logical request that produced it — no recovery listener may
-   * cause a second provider request, whatever the provider's retry policy is
-   * configured to do. Absent means the failure carries no such decision and
-   * ordinary policy decides.
-   *
-   * The agent loop treats such a failure as terminal without offering it to
-   * `agent/request-error`, and `dsh-llm-retry` schedules no wait for it, so no
-   * listener's action and no registration order can dispatch a second request.
-   * Provider-specific refusal classification stays with the adapter that sets
-   * it; this field carries only the provider-neutral disposition.
-   */
-  readonly retryDisposition?: 'forbid'
 }
 ```
-
-For a pool-backed adapter, the pool owns the final display text. `LlmFailure.message` is exactly the pool's `error.message` (after display safety); the adapter must not append a sub-cause token or detail, maintain a reason display table, or synthesize an `unparsed_*` marker when an envelope lacks one. A pool's structured `reason`/`detail` fields are diagnostics at the pool boundary; they do not become part of this failure contract. Without a parseable envelope, the adapter keeps the original failure text. Unknown pool codes keep the pool message and are classified only from the catalog or the envelope's retry facts.
 
 ## Request-image pricing
 
@@ -709,17 +684,6 @@ interface GenerateOptions<Purpose extends string = LlmRequestPurpose> {
    * system slot ahead of `messages`. Loop-built requests leave it undefined.
    */
   system?: string
-  /**
-   * The rendered system prompt as its assembled sections, when the loop built the prompt
-   * from an assembly. Joining the texts with blank lines in this order reproduces the
-   * prompt exactly.
-   *
-   * Present so an adapter can group the text differently: text whose contributing section
-   * declared itself stable across assemblies of this build may be placed ahead of
-   * session-specific text, which lets more of a request be a shareable cache prefix. An
-   * adapter that does not regroup sends the sections in this order, unchanged.
-   */
-  systemSections?: readonly SystemPromptSection[]
   /** Tool schemas (adapters map to the provider's `tools` field). */
   tools?: ToolSchema[]
   /** Session-folded tool history used for route projection; omission sends complete declarations without tool updates. */
@@ -739,40 +703,11 @@ interface GenerateOptions<Purpose extends string = LlmRequestPurpose> {
    */
   sessionId?: Branded<'SessionId'>
   /**
-   * The owning session's display name stamped by the loop for local routing
-   * surfaces that show a conversation by name. It is never conversation
-   * content and never reaches a model: an adapter may map it to model-hidden
-   * transport metadata. Unset while the session has no name.
-   */
-  sessionName?: string
-  /**
-   * Explicit provider-neutral class of this model call, for routes that
-   * distinguish the first-party caller's request families. The conversation
-   * owner stamps `main` or `subagent` from the session's delegation state;
-   * helper producers stamp `compaction` or `auxiliary` here, or leave it to
-   * {@link purpose}. An adapter reads it only to select a wire form: it is
-   * model-hidden and never serialized into a provider body or log, though a
-   * route adapter may map it to model-hidden transport metadata such as an
-   * `x-cc-request-class` header. A route that does not classify requests ignores
-   * it. Absent leaves the class to {@link purpose} and then to the adapter's
-   * conservative fallback.
-   */
-  requestClass?: 'main' | 'compaction' | 'auxiliary' | 'subagent'
-  /**
    * Provider-neutral classification for an auxiliary model call. Adapters may
    * map the purpose to model-hidden transport metadata. Ordinary conversation
    * requests leave it unset.
    */
   purpose?: Purpose
-  /**
-   * Opaque nonce identifying one deliberate attempt of this request, stamped by
-   * the loop when it retries after a recoverable failure. It is model-hidden
-   * transport metadata: an adapter may map it to per-attempt request identity,
-   * so a reused request id cannot make a retried attempt look like a replay.
-   * Within one attempt the value is fixed, so repeated dispatches of the same
-   * request keep one identity; each retry carries a different value.
-   */
-  attemptNonce?: string
 }
 ```
 
@@ -935,11 +870,17 @@ interface LlmCallConfigAdapterDefaults {
 
 `ctx.deepseekLlmApiExtensions` is the provider-specific registry for additive top-level fields on `deepseek-official` requests. Contributor plugins use `register(field, provider)` to claim one field; the adapter calls `prepare(request)` after serializing its base body and merges the returned fields before HTTP. The prepared `accept()` transaction runs after 2xx, so a contributor can commit delivery state without treating a transport or provider rejection as acceptance. A contributor whose preparation throws is logged and omitted from that request, and an acceptance failure is logged without failing the request; a base-field collision uses `REQUEST_EXTENSION` and fails the model request. A merged body that fails to serialize is sent without extension fields; acceptance is skipped and the provider plugin logs the omitted field names.
 
+Contributor plugins also use `registerHeader(name, provider)` to claim one `x-deepseek-harness-` request header; the adapter adds the values `headers(request)` returns for each model request. The shipped composition registers the subagent attribution headers through [`session-log-deepseek`](../../packages/session/session-log-deepseek/README.md#subagent-headers).
+
 The [wire reference](../deepseek-llm-api-wire-extensions.md) defines the exact request headers, extension transaction, field versions, and receiver obligations. The shipped composition registers [`dsh_session_log`](../../packages/session/session-log-deepseek/README.md) as a lossless incremental canonical-log suffix and [`dsh_plugin_packages`](../../packages/llm/plugin-package-inventory-deepseek/README.md) as the complete active Loader-backed package set. These fields remain outside model messages and are absent from the pi-ai adapter path.
 
 ## Pi-ai request headers
 
 `PiAiRequestHeaderContext` contains the prepared call's provider, model, resolved model `baseURL`, and optional Session id and auxiliary purpose. It is immutable, contains no messages or authentication fields, and accompanies a request-owned `Headers` object in the synchronous `llm-pi-ai/request-headers` waterfall. The [adapter's request-header documentation](../../packages/llm/llm-pi-ai/README.md#request-headers) defines contribution ownership, attribution precedence, and failure behavior. This extension point is specific to pi-ai inference requests.
+
+## Pi-ai provider rows
+
+The `llm-pi-ai` adapter row configures its routes in its `providers` dict. A composition layer that adds a route without restating that dict writes a Loader row of `@deepseek-ai/dsh-llm-pi-ai/provider`. The row registers its route key and its `PiAiProviderProfile` with the adapter row through `ctx.piAiProviders.register`, and receives a `PiAiProviderRegistration`: calling it withdraws the route, and `replace` applies a changed profile in place. Of the declarations that name one route, the one that comes last in the composed entry list is in effect, and the dict takes the position of the adapter's row. The [adapter README](../../packages/llm/llm-pi-ai/README.md#add-a-route-from-another-composition-layer) describes the row's config and what it means for a deployment's home patch.
 
 ## Service and provider contracts
 
@@ -1056,93 +997,6 @@ declare abstract class LlmAdapter {
 
 `ContentBlockType` (the key set the `index`-correlated blocks carry) derives from [`ContentBlockMap`](#content-blocks-and-messages) above.
 
-## Prepared-request recording
-
-`ctx.llmRequestRecord` publishes what one model route has assembled and is about to send. The route calls `recordPreparedRequest()` before sending its Messages request; the service appends one `llm/request-record` event to the owning session's log and waits for that log to reach durable storage. Earlier file preparation is outside this recording barrier. A record states what was emitted, never an outcome: a failed, rejected or timed-out durability wait still leaves the record in the log and forbids the send. The [package README](../../packages/llm/llm-request-record/README.md) owns the bounded wait, the provider and the event's confidentiality; the generated [persistence catalog](../persistence-catalog.md) owns the complete event payload, the `LlmRequestRecordPurpose` classification included.
-
-### `LlmRequestRecordContext`
-
-The session argument of `recordPreparedRequest()`: the log that receives the record.
-
-```ts type-equiv
-/** The session whose log receives one prepared-request record. */
-interface LlmRequestRecordContext {
-  /** Live session that owns the request being recorded. */
-  readonly sessionId: SessionId
-}
-```
-
-### `LlmRequestRecordPayload`
-
-The observation argument of `recordPreparedRequest()`.
-
-```ts type-equiv
-/**
- * What a producer observed, which the recording service completes into
- * {@link LlmRequestRecordData}.
- *
- * The version, the phase and the system digest are deliberately not caller
- * input: the service derives them, so every record of one build states the same
- * schema and the digest always describes exactly
- * {@link LlmRequestRecordData.systemBlocks}.
- */
-interface LlmRequestRecordPayload {
-  /** Producer discriminant of the route that built the request. */
-  readonly provider: 'claude'
-  /** Model id the request names. */
-  readonly model: string
-  /** Closed request classification. */
-  readonly purpose: LlmRequestRecordPurpose
-  /** The emitted system text, one entry per system block, in wire order. */
-  readonly systemBlocks: readonly string[]
-  /** The pinned wire library that built the recorded body, as `name@version`. */
-  readonly wireLibrary: string
-  /** The compatibility profile the builder reported for the recorded body. */
-  readonly profile: string
-}
-```
-
-### `LlmRequestRecordOutcome`
-
-What `recordPreparedRequest()` resolves to.
-
-```ts type-equiv
-/**
- * What one recording attempt produced.
- *
- * `ok: true` carries the recorded event's own sequence number — the only
- * identity a prepared record has. `ok: false` forbids the send: no durable
- * record carries the request, and the caller's retry disposition is `forbid`.
- *
- * The union is the capability's whole failure vocabulary, so a caller routes on
- * one set of codes. `REQUEST_RECORD_UNAVAILABLE` is what this service reports;
- * `CLAUDE_REQUEST_RECORD_CONTEXT_REQUIRED` is reported by a producer that
- * reaches the seam with no session at all, before there is a service call to
- * make, and it is declared here so that both sides name the same code.
- */
-type LlmRequestRecordOutcome =
-  | { readonly ok: true; readonly preparedId: SessionSeq }
-  | { readonly ok: false; readonly code: LlmRequestRecordFailureCode }
-```
-
-### `LlmRequestRecordFailureCode`
-
-The codes an `ok: false` outcome can carry.
-
-```ts type-equiv
-/**
- * Fixed reasons a prepared record could not be published.
- *
- * Both forbid the send: the producer holds no durable record of the request it
- * was about to submit, and resending would repeat that condition. The service
- * states them as `ok: false` results; the producer's own local constants carry
- * the same literals, checked against this union at compile time.
- */
-type LlmRequestRecordFailureCode =
-  | 'REQUEST_RECORD_UNAVAILABLE'
-  | 'CLAUDE_REQUEST_RECORD_CONTEXT_REQUIRED'
-```
-
 <!-- BEGIN GENERATED cordis-surface (gen-cordis-catalog.ts) — do not edit between markers -->
 
 <a id="cordis-surface"></a>
@@ -1155,7 +1009,7 @@ Generated from source by `scripts/gen-cordis-catalog.ts` (verified fresh by `pnp
 
 ### `ctx.deepseekLlmApiExtensions` — `DeepSeekLlmApiExtensionRegistry`
 
-Registry of independently owned top-level fields for official DeepSeek requests.
+Registry of independently owned top-level fields and request headers for official DeepSeek requests.
 
 ```ts cordis-catalog
 /**
@@ -1175,6 +1029,25 @@ register<K extends keyof DeepSeekLlmApiExtensionMap>( field: K, provider: DeepSe
  * @returns detached fields and their idempotent joint acceptance transaction.
  */
 async prepare(request: DeepSeekLlmApiExtensionRequest): Promise<PreparedDeepSeekLlmApiExtensions>
+
+/**
+ * Register the sole provider of one request header for the calling fiber.
+ * The adapter reserves its user-id, session-id, and compact headers.
+ * @param name - declaration-merged lowercase `x-deepseek-harness-` header of hyphen-separated ASCII letters and digits.
+ * @param provider - synchronous request-time value computation.
+ * @returns disposer that releases the header.
+ */
+registerHeader<K extends keyof DeepSeekLlmApiHeaderMap>( name: K, provider: DeepSeekLlmApiHeaderProvider<DeepSeekLlmApiHeaderMap[K]>, ): () => Promise<void>
+
+/**
+ * Compute every currently registered header for one model request. A provider that
+ * returns `undefined` contributes nothing. A provider that throws, or returns a value
+ * other than non-empty printable ASCII without leading or trailing whitespace, is
+ * omitted from this request; the first such omission per header is logged.
+ * @param request - request identity and auxiliary purpose.
+ * @returns frozen header names and values to add to the HTTP request.
+ */
+headers(request: DeepSeekLlmApiHeaderRequest): Readonly<Record<string, string>>
 ```
 
 Source: [`packages/llm/deepseek-llm-api-extensions/src/index.ts`](../../packages/llm/deepseek-llm-api-extensions/src/index.ts)
@@ -1297,6 +1170,16 @@ fileRequestText(ref: FileAttachmentRef): string
 async listModels(provider: string): Promise<LlmModelInfo[]>
 
 /**
+ * Report whether a registered provider advertises a model in its current
+ * catalog. Catalog-driven entry points use it to accept only listed models.
+ * @param provider - provider route to inspect.
+ * @param model - provider-owned model id.
+ * @returns false when the provider is unregistered or its catalog omits the model.
+ * @throws the provider's catalog failure, unchanged.
+ */
+async isModelInCatalog(provider: string, model: string): Promise<boolean>
+
+/**
  * Resolve and validate all metadata from the adapter that owns one exact
  * route. The result is detached from adapter-owned objects; catalog
  * membership remains advisory and does not control request routing.
@@ -1351,28 +1234,24 @@ Types: [FileAttachmentRef](attachment.md) · [ImageAttachmentRef](attachment.md)
 
 Source: [`packages/llm/llm/src/index.ts`](../../packages/llm/llm/src/index.ts)
 
-<a id="ctxllmrequestrecord--llmrequestrecordservice-abstract-seam"></a>
+<a id="ctxpiaiproviders--piaiproviders"></a>
 
-### `ctx.llmRequestRecord` — `LlmRequestRecordService` (abstract seam)
+### `ctx.piAiProviders` — `PiAiProviders`
 
-Abstract recording service: the capability a model route depends on to publish a prepared request.
-
-One implementation per context; a consumer reaches it through `ctx.inject(['llmRequestRecord'], …)` (a scoped dependency) or `ctx.get`, never by appending to a session itself.
+Service through which provider rows add their routes to the pi-ai adapter.
 
 ```ts cordis-catalog
 /**
- * Append one prepared request to its session's log and wait for that log to
- * reach durable storage, bounded by the configured deadline.
- * @param context - the live session that owns the request.
- * @param payload - the producer's observation of the request it is about to submit.
- * @returns the recorded event's sequence number, or the fixed reason the
- *   producer must not send. Every condition a producer acts on arrives here as
- *   a result; this method does not reject for one.
+ * Register one provider route for the calling plugin; the registration is withdrawn with that plugin.
+ * @param provider - route key.
+ * @param profile - the route's profile. Catalog defects are kept as diagnostics on the route; any other
+ * invalid field throws.
+ * @returns the registration handle.
  */
-abstract recordPreparedRequest( context: LlmRequestRecordContext, payload: LlmRequestRecordPayload, ): Promise<LlmRequestRecordOutcome>
+register(provider: string, profile: PiAiProviderProfile): PiAiProviderRegistration
 ```
 
-Source: [`packages/llm/llm-request-record/src/index.ts`](../../packages/llm/llm-request-record/src/index.ts)
+Source: [`packages/llm/llm-pi-ai/src/registry.ts`](../../packages/llm/llm-pi-ai/src/registry.ts)
 
 <a id="llm-events"></a>
 
