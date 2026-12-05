@@ -400,7 +400,10 @@ export class Session implements SessionFace {
     })
     if (!result.ok) return result
     const binary = atob(result.value.data)
-    const data = Uint8Array.from(binary, char => char.charCodeAt(0))
+    // One pass with no per-character callback: attachment reads reach tens of
+    // megabytes and this decode runs on the main thread.
+    const data = new Uint8Array(binary.length)
+    for (let index = 0; index < binary.length; index++) data[index] = binary.charCodeAt(index)
     return { ok: true, value: { attachment: result.value.attachment, data } }
   }
 

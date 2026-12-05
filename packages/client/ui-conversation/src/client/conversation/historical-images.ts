@@ -1,10 +1,35 @@
-/** Session-scoped durable image URL cache shared by Conversation targets. */
+/** Session-scoped durable image URL cache shared by Conversation targets; transient reads retry within a bound. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { ISessions, SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { RemoteFailure } from '@deepseek-ai/dsh-api-remotes/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { bytesToBase64 } from '@deepseek-ai/dsh-util-crypto'
 import { WeakMapWithValues } from '@deepseek-ai/dsh-util-values'
+
+/** Retry delays for a transient attachment read; one initial attempt plus these. */
+const RETRY_DELAYS_MS = [300, 1200] as const
+/** Attachment reads allowed in flight from one cache: full image payloads must not stack. */
+const MAX_CONCURRENT_READS = 3
+/** Wire codes worth another attempt: a reloaded Service, or transient Host load. */
+const RETRYABLE_CODES: ReadonlySet<string> = new Set([
+  'gateway/service-unavailable',
+  'gateway/invocation-unavailable',
+  'gateway/internal',
+])
+/** `session/attachment-invalid` reasons that may be transient; the rest are permanent. */
+const RETRYABLE_REASONS: ReadonlySet<string> = new Set(['ATTACHMENT_READ_FAILED'])
+
+/** Bytes and reference of one stored image, as the Session face returns them. */
+type StoredImage = { attachment: ImageAttachmentRef; data: Uint8Array }
+
+/** One failed attachment read with the wire code and whether another attempt may succeed. */
+class ImageLoadError extends Error {
+  constructor(readonly code: string, message: string, readonly retryable: boolean) {
+    super(`${code}: ${message}`)
+    this.name = 'ImageLoadError'
+  }
+}
 
 interface ImageUrlEntry {
   readonly binding: SessionBinding
@@ -17,6 +42,8 @@ export class HistoricalImageCache {
   private readonly entries = new WeakMapWithValues<SessionBinding, Map<string, ImageUrlEntry>>()
   private readonly scopeDisposers = new WeakMapWithValues<SessionBinding, () => void>()
   private readonly urls = new Set<string>()
+  private activeReads = 0
+  private readonly readWaiters: (() => void)[] = []
   private disposed = false
 
   /**
@@ -100,34 +127,71 @@ export class HistoricalImageCache {
     return true
   }
 
-  private loadCanonical(
+  private async loadCanonical(
     key: string,
     entry: ImageUrlEntry,
     attachment: ImageAttachmentRef,
   ): Promise<string> {
-    return entry.binding.session.readAttachment(attachment)
-      .then((result) => {
-        if (!result.ok) throw new Error(`${result.error.code}: ${result.error.message}`)
-        this.assertLive(key, entry)
-        let url: string
-        if (typeof URL.createObjectURL !== 'function') {
-          url = `data:${result.value.attachment.mediaType};base64,${bytesToBase64(result.value.data)}`
-        } else {
-          const bytes = Uint8Array.from(result.value.data)
-          url = URL.createObjectURL(new Blob([bytes.buffer], { type: result.value.attachment.mediaType }))
-        }
-        this.assertLive(key, entry)
-        this.urls.add(url)
-        const previous = entry.current
-        entry.current = url
-        if (previous !== undefined && previous !== url) this.releaseUrl(previous)
-        return url
-      })
-      .catch((error: unknown) => {
-        const entries = this.entries.get(entry.binding)
-        if (entries?.get(key) === entry && entry.current === undefined) entries.delete(key)
-        throw error
-      })
+    try {
+      const stored = await this.readWithRetry(entry, attachment)
+      this.assertLive(key, entry)
+      let url: string
+      if (typeof URL.createObjectURL !== 'function') {
+        url = `data:${stored.attachment.mediaType};base64,${bytesToBase64(stored.data)}`
+      } else {
+        url = URL.createObjectURL(new Blob([stored.data.buffer as ArrayBuffer], { type: stored.attachment.mediaType }))
+      }
+      this.assertLive(key, entry)
+      this.urls.add(url)
+      const previous = entry.current
+      entry.current = url
+      if (previous !== undefined && previous !== url) this.releaseUrl(previous)
+      return url
+    } catch (error: unknown) {
+      const entries = this.entries.get(entry.binding)
+      if (entries?.get(key) === entry && entry.current === undefined) entries.delete(key)
+      throw error
+    }
+  }
+
+  /**
+   * Read one image, retrying only failures another attempt may resolve.
+   * @param entry - cache entry naming the owning Session binding.
+   * @param attachment - durable image reference.
+   * @returns the stored bytes and verified reference.
+   */
+  private async readWithRetry(entry: ImageUrlEntry, attachment: ImageAttachmentRef): Promise<StoredImage> {
+    let attempt = 0
+    for (;;) {
+      try {
+        const result = await this.withReadSlot(() => entry.binding.session.readAttachment(attachment))
+        if (result.ok) return result.value
+        throw failureOf(result.error)
+      } catch (error: unknown) {
+        const failure = error instanceof ImageLoadError ? error : transportFailure(error)
+        if (!failure.retryable || attempt >= RETRY_DELAYS_MS.length) throw failure
+        await new Promise<void>((resolve) => { setTimeout(resolve, RETRY_DELAYS_MS[attempt]) })
+        attempt += 1
+      }
+    }
+  }
+
+  /**
+   * Hold one of the bounded read slots for the duration of a read.
+   * @param read - the read to run once a slot is free.
+   * @returns the read's result.
+   */
+  private async withReadSlot<T>(read: () => Promise<T>): Promise<T> {
+    if (this.activeReads >= MAX_CONCURRENT_READS) {
+      await new Promise<void>((resolve) => { this.readWaiters.push(resolve) })
+    }
+    this.activeReads += 1
+    try {
+      return await read()
+    } finally {
+      this.activeReads -= 1
+      this.readWaiters.shift()?.()
+    }
   }
 
   private assertLive(key: string, entry: ImageUrlEntry): void {
@@ -174,6 +238,26 @@ export class HistoricalImageCache {
     for (const entries of this.entries.values) entries.clear()
     this.entries.clear()
   }
+}
+
+/** Map one wire failure to the error the Conversation image face receives. */
+function failureOf(error: RemoteFailure): ImageLoadError {
+  const reason = detailReason(error.details)
+  const retryable = RETRYABLE_CODES.has(error.code)
+    || (error.code === 'session/attachment-invalid' && reason !== undefined && RETRYABLE_REASONS.has(reason))
+  return new ImageLoadError(error.code, reason === undefined ? error.message : `${error.message} (${reason})`, retryable)
+}
+
+/** A thrown transport failure is worth retrying; the code names its class. */
+function transportFailure(error: unknown): ImageLoadError {
+  return new ImageLoadError('transport', error instanceof Error ? error.message : String(error), true)
+}
+
+/** The `details.reason` a wire failure may carry (a string, never a structured value). */
+function detailReason(details: unknown): string | undefined {
+  if (typeof details !== 'object' || details === null || Array.isArray(details)) return undefined
+  const reason = (details as Record<string, unknown>).reason
+  return typeof reason === 'string' ? reason : undefined
 }
 
 function revokeUrl(url: string): void {

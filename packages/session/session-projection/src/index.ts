@@ -247,6 +247,15 @@ export interface CheckpointExtension {
    * @returns a plain JSON value, or `undefined` to store no row.
    */
   export(session: Session): unknown
+  /**
+   * Whether one exported value is internally consistent with the Session it describes. A rejected value is not
+   * stored: the checkpoint row it would have written is exactly what a later restore would trust without a log read,
+   * so a stale or mismatched value must cost a rebuild instead of poisoning every later checkpoint.
+   * @param session - the Session being checkpointed.
+   * @param value - the value {@link export} returned.
+   * @returns true when the value may be stored; a throwing check counts as a rejection.
+   */
+  readonly validate?: (session: Session, value: unknown) => boolean
 }
 
 /** One stored {@link CheckpointExtension} value and the last event it includes. */
@@ -781,6 +790,19 @@ export class SessionProjectionRegistry extends Service {
         continue
       }
       if (value !== undefined) {
+        let valid = true
+        try {
+          valid = extension.validate?.(session, value) ?? true
+        } catch (error: unknown) {
+          this.ctx.logger.warn(`session projection: checkpoint extension "${key}" validation failed: ${String(error)}`)
+          valid = false
+        }
+        if (!valid) {
+          this.ctx.logger.warn(
+            `session projection: checkpoint extension "${key}" refused a value that disagrees with session "${session.id}"`,
+          )
+          continue
+        }
         rows[EXTENSION_ROW_PREFIX + key] = { ver: extension.version, seq: cursorBefore(session.seq), val: structuredClone(value) }
       }
     }

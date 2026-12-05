@@ -20,7 +20,7 @@ import type { CommandId } from '@deepseek-ai/dsh-commands/types'
 import { createUserMessage, errorChain } from '@deepseek-ai/dsh-llm'
 import type { Message, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { TokenMeasurement, TokenMeter } from '@deepseek-ai/dsh-token-meter'
-import { SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionSeq, type Session, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { frameSummary } from './summarizer.ts'
 import type { SummarizationInput, SummaryResult } from './summarizer.ts'
@@ -115,6 +115,22 @@ function systemHead(session: Session, headSeq: SessionSeq): SessionEvent<'system
   return head.type === 'system/message' ? head : undefined
 }
 
+/** A priced surface that disagrees with the Session surface: a stale or corrupt token-meter checkpoint. */
+export class TokenMeterSurfaceMismatch extends Error {
+  /**
+   * @param sessionId - Session whose surface disagrees.
+   * @param pricedNodes - node count the token meter measured.
+   * @param surfaceNodes - node count the Session holds.
+   */
+  constructor(readonly sessionId: SessionId, readonly pricedNodes: number, readonly surfaceNodes: number) {
+    super(
+      'compaction: token-meter surface does not match the current session surface'
+      + ` (${pricedNodes} priced nodes, ${surfaceNodes} session nodes)`,
+    )
+    this.name = 'TokenMeterSurfaceMismatch'
+  }
+}
+
 /**
  * Resolve the next range starting at the first non-system surface node while
  * retaining a priced recent tail and never splitting an assistant
@@ -136,7 +152,7 @@ export function selectCompactableRange(
   const surfaceNodes = session.surface.nodes
   if (surfaceNodes.length !== pricedNodes.length
     || surfaceNodes.some((seq, index) => seq !== pricedNodes[index]?.seq)) {
-    throw new Error('compaction: token-meter surface does not match the current session surface')
+    throw new TokenMeterSurfaceMismatch(session.id, pricedNodes.length, surfaceNodes.length)
   }
   // oxlint-disable-next-line typescript/no-non-null-assertion
   const firstIdx = systemHead(session, surfaceNodes[0]!) === undefined ? 0 : 1
@@ -163,6 +179,57 @@ export function selectCompactableRange(
   // oxlint-disable-next-line typescript/no-non-null-assertion
   const cutoff = surfaceNodes[keepFromIdx - 1]!
   return { start: first, end: cutoff }
+}
+
+/** One range selection and the measurement that produced it. */
+export interface RangeSelection {
+  /** Inclusive compactable span, or null when the surface offers none. */
+  readonly range: { start: SessionSeq; end: SessionSeq } | null
+  /** Measurement in force for `range`; a replay replaces the caller's stale measurement. */
+  readonly measurement: TokenMeasurement
+  /** Whether a token-meter replay replaced the caller's measurement. */
+  readonly replayed: boolean
+  /** Whether a replayed measurement still disagrees with the Session surface. */
+  readonly unresolved: boolean
+}
+
+/**
+ * Select a compactable range, replaying the token meter from the complete log once when its priced surface disagrees
+ * with the Session surface.
+ *
+ * The priced surface is a derived cache: a row written by another build or a
+ * stale value must cost one replay, never a failed turn. A replay that still
+ * disagrees leaves the caller without a range, which skips this pass instead of
+ * reporting a false invariant violation.
+ * @param session - Session supplying the authoritative current surface.
+ * @param measurement - the caller's current measurement.
+ * @param retainTokens - minimum recent tail budget retained verbatim.
+ * @param remeasure - replay the meter with no checkpoint seed.
+ * @returns the selection with the measurement that justified it.
+ */
+export function selectRangeWithReplay(
+  session: Session,
+  measurement: TokenMeasurement,
+  retainTokens: number,
+  remeasure: () => TokenMeasurement,
+): RangeSelection {
+  try {
+    return { range: selectCompactableRange(session, measurement, retainTokens), measurement, replayed: false, unresolved: false }
+  } catch (error: unknown) {
+    if (!(error instanceof TokenMeterSurfaceMismatch)) throw error
+    const replayed = remeasure()
+    try {
+      return {
+        range: selectCompactableRange(session, replayed, retainTokens),
+        measurement: replayed,
+        replayed: true,
+        unresolved: false,
+      }
+    } catch (again: unknown) {
+      if (!(again instanceof TokenMeterSurfaceMismatch)) throw again
+      return { range: null, measurement: replayed, replayed: true, unresolved: true }
+    }
+  }
 }
 
 /**

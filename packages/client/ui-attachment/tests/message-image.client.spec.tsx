@@ -163,7 +163,7 @@ describe('MessageImage', () => {
 
     await act(async () => { pending.reject(new Error('offline')) })
     const retry = view.getByRole('button', { name: statusLabels.loadFailed })
-    expect(retry.getAttribute('title')).toBe(statusLabels.loadFailed)
+    expect(retry.getAttribute('title')).toBe(`${statusLabels.loadFailed}: offline`)
     expect(retry.textContent).toBe('')
     expect(retry.querySelector('svg')).not.toBeNull()
     fireEvent.click(retry)
@@ -395,4 +395,21 @@ it('opens image menus from the thumbnail and lightbox using the original source'
   fireEvent.click(image)
   fireEvent.contextMenu(view.getByRole('dialog').querySelector('img')!, { clientX: 31, clientY: 42 })
   expect(openImageMenu).toHaveBeenLastCalledWith({ kind: 'image', value: { url: 'blob:original', name: 'history.png', mediaType: attachment.mediaType } }, { x: 31, y: 42 })
+})
+
+it('reports a non-Error rejection through the retry control', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  try {
+    const load = vi.fn().mockRejectedValueOnce('boom').mockResolvedValue('blob:ok')
+    const view = render(<MessageImage
+      getTriggerProps={contextMenuHook()().getTriggerProps} fileDrag={fileDrag} image={{ attachment }} load={load} variant="single" labels={labels} />)
+    const retry = await view.findByRole('button', { name: labels.loadFailed })
+    expect(retry.getAttribute('title')).toBe(`${labels.loadFailed}: boom`)
+    expect(retry.querySelector('svg')).not.toBeNull()
+    fireEvent.click(retry)
+    await view.findByAltText(attachment.name)
+    expect(warn).toHaveBeenCalled()
+  } finally {
+    warn.mockRestore()
+  }
 })

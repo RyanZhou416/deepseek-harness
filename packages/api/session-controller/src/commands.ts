@@ -15,7 +15,7 @@ import type {
 import type { FileUploadReceiptId, StagedAttachment } from '@deepseek-ai/dsh-client-file-upload/types'
 import type {} from '@deepseek-ai/dsh-client-file-upload'
 import {
-  type ReasoningEffortId, createUserMessage, freezeMessage,
+  type ReasoningEffortId, createUserMessage, errorChain, freezeMessage,
 } from '@deepseek-ai/dsh-llm'
 import type { MessageId, MessageSource } from '@deepseek-ai/dsh-llm'
 import { buildForkSeed } from '@deepseek-ai/dsh-session/fork'
@@ -494,6 +494,9 @@ export class SessionCommandController {
       if (error instanceof AttachmentError) {
         throw new RemoteError('session/attachment-invalid', error.message, { reason: error.code })
       }
+      // Keep the failure reason: the Client reports the code it receives, and
+      // without this line an unexpected read failure has no Host-side trace.
+      this.ctx.logger.error(`api-session: image attachment read failed: ${errorChain(error)}`)
       throw new RemoteError('gateway/internal', 'Unable to read image attachment.', {})
     }
   }

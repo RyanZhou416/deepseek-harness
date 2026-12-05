@@ -1167,3 +1167,40 @@ describe('SessionProjectionRegistry wire key enumeration', () => {
     expect(ctx.sessionProjections.wireKeys()).toEqual([])
   })
 })
+
+describe('checkpoint extension validation', () => {
+  it('omits a row whose exported value its validator rejects, and keeps an accepted one', async () => {
+    const { ctx } = await harness()
+    const session = Session.create(brandString<SessionId>('extension-validate'))
+    session.append('turn/start', { turn: 1 })
+    const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+    ctx.sessionProjections.registerCheckpointExtension('rejected', {
+      version: 1,
+      export: () => ({ value: 1 }),
+      validate: () => false,
+    })
+    ctx.sessionProjections.registerCheckpointExtension('accepted', {
+      version: 1,
+      export: () => ({ value: 2 }),
+      validate: session => session.seq > 0,
+    })
+    const rows = ctx.sessionProjections.checkpoint(session)
+    expect(rows['$ext:rejected']).toBeUndefined()
+    expect(rows['$ext:accepted']).toEqual({ ver: 1, seq: session.seq - 1, val: { value: 2 } })
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('"rejected" refused a value'))
+  })
+
+  it('treats a throwing validator as a rejection', async () => {
+    const { ctx } = await harness()
+    const session = Session.create(brandString<SessionId>('extension-throwing-validator'))
+    session.append('turn/start', { turn: 1 })
+    const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+    ctx.sessionProjections.registerCheckpointExtension('throwing', {
+      version: 1,
+      export: () => 1,
+      validate: () => { throw new Error('cannot prove coverage') },
+    })
+    expect(ctx.sessionProjections.checkpoint(session)['$ext:throwing']).toBeUndefined()
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('"throwing" validation failed'))
+  })
+})

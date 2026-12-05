@@ -137,6 +137,18 @@ contextPressure(session: Session): Pick<ContextPressureProjection, 'pressureToke
 measure(session: Session, requestHeader?: EpochHeader): TokenMeasurement
 
 /**
+ * Measure after discarding the checkpoint seed and replaying the complete log.
+ *
+ * A persisted price row that disagrees with the log is a stale cache, never
+ * history: rebuilding it costs one replay and must not fail a consumer such as
+ * compaction. A Session restored from a window materializes its prefix here.
+ * @param session - session to replay from its first event.
+ * @param requestHeader - optional effective request envelope replacing the latest logged header.
+ * @returns the replayed pressure and surface measurement.
+ */
+remeasure(session: Session, requestHeader?: EpochHeader): TokenMeasurement
+
+/**
  * Heuristically price one model-visible message (instance face of the pure
  * `estimateMessage` export from `estimate.ts`).
  * @param message - message to price without mutation.

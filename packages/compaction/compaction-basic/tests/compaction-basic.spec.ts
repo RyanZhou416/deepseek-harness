@@ -3,7 +3,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type { AttachmentId } from '@deepseek-ai/dsh-attachment/types'
 import BasicCompactionEngine from '@deepseek-ai/dsh-compaction-basic'
 import type { BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
-import { selectCompactableRange } from '@deepseek-ai/dsh-compaction-basic/src/region.ts'
+import { selectCompactableRange, selectRangeWithReplay } from '@deepseek-ai/dsh-compaction-basic/src/region.ts'
 import { answeredRouteProjectionDefinition } from '@deepseek-ai/dsh-compaction-basic/src/answered-route.ts'
 import { frameSummary } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
 import type { SummarizationInput, SummaryResult } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
@@ -33,6 +33,7 @@ import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import type { ProjectionCheckpoint } from '@deepseek-ai/dsh-session-projection'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
+import type { TokenMeasurement } from '@deepseek-ai/dsh-token-meter'
 import { agentEvents, type Agent, type RequestErrorAction } from '@deepseek-ai/dsh-agent'
 import ToolResultPruner from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 
@@ -2787,5 +2788,44 @@ describe('route-priced image pressure', () => {
       .filter(node => result?.shadowedSeqs.includes(node.seq))
       .reduce((total, node) => total + node.heuristicTokens, 0)
     expect(summaryEvent?.data.shadowedTokenCount).toBe(shadowedHeuristic)
+  })
+})
+
+describe('replay-assisted range selection', () => {
+  const measurementOf = (seqs: readonly SessionSeq[]): TokenMeasurement => ({
+    logRevision: SessionLogOffset(0),
+    baseline: { kind: 'none', tokens: 0 },
+    surfaceDeltaTokens: 0,
+    totalTokens: 0,
+    surfaceTokens: 0,
+    nodes: seqs.map(seq => ({ seq, tokens: 1, heuristicTokens: 1 })),
+  })
+
+  it('replays once on a priced-surface disagreement and reports a second one unresolved', () => {
+    const session = Session.create(brandString<SessionId>('replay-selection'))
+    for (const text of ['first', 'second']) {
+      session.append('user/message', createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }), {
+        surfaceOp: 'append',
+      })
+    }
+    const surface = [...session.surface.nodes]
+    const stale = measurementOf(surface.slice(0, -1))
+    const fresh = measurementOf(surface)
+
+    const remeasure = vi.fn(() => fresh)
+    const selection = selectRangeWithReplay(session, stale, 0, remeasure)
+    expect(remeasure).toHaveBeenCalledOnce()
+    expect(selection.replayed).toBe(true)
+    expect(selection.unresolved).toBe(false)
+    expect(selection.range).not.toBeNull()
+
+    const matched = selectRangeWithReplay(session, fresh, 0, () => { throw new Error('unused replay') })
+    expect(matched.replayed).toBe(false)
+    expect(matched.range).not.toBeNull()
+
+    const stuck = selectRangeWithReplay(session, stale, 0, () => stale)
+    expect(stuck.replayed).toBe(true)
+    expect(stuck.unresolved).toBe(true)
+    expect(stuck.range).toBeNull()
   })
 })

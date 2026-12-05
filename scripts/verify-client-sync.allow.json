@@ -13,6 +13,5 @@
   "stream-gives-up:packages/experimental/inspector/src/client/plugin.ts": "Experimental developer tool; the bootstrap is read again on every connection/reset.",
   "unsupervised-stream:packages/experimental/client-ui-forge:forgePanel.follow": "Wrapped by createPanelSource, which reopens on connection/reset, on page visibility, and on the panel reconnect action, and shows the panel as disconnected meanwhile.",
   "write-without-refresh:packages/client/file-upload:fileUploads.upload": "Returns the uploaded attachment reference to its caller; no Host state is shown from it.",
-  "write-without-refresh:packages/client/ui-file-actions:session.openWorkspacePath": "Opens an external application; changes no Host state the Client shows.",
-  "write-without-refresh:packages/client/ui-open-in-app:session.openWorkspacePath": "Opens an external application; changes no Host state the Client shows."
+  "write-without-refresh:packages/client/ui-file-actions:session.openWorkspacePath": "Opens an external application; changes no Host state the Client shows."
 }

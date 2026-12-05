@@ -1,4 +1,7 @@
-/** Shared directory application catalog, preference, and launch carrier for controls and menus. */
+/**
+ * Shared directory application catalog, preference, and launch carrier for controls and menus.
+ * A failed availability read stays retryable instead of becoming an empty catalog.
+ */
 
 import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import {
@@ -35,15 +38,19 @@ export class OpenInAppController {
 
   /**
    * Resolve the remembered nameable installed application, with the button's first-app fallback.
+   * Retries an availability read that failed or has not answered yet.
    * @returns the installed app id, or undefined while unavailable.
    */
   currentApp(): string | undefined {
+    if (this.apps.getSnapshot() === null) void this.load()
     const apps = (this.apps.getSnapshot() ?? []).filter(id => APP_LABEL_KEY[id] !== undefined)
     const choice = this.choice.getSnapshot()
     return apps.includes(choice) ? choice : apps[0]
   }
 
   private loading: Promise<void> | undefined
+  private loaded = false
+  private generation = 0
 
   /**
    * @param fetcher - HTTP carrier for the apps read and the launch POST.
@@ -51,13 +58,33 @@ export class OpenInAppController {
   constructor(private readonly fetcher: Fetch = (input, init) => fetch(input, init)) {}
 
   /**
-   * Read availability once per controller life; concurrent calls share the read.
-   * A failed read publishes an empty list, which renders no button at all.
-   * @returns after availability is published.
+   * Read availability; concurrent calls share the read, and a failed read
+   * leaves the next call free to retry. A successful answer stays cached.
+   * @returns after availability is published or the attempt failed.
    */
   load(): Promise<void> {
-    this.loading ??= this.run()
-    return this.loading
+    if (this.loaded) return Promise.resolve()
+    if (this.loading !== undefined) return this.loading
+    const generation = this.generation
+    const loading = this.run(generation)
+      .then(
+        () => { if (generation === this.generation) this.loaded = true },
+        () => { /* A failed read is retried by the next load(). */ },
+      )
+      .finally(() => { if (this.loading === loading) this.loading = undefined })
+    this.loading = loading
+    return loading
+  }
+
+  /**
+   * Drop the cached answer and re-read it after the Host generation changed.
+   * @returns after the replacement attempt settles.
+   */
+  reset(): Promise<void> {
+    this.generation += 1
+    this.loaded = false
+    this.loading = undefined
+    return this.load()
   }
 
   /**
@@ -97,21 +124,23 @@ export class OpenInAppController {
     }
   }
 
-  private async run(): Promise<void> {
-    let apps: readonly string[] = []
-    let payload: OpenInAppAppsPayload | undefined
-    try {
-      payload = await this.readAppsPayload()
-    } catch (_appsUnavailable) {
-      // An unreachable Host or an unreadable reply supplies no directory openers in menus or controls.
-    }
-    if (Array.isArray(payload?.apps)) apps = payload.apps.filter(id => typeof id === 'string')
+  /**
+   * Read and publish availability for one generation.
+   * @param generation - the controller generation this read belongs to.
+   * @returns after the answer is published, or rejects when the read failed
+   * (a failed read leaves the previous list in place and may be retried).
+   */
+  private async run(generation: number): Promise<void> {
+    const payload = await this.readAppsPayload()
+    if (generation !== this.generation) return
+    const apps = Array.isArray(payload.apps) ? payload.apps.filter(id => typeof id === 'string') : []
     this.apps.set(apps)
   }
 
-  /** The Host's opener payload, or `undefined` for a non-OK reply; rejects when the Host or its reply is unreadable. */
-  private async readAppsPayload(): Promise<OpenInAppAppsPayload | undefined> {
+  /** The Host's opener payload; a non-OK reply rejects so the next load retries it. */
+  private async readAppsPayload(): Promise<OpenInAppAppsPayload> {
     const response = await this.fetcher(OPEN_IN_APP_APPS_ROUTE, { headers: { accept: 'application/json' } })
-    return response.ok ? await response.json() as OpenInAppAppsPayload : undefined
+    if (!response.ok) throw new Error(`open-in-app availability failed: HTTP ${String(response.status)}`)
+    return await response.json() as OpenInAppAppsPayload
   }
 }

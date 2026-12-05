@@ -108,3 +108,124 @@ describe('HistoricalImageCache', () => {
     await runtime.dispose()
   })
 })
+
+it('retries a transient read failure under the same promise', async () => {
+  const created = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:retried')
+  try {
+    const runtime = await SlotTestRuntime.create()
+    const attachment = {
+      attachmentId: brandString<AttachmentId>('image-retry'), mediaType: 'image/png', bytes: 1, width: 1, height: 1,
+    } as const
+    const read = vi.fn()
+      .mockResolvedValueOnce({ ok: false, error: new RemoteError('gateway/service-unavailable', 'reloading', { endpoint: 'session/attachment' }) })
+      .mockResolvedValueOnce({ ok: true, value: { attachment, data: Uint8Array.of(1) } })
+    const sessionId = await runtime.sessions.add({ id: 's1', session: { readAttachment: read } })
+    const reference = runtime.sessions.retain(sessionId)
+    await reference.ready
+    const cache = new HistoricalImageCache(runtime.ctx, runtime.ctx.sessions)
+    const pending = cache.resolve(sessionId, attachment)
+    await expect(pending).resolves.toBe('blob:retried')
+    expect(read).toHaveBeenCalledTimes(2)
+    reference.release()
+    await runtime.dispose()
+  } finally {
+    created.mockRestore()
+  }
+})
+
+it('retries an ATTACHMENT_READ_FAILED reason and rejects a permanent reason once', async () => {
+  const created = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:read-failed')
+  try {
+    const runtime = await SlotTestRuntime.create()
+    const retryable = {
+      attachmentId: brandString<AttachmentId>('image-read-failed'), mediaType: 'image/png', bytes: 1, width: 1, height: 1,
+    } as const
+    const read = vi.fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        error: new RemoteError('session/attachment-invalid', 'read failed', { reason: 'ATTACHMENT_READ_FAILED' }),
+      })
+      .mockResolvedValueOnce({ ok: true, value: { attachment: retryable, data: Uint8Array.of(1) } })
+    const sessionId = await runtime.sessions.add({ id: 's1', session: { readAttachment: read } })
+    const reference = runtime.sessions.retain(sessionId)
+    await reference.ready
+    const cache = new HistoricalImageCache(runtime.ctx, runtime.ctx.sessions)
+    await expect(cache.resolve(sessionId, retryable)).resolves.toBe('blob:read-failed')
+    expect(read).toHaveBeenCalledTimes(2)
+
+    const permanentRead = vi.fn(async () => ({
+      ok: false as const,
+      error: new RemoteError('session/attachment-invalid', 'missing', { reason: 'missing' }),
+    }))
+    const permanentRuntime = await SlotTestRuntime.create()
+    const permanentId = await permanentRuntime.sessions.add({ id: 's1', session: { readAttachment: permanentRead } })
+    const permanentRef = permanentRuntime.sessions.retain(permanentId)
+    await permanentRef.ready
+    const permanentCache = new HistoricalImageCache(permanentRuntime.ctx, permanentRuntime.ctx.sessions)
+    const missing = {
+      attachmentId: brandString<AttachmentId>('image-missing-direct'), mediaType: 'image/png', bytes: 1, width: 1, height: 1,
+    } as const
+    await expect(permanentCache.resolve(permanentId, missing)).rejects.toThrow('attachment-invalid')
+    expect(permanentRead).toHaveBeenCalledOnce()
+    permanentRef.release()
+    await permanentRuntime.dispose()
+    reference.release()
+    await runtime.dispose()
+  } finally {
+    created.mockRestore()
+  }
+})
+
+it('bounds concurrent reads and releases a slot as each settles', async () => {
+  const created = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:bounded')
+  try {
+    const runtime = await SlotTestRuntime.create()
+    let active = 0
+    let peak = 0
+    const read = vi.fn(async (attachment: { attachmentId: AttachmentId; mediaType: 'image/png'; bytes: number; width: number; height: number }) => {
+      active += 1
+      peak = Math.max(peak, active)
+      await Promise.resolve()
+      active -= 1
+      return { ok: true as const, value: { attachment, data: Uint8Array.of(1) } }
+    })
+    const attachments = Array.from({ length: 5 }, (_, index) => ({
+      attachmentId: brandString<AttachmentId>(`image-bounded-${index}`),
+      mediaType: 'image/png' as const, bytes: 1, width: 1, height: 1,
+    }))
+    const sessionId = await runtime.sessions.add({ id: 's1', session: { readAttachment: read } })
+    const reference = runtime.sessions.retain(sessionId)
+    await reference.ready
+    const cache = new HistoricalImageCache(runtime.ctx, runtime.ctx.sessions)
+    await Promise.all(attachments.map(attachment => cache.resolve(sessionId, attachment)))
+    expect(read).toHaveBeenCalledTimes(5)
+    expect(peak).toBeLessThanOrEqual(3)
+    reference.release()
+    await runtime.dispose()
+  } finally {
+    created.mockRestore()
+  }
+})
+
+it('retries a thrown transport failure before rejecting', async () => {
+  const created = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:transport')
+  try {
+    const runtime = await SlotTestRuntime.create()
+    const attachment = {
+      attachmentId: brandString<AttachmentId>('image-transport'), mediaType: 'image/png', bytes: 1, width: 1, height: 1,
+    } as const
+    const read = vi.fn()
+      .mockRejectedValueOnce(new Error('connection reset'))
+      .mockResolvedValueOnce({ ok: true, value: { attachment, data: Uint8Array.of(1) } })
+    const sessionId = await runtime.sessions.add({ id: 's1', session: { readAttachment: read } })
+    const reference = runtime.sessions.retain(sessionId)
+    await reference.ready
+    const cache = new HistoricalImageCache(runtime.ctx, runtime.ctx.sessions)
+    await expect(cache.resolve(sessionId, attachment)).resolves.toBe('blob:transport')
+    expect(read).toHaveBeenCalledTimes(2)
+    reference.release()
+    await runtime.dispose()
+  } finally {
+    created.mockRestore()
+  }
+})

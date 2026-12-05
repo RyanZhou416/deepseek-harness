@@ -1,7 +1,8 @@
 /**
  * Host desktop availability, file associations, and open/reveal actions over the Session Remote.
- * The desktop answer is read once per page; a failed read renders no control. Association answers
- * are recorded per association class so menus can show them without waiting for the Host.
+ * The desktop answer is read once per page after it succeeds; a failed read keeps the previous
+ * value and is retried by the next load. Association answers are recorded per association
+ * class so menus can show them without waiting for the Host.
  */
 import { createSnapshotStore, type ObservableSnapshot, type SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { RemoteResult } from '@deepseek-ai/dsh-api-remotes/client'
@@ -61,6 +62,8 @@ export class OpenInAppPathController {
   /** Latest successful answer per association class; the snapshot keeps its identity until an answer changes. */
   readonly associations: ObservableSnapshot<ReadonlyMap<string, Applications>> = this.answers
   private loading: Promise<void> | undefined
+  private loaded = false
+  private generation = 0
   private readonly lifetime = new AbortController()
   /** The latest background refresh; a newer refresh aborts it. */
   private refresh: AbortController | undefined
@@ -76,12 +79,33 @@ export class OpenInAppPathController {
   constructor(private readonly remote: OpenInAppPathRemote) {}
 
   /**
-   * Read desktop availability once per controller life; concurrent calls share the read.
-   * @returns after availability is published.
+   * Read desktop availability; concurrent calls share the read, and a failed
+   * read leaves the next call free to retry. A successful answer stays cached.
+   * @returns after availability is published or the attempt failed.
    */
   load(): Promise<void> {
-    this.loading ??= this.run()
-    return this.loading
+    if (this.loaded) return Promise.resolve()
+    if (this.loading !== undefined) return this.loading
+    const generation = this.generation
+    const loading = this.run(generation)
+      .then(
+        () => { if (generation === this.generation) this.loaded = true },
+        () => { /* A failed read is retried by the next load(). */ },
+      )
+      .finally(() => { if (this.loading === loading) this.loading = undefined })
+    this.loading = loading
+    return loading
+  }
+
+  /**
+   * Drop the cached answer and re-read it after the Host generation changed.
+   * @returns after the replacement attempt settles.
+   */
+  reset(): Promise<void> {
+    this.generation += 1
+    this.loaded = false
+    this.loading = undefined
+    return this.load()
   }
 
   /**
@@ -172,14 +196,12 @@ export class OpenInAppPathController {
     this.answers.set(next)
   }
 
-  private async run(): Promise<void> {
-    let result: RemoteResult<boolean> | undefined
-    try {
-      result = await this.remote.session.canOpenWorkspacePath()
-    } catch (_hostUnreachable) {
-      // Swallows carrier rejections: an unreachable Host reads as no desktop,
-      // so the preview shows no path control rather than a broken one.
-    }
-    this.desktop.set(result?.ok === true && result.value)
+  private async run(generation: number): Promise<void> {
+    const result = await this.remote.session.canOpenWorkspacePath()
+    if (generation !== this.generation) return
+    // A failed answer is not "no desktop": leave the previous value and let a
+    // later load() retry instead of hiding the control for the page lifetime.
+    if (!result.ok) throw new Error(result.error.code)
+    this.desktop.set(result.value)
   }
 }

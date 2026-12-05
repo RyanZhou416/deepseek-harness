@@ -80,7 +80,7 @@ export function MessageImage({ image, load, variant, labels, fileDrag, getTrigge
   const attachment = 'attachment' in image ? image.attachment : undefined
   const [loaded, setLoaded] = useState<string | null>(() =>
     attachment === undefined ? null : (load.peek?.(attachment) ?? null))
-  const [error, setError] = useState(false)
+  const [failure, setFailure] = useState<Error | undefined>(undefined)
   const [open, setOpen] = useState(false)
   // Retry re-arms the one load effect below, so every attempt — first load or
   // retry — runs under the same liveness guard and the same reset.
@@ -103,9 +103,16 @@ export function MessageImage({ image, load, variant, labels, fileDrag, getTrigge
   useEffect(() => {
     if (attachment === undefined) return
     let live = true
-    setError(false)
+    setFailure(undefined)
     setLoaded(load.peek?.(attachment) ?? null)
-    void load(attachment).then((url) => { if (live) setLoaded(url) }).catch(() => { if (live) setError(true) })
+    void load(attachment).then((url) => { if (live) setLoaded(url) }).catch((error: unknown) => {
+      if (!live) return
+      const failure = error instanceof Error ? error : new Error(String(error))
+      setFailure(failure)
+      // The Conversation cache already reports the attempt; this names the
+      // attachment so a persistent failure can be traced to its wire code.
+      console.warn(`[ui-attachment] image load failed: ${attachment.attachmentId}`, failure)
+    })
     return () => { live = false }
   }, [attachment, load, attempt])
 
@@ -116,18 +123,17 @@ export function MessageImage({ image, load, variant, labels, fileDrag, getTrigge
     url: src, name: label, ...(attachment === undefined ? {} : { mediaType: attachment.mediaType }),
   } })
   const loadingThumbnail = variant === 'thumbnail' && src === null
-  if (error) return (
+  if (failure !== undefined) return (
     <button
       type="button"
       className={css.error}
       data-variant={variant}
-      title={variant === 'thumbnail' ? labels.loadFailed : undefined}
-      aria-label={variant === 'thumbnail' ? labels.loadFailed : undefined}
+      title={`${labels.loadFailed}: ${failure.message}`}
+      aria-label={labels.loadFailed}
       onClick={request}
     >
-      {variant === 'thumbnail'
-        ? <span aria-hidden="true"><IconRefreshOutlineRegular /></span>
-        : labels.loadFailed}
+      <span aria-hidden="true"><IconRefreshOutlineRegular /></span>
+      {variant === 'thumbnail' ? null : labels.loadFailed}
     </button>
   )
   return (

@@ -56,7 +56,7 @@ interface ReplayState {
 
 /** Checkpoint extension that stores {@link ReplayState} prices, so a restore replays only later events. */
 const PRICE_EXTENSION = 'tokenMeter'
-const PRICE_EXTENSION_VERSION = 1
+const PRICE_EXTENSION_VERSION = 2
 
 const seqField = zod.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).transform(SessionSeq)
 const isPlainObject = (value: unknown): boolean => typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -138,6 +138,16 @@ export class TokenMeter extends Service {
     ctx.effect(() => ctx.sessionProjections.registerCheckpointExtension(PRICE_EXTENSION, {
       version: PRICE_EXTENSION_VERSION,
       export: session => this._exportPrices(session),
+      // The exported surface is the positional fold of the log at this cut; a
+      // value that disagrees with the Session surface would be trusted by the
+      // next restore and never revisit the events it missed.
+      validate: (session, value) => {
+        const parsed = storedPricesSchema.safeParse(value)
+        if (!parsed.success) return false
+        const nodes = session.surface.nodes
+        return parsed.data.surface.length === nodes.length
+          && parsed.data.surface.every((node, index) => node.seq === nodes[index])
+      },
     }), 'tokenMeter.checkpointExtension')
 
     // Readers catch up independently, while eager observation bounds ordinary
@@ -182,7 +192,26 @@ export class TokenMeter extends Service {
    * @returns a detached deeply immutable pressure and surface measurement.
    */
   measure(session: Session, requestHeader?: EpochHeader): TokenMeasurement {
-    const { prices: state, measurement } = this._sync(session)
+    return this._measure(session, requestHeader, true)
+  }
+
+  /**
+   * Measure after discarding the checkpoint seed and replaying the complete log.
+   *
+   * A persisted price row that disagrees with the log is a stale cache, never
+   * history: rebuilding it costs one replay and must not fail a consumer such as
+   * compaction. A Session restored from a window materializes its prefix here.
+   * @param session - session to replay from its first event.
+   * @param requestHeader - optional effective request envelope replacing the latest logged header.
+   * @returns the replayed pressure and surface measurement.
+   */
+  remeasure(session: Session, requestHeader?: EpochHeader): TokenMeasurement {
+    this.states.delete(session)
+    return this._measure(session, requestHeader, false)
+  }
+
+  private _measure(session: Session, requestHeader: EpochHeader | undefined, useProjection: boolean): TokenMeasurement {
+    const { prices: state, measurement } = this._sync(session, useProjection)
     const header = requestHeader === undefined
       ? this._cachedHeader(state, measurement.headerSeq)
       : canonicalHeader(requestHeader)

@@ -29,20 +29,37 @@ describe('OpenInAppPathController desktop availability', () => {
     expect(controller.desktop.getSnapshot()).toBe(true)
   })
 
-  it('publishes no desktop for a refusing Host, a failed answer, and a rejecting carrier', async () => {
+  it('keeps a failed availability answer retryable instead of hiding the control', async () => {
     const refusing = new OpenInAppPathController(remoteOf({ canOpenWorkspacePath: async () => ({ ok: true, value: false }) }))
     await refusing.load()
     expect(refusing.desktop.getSnapshot()).toBe(false)
 
-    const failed = new OpenInAppPathController(remoteOf({
-      canOpenWorkspacePath: async () => ({ ok: false, error: new RemoteError('gateway/internal', 'boom', {}) }),
-    }))
+    const canOpenWorkspacePath = vi.fn()
+      .mockResolvedValueOnce({ ok: false as const, error: new RemoteError('gateway/internal', 'boom', {}) })
+      .mockResolvedValueOnce({ ok: true as const, value: true })
+    const failed = new OpenInAppPathController(remoteOf({ canOpenWorkspacePath }))
     await failed.load()
-    expect(failed.desktop.getSnapshot()).toBe(false)
+    expect(failed.desktop.getSnapshot()).toBeNull()
+    await failed.load()
+    expect(failed.desktop.getSnapshot()).toBe(true)
+    expect(canOpenWorkspacePath).toHaveBeenCalledTimes(2)
 
     const rejecting = new OpenInAppPathController(remoteOf({ canOpenWorkspacePath: () => Promise.reject(new Error('down')) }))
     await rejecting.load()
-    expect(rejecting.desktop.getSnapshot()).toBe(false)
+    expect(rejecting.desktop.getSnapshot()).toBeNull()
+  })
+
+  it('re-reads availability after a Host generation change and ignores a superseded read', async () => {
+    const first = Promise.withResolvers<{ ok: true; value: boolean }>()
+    const canOpenWorkspacePath = vi.fn()
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce({ ok: true as const, value: true })
+    const controller = new OpenInAppPathController(remoteOf({ canOpenWorkspacePath }))
+    const stale = controller.load()
+    await controller.reset()
+    first.resolve({ ok: true, value: false })
+    await stale
+    expect(controller.desktop.getSnapshot()).toBe(true)
   })
 })
 

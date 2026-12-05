@@ -419,9 +419,14 @@ describe('open-in-app browser half', () => {
     await fiber.dispose()
   })
 
-  it('publishes an empty availability list when the host read fails, and launches return named failures on HTTP errors', async () => {
+  it('keeps a failed availability read retryable and re-reads it after a Host reset', async () => {
+    let attempts = 0
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
-      if (String(input) === 'open-in-app/apps') throw new Error('down')
+      if (String(input) === 'open-in-app/apps') {
+        attempts += 1
+        if (attempts === 1) throw new Error('down')
+        return new Response(JSON.stringify({ apps: ['finder'] }), { status: 200 })
+      }
       return new Response('', { status: 502 })
     }))
     const { ctx, fiber } = await bench()
@@ -430,7 +435,12 @@ describe('open-in-app browser half', () => {
     if (injected?.hooks === undefined || injected.launch === undefined) throw new Error('expected the injected launch action')
     const { hooks } = injected
     await vi.waitFor(() => {
-      expect(hooks.openInAppApps.getSnapshot()).toEqual([])
+      expect(attempts).toBeGreaterThanOrEqual(1)
+    })
+    expect(hooks.openInAppApps.getSnapshot()).toBeNull()
+    ctx.emit('connection/reset')
+    await vi.waitFor(() => {
+      expect(hooks.openInAppApps.getSnapshot()).toEqual(['finder'])
     })
     await expect(injected.launch('finder', '/w/dir')).resolves.toEqual({ kind: 'failed', failure: 'openError' })
     await fiber.dispose()

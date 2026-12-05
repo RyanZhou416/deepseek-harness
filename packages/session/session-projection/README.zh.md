@@ -101,7 +101,7 @@ const todo = projections.todo()
 
 系统通过 `checkpoint(session)` 为每个单元的状态创建检查点，client-visible 与 host-only 一视同仁；同级包 [session-projection-cache](../session-projection-cache/README.zh.md) 持久化这些检查点，使冷读跳过全量日志加载。检查点水位使用 `SessionSeqCursor`（空日志为 `-1`），回放起点使用 `SessionLogOffset`；`restoreFloor` 与 `restore` 实现读取流程，且不会混淆已有事件与日志间隙。`restore` 只折叠在线单元，因此它刷新后的行不含已释放单元，用这些行回写会丢弃这些单元已存储的行。
 
-插件可以通过 `registerCheckpointExtension(key, { version, export })` 把投影折叠之外持有的状态随每个检查点一起保存。导出的纯 JSON 值以 `$ext:` 键与单元行并列存放，切点为 Session 的最后一个已提交事件；导出失败只会省略该行。`checkpointExtensionOf(session, key)` 向从该检查点水合的 Session 返回当前版本的存储值，`coversCheckpointExtensions(rows)` 报告检查点是否为每个已注册扩展都含有一行。恢复与视图都忽略这些行。
+插件可以通过 `registerCheckpointExtension(key, { version, export, validate })` 把投影折叠之外持有的状态随每个检查点一起保存。导出的纯 JSON 值以 `$ext:` 键与单元行并列存放，切点为 Session 的最后一个已提交事件；导出失败只会省略该行，可选 `validate(session, value)` 拒绝的值也会被省略（并记录警告），因为下一次恢复会不读日志直接信任该行。`checkpointExtensionOf(session, key)` 向从该检查点水合的 Session 返回当前版本的存储值，`coversCheckpointExtensions(rows)` 报告检查点是否为每个已注册扩展都含有一行。恢复与视图都忽略这些行。
 
 ### Session 摘要
 

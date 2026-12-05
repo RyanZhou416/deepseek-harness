@@ -576,3 +576,18 @@ describe('shared estimator', () => {
       .toBe(Math.ceil(JSON.stringify(TOOLS).length / 4) + 4)
   })
 })
+
+describe('token-meter checkpoint replay', () => {
+  it('remeasure replays the complete log and matches the Session surface', async () => {
+    const { ctx, session } = await harness()
+    appendSystem(session, 'head')
+    appendUser(session, 'one')
+    appendUser(session, 'two')
+    const measured = ctx.tokenMeter.measure(session)
+    expect(ctx.sessionProjections.checkpoint(session)['$ext:tokenMeter']?.ver).toBe(2)
+    const replayed = ctx.tokenMeter.remeasure(session)
+    expect(replayed.nodes.map(node => node.seq)).toEqual([...session.surface.nodes])
+    expect(replayed.surfaceTokens).toBe(measured.surfaceTokens)
+    expect(replayed.totalTokens).toBe(measured.totalTokens)
+  })
+})

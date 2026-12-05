@@ -27,14 +27,44 @@ describe('OpenInAppController availability', () => {
     expect(controller.apps.getSnapshot()).toEqual(['finder'])
   })
 
-  it('publishes an empty list for a non-OK availability answer and for a non-array payload', async () => {
-    const failing = new OpenInAppController(async () => jsonResponse({}, 500))
+  it('retries a failed availability read and publishes [] for a non-array payload', async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({}, 500))
+      .mockResolvedValueOnce(jsonResponse({ apps: ['finder'] }))
+    const failing = new OpenInAppController(fetcher)
     await failing.load()
-    expect(failing.apps.getSnapshot()).toEqual([])
+    expect(failing.apps.getSnapshot()).toBeNull()
+    await failing.load()
+    expect(failing.apps.getSnapshot()).toEqual(['finder'])
+    expect(fetcher).toHaveBeenCalledTimes(2)
 
     const malformed = new OpenInAppController(async () => jsonResponse({ apps: 'nope' }))
     await malformed.load()
     expect(malformed.apps.getSnapshot()).toEqual([])
+  })
+
+  it('re-reads availability after a Host generation change', async () => {
+    const fetcher = vi.fn(async () => jsonResponse({ apps: ['finder'] }))
+    const controller = new OpenInAppController(fetcher)
+    await controller.load()
+    await controller.load()
+    expect(fetcher).toHaveBeenCalledOnce()
+    expect(controller.apps.getSnapshot()).toEqual(['finder'])
+    await controller.reset()
+    expect(fetcher).toHaveBeenCalledTimes(2)
+  })
+
+  it('ignores a superseded read after a reset', async () => {
+    const first = Promise.withResolvers<Response>()
+    const fetcher = vi.fn()
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(jsonResponse({ apps: ['cursor'] }))
+    const controller = new OpenInAppController(fetcher)
+    const stale = controller.load()
+    await controller.reset()
+    first.resolve(jsonResponse({ apps: ['finder'] }))
+    await stale
+    expect(controller.apps.getSnapshot()).toEqual(['cursor'])
   })
 
   it('requests the document-relative availability route', async () => {

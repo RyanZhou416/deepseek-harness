@@ -57,6 +57,12 @@ export function apply(ctx: ClientContext): void {
   const controller = new OpenInAppController()
   void controller.load()
   const paths = new OpenInAppPathController(ctx.remote)
+  // A Host generation change replaces both answers: a read that failed while
+  // the previous generation was unavailable must not hide the controls.
+  ctx.on('connection/reset', () => {
+    void controller.reset()
+    void paths.reset()
+  })
   ctx.effect(() => () => { paths.dispose() }, 'open-in-app: association refreshes')
   ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'open-in-app: dictionaries')
   const t = ctx.locale.bind(NS)

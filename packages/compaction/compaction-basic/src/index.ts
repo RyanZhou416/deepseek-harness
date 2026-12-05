@@ -27,7 +27,8 @@ import {
 import {
   assertNoActiveCompaction,
   compactSurfaceRegion,
-  selectCompactableRange,
+  selectRangeWithReplay,
+  type RangeSelection,
 } from './region.ts'
 import { summarizeWithLlm } from './summarizer.ts'
 import type { SummarizationInput, SummaryResult, SummaryRoute } from './summarizer.ts'
@@ -327,14 +328,37 @@ export class BasicCompactionEngine extends CompactionEngine {
         return this.compactPressure(agent, header, signal, false)
       case 'context-overflow': {
         this.ctx.get('toolResultPruner')?.pruneSession(agent.session)
-        const measurement = this.ctx.tokenMeter.measure(agent.session)
-        const range = selectCompactableRange(agent.session, measurement, 0)
-        if (range === null) return null
-        return this.compactRegion(range.start, range.end, agent, signal)
+        const selection = selectRangeWithReplay(
+          agent.session,
+          this.ctx.tokenMeter.measure(agent.session),
+          0,
+          () => this.ctx.tokenMeter.remeasure(agent.session),
+        )
+        this.reportSelection(agent.session, selection)
+        if (selection.range === null) return null
+        return this.compactRegion(selection.range.start, selection.range.end, agent, signal)
       }
       /* v8 ignore next -- closed-union exhaustiveness guard */
       default:
         assertNever(trigger, 'compaction trigger')
+    }
+  }
+
+  /**
+   * Report one replay-assisted selection; a second disagreement skips the pass.
+   * @param session - Session whose surface was selected against.
+   * @param selection - the range selection returned by `selectRangeWithReplay`.
+   */
+  private reportSelection(session: Session, selection: RangeSelection): void {
+    if (selection.replayed) {
+      this.ctx.logger.warn(
+        `compaction: token-meter checkpoint for "${session.id}" disagreed with the Session surface; replayed the log`,
+      )
+    }
+    if (selection.unresolved) {
+      this.ctx.logger.error(
+        `compaction: token-meter surface still disagrees with session "${session.id}" after replay; skipping this pass`,
+      )
     }
   }
 
@@ -377,7 +401,15 @@ export class BasicCompactionEngine extends CompactionEngine {
 
     let result: CompactionResult | null = null
     for (let attempt = 0; attempt <= spec.compactionRetries; attempt += 1) {
-      const range = selectCompactableRange(agent.session, measurement, spec.retainTokens)
+      const selection = selectRangeWithReplay(
+        agent.session,
+        measurement,
+        spec.retainTokens,
+        () => meter.remeasure(agent.session, header),
+      )
+      this.reportSelection(agent.session, selection)
+      measurement = selection.measurement
+      const range = selection.range
       if (range === null) {
         if (result === null && !requireBelowThreshold) return null
         throw new Error(
@@ -441,11 +473,14 @@ export class BasicCompactionEngine extends CompactionEngine {
         const operationSignal = AbortSignal.any([agentSignal, signal])
         try {
           operationSignal.throwIfAborted()
-          const range = selectCompactableRange(
+          const selection = selectRangeWithReplay(
             agent.session,
             this.ctx.tokenMeter.measure(agent.session),
             0,
+            () => this.ctx.tokenMeter.remeasure(agent.session),
           )
+          this.reportSelection(agent.session, selection)
+          const range = selection.range
           if (range === null) return null
           return await compactSurfaceRegion(
             this.regionDependencies(),

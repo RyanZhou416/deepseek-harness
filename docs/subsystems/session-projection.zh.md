@@ -342,8 +342,10 @@ hydratePrepared( session: Session, events: readonly SessionEvent[], baseSeq: Ses
  * Durably checkpoint one live session NOW (all mandatory points call
  * this; tests and carriers may too). The registry cut is snapshotted at
  * this boundary (states are live references), then the session's record is
- * replaced on the domain's write chain. NOT fail-soft — callers on the
- * fail-soft paths contain it.
+ * replaced on the domain's write chain. The resume row is audited against
+ * the events it covers first: a state that contradicts the log is left out,
+ * so the next resume reads the complete log instead of trusting it. NOT
+ * fail-soft — callers on the fail-soft paths contain it.
  * @param session - the live session to checkpoint.
  * @returns resolution after durability and event emission.
  */
