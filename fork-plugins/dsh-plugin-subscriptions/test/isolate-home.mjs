@@ -8,11 +8,19 @@ import { createRequire, registerHooks } from 'node:module'
 // Workspace primitives and plugin components share one renderer identity in Node,
 // just as the Web module table supplies a single React instance to both bundles.
 const workspaceRequire = createRequire(new URL('../../../packages/client/ui-primitives/package.json', import.meta.url))
+// `workspaceRequire.resolve` re-enters this hook chain for the same specifier, so the
+// guard answers the nested resolution through the normal chain instead of looping.
+let resolving = false
 registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (specifier === 'react' || specifier.startsWith('react/')
-      || specifier === 'react-dom' || specifier.startsWith('react-dom/')) {
-      return { url: pathToFileURL(workspaceRequire.resolve(specifier)).href, shortCircuit: true }
+    if (!resolving && (specifier === 'react' || specifier.startsWith('react/')
+      || specifier === 'react-dom' || specifier.startsWith('react-dom/'))) {
+      resolving = true
+      try {
+        return { url: pathToFileURL(workspaceRequire.resolve(specifier)).href, shortCircuit: true }
+      } finally {
+        resolving = false
+      }
     }
     return nextResolve(specifier, context)
   },

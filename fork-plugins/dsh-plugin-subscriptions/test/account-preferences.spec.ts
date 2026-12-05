@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { LlmAdapter, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { AccountPreferencesAdapter, accountModelId, parseAccountModelId, accountAllowsPool } from '../src/providers/account-preferences.js'
-import { ProviderSettingsStore, validatePreferences } from '../src/provider-settings.js'
+import { ProviderSettingsStore, validatePreferences, waivesUsageFloor } from '../src/provider-settings.js'
 import { PoolAdapter } from '../src/providers/pool.js'
 import { resolvePoolScheduling } from '../src/providers/pool-scheduling.js'
 import { accountKey, PoolHealthRegistry } from '../src/providers/pool-health.js'
@@ -53,6 +53,19 @@ test('account preferences validate, persist and distinguish absent and empty all
     assert.equal(accountAllowsPool({ poolModels: [] }, 'm'), false)
     assert.equal(accountAllowsPool({ poolModels: ['m'] }, 'm'), true)
     for (const account of [{ poolEnabled: 'true' }, { independentEntry: 1 }, { poolModels: [null] }, { alias: 3 }, []]) assert.throws(() => validatePreferences('codex', { accounts: { a: account } }))
+    // The Claude usage-floor waiver is account policy like the rest, so it round-trips
+    // through the store and is refused for a route that reserves no floor.
+    await store.set('claude', { accounts: { c: { ignoreUsageFloor: true } } })
+    assert.equal(new ProviderSettingsStore(store.path).get('claude').accounts!.c.ignoreUsageFloor, true)
+    assert.equal(waivesUsageFloor(store, 'claude', 'c'), true)
+    assert.equal(waivesUsageFloor(store, 'claude', 'missing'), false)
+    // A rename must carry the waiver to the canonical key, or the account silently
+    // regains the reserve after its credential store renames it.
+    await store.renameAccount('claude', 'c', 'c-renamed')
+    assert.equal(waivesUsageFloor(store, 'claude', 'c-renamed'), true)
+    assert.equal(waivesUsageFloor(store, 'claude', 'c'), false)
+    assert.throws(() => validatePreferences('claude', { accounts: { c: { ignoreUsageFloor: 'yes' } } }))
+    assert.throws(() => validatePreferences('codex', { accounts: { c: { ignoreUsageFloor: true } } }))
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
@@ -144,6 +157,7 @@ function unownedPool(
   provider: ProviderId,
   usage: (provider: ProviderId, account: string) => (() => Promise<ProviderUsage>) | undefined,
   accountKeys: readonly string[] = ['a', 'b'],
+  floorExempt?: (provider: ProviderId, account: string) => boolean,
 ) {
   const raw = new Raw()
   const health = new PoolHealthRegistry()
@@ -161,7 +175,8 @@ function unownedPool(
   pool = new PoolAdapter({ scheduling: resolvePoolScheduling(), adapters, health,
     usage: new PoolUsageTracker(usage), strategy: 'priority',
     concurrency: { requestsPerMinute: 0, minGapMs: 0 },
-    defaultAccount: async () => 'a', families: async () => new Map(), tiers: {}, onWarn: () => {} })
+    defaultAccount: async () => 'a', families: async () => new Map(), tiers: {}, onWarn: () => {},
+    ...floorExempt === undefined ? {} : { floorExempt } })
   return { route, raw, health, warnings }
 }
 
@@ -207,6 +222,17 @@ test('an unowned model resolves without a usage request and reads it once when s
   assert.equal(reads, 1, 'the streaming path reads the account it is about to serve, exactly once')
   assert.deepEqual(raw.calls.filter(call => call.startsWith('stream:')), [],
     'an account past its floor is never contacted')
+})
+
+test('an unowned model serves a Claude account that waived its usage floor', async () => {
+  // The waiver is user policy, so the non-pool fallback must honour it as well: an
+  // account past 50% is served here instead of being skipped for its sibling.
+  const { route, raw } = unownedPool('claude', (_provider, account) => async () => ({
+    supported: true,
+    windows: [{ kind: 'session' as const, usedPercent: account === 'a' ? 60 : 5 }],
+  }), ['a', 'b'], (_provider, account) => account === 'a')
+  await consume(route, 'm:/模型')
+  assert.deepEqual(raw.calls, ['stream:a:m:/模型'])
 })
 
 test('an unowned model reports the pool\'s cause and recovery hint when every account is held back', async () => {

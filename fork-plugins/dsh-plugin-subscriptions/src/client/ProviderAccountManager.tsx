@@ -5,7 +5,7 @@ import type { AccountPreferences, ProviderPreferences } from '../provider-settin
 import type { SubscriptionProvider } from './SubscriptionsSection.js'
 import type { SubscriptionsKey } from './locales.js'
 import { callSubscriptionsAuth } from './subscriptions-rpc.js'
-import { accountPoolSelection, mergeAccountChanges, mergeLatestAccounts, unlistedPoolModels } from './account-preferences.js'
+import { accountPoolSelection, mergeAccountChanges, mergeLatestAccounts, showsUsageFloorWaiver, unlistedPoolModels } from './account-preferences.js'
 import type { AccountCatalogRow, ModelPoolAccount } from './account-preferences.js'
 import { ProviderModelEditor } from './ProviderModelEditor.js'
 import type { ModelPoolEditing, ProviderModelEditorHandle } from './ProviderModelEditor.js'
@@ -200,6 +200,11 @@ export function ProviderAccountManager({ provider, name, rpc, t, onClose }: Prop
             </label>
             <label><input type="checkbox" checked={preferences.poolEnabled !== false}
               onChange={event => edit(account.key, { ...preferences, poolEnabled: event.target.checked })} /> {t('accountsPoolEnabled')}</label>
+            {showsUsageFloorWaiver(provider) && <>
+              <label><input type="checkbox" checked={preferences.ignoreUsageFloor === true}
+                onChange={event => edit(account.key, { ...preferences, ignoreUsageFloor: event.target.checked })} /> {t('accountsIgnoreUsageFloor')}</label>
+              <p style={hint}>{t('accountsIgnoreUsageFloorHint')}</p>
+            </>}
             <label><input type="checkbox" checked={preferences.independentEntry === true}
               onChange={event => edit(account.key, { ...preferences, independentEntry: event.target.checked })} /> {t('accountsIndependent')}</label>
             <p style={hint}>{t('accountsIndependentHint')}</p>

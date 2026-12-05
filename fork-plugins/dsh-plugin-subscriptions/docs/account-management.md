@@ -8,6 +8,7 @@
 - **加入自动 Pool**：允许这个账号参与普通对话模型入口的自动调度。默认开启。
 - **Pool 模型列表**：限制该账号允许参与 Pool 的模型。“跟随全部模型”包含将来发现的新模型；显式全选只选择当前列表；全不选不允许任何模型参与。具体模型在下方模型列表的每一行上勾选（该行会标出属于哪个账号）。
 - **独立模型入口**：为账号增加单独的模型选择条目。默认关闭，开启后直接绑定该账号，不随 Pool 切换。
+- **忽略 Claude 用量闸门**：仅 Claude 账号提供。关闭时（默认）该账号在会话窗 ≥50% 或周窗 ≥89% 时退出选号；开启后仍可被选号，直到窗口真正用满。它只豁免这项预留：100% 满窗、服务商拒绝和其他账号的闸门不变。
 
 ## 工作与个人账号示例
 
@@ -28,6 +29,6 @@
 
 Open **Settings → Subscriptions → provider → Manage** to edit account aliases, automatic-pool participation, per-account pool model allowlists, and independent model entries.
 
-Existing accounts default to participating in the pool, with independent entries disabled. An absent model allowlist follows all discovered models, including future additions; an empty allowlist permits none. Individual models are chosen on each row of the model list below, where every checkbox names the account it writes. Independent entries bind a stable account key, not its editable alias, and do not fall back to another account when unavailable.
+Existing accounts default to participating in the pool, with independent entries disabled. An absent model allowlist follows all discovered models, including future additions; an empty allowlist permits none. Individual models are chosen on each row of the model list below, where every checkbox names the account it writes. Independent entries bind a stable account key, not its editable alias, and do not fall back to another account when unavailable. The Claude card also offers a per-account waiver of the pool's usage floors (50% session / 89% weekly): the account stays selectable past those windows, while a window that is actually full, a provider refusal, and every other account's floors still apply.
 
 These controls govern LLM model routing only. Image/video generation, X search, and agents explicitly selecting other models retain their own routing policies. This feature is not a session-wide privacy-isolation guarantee.

@@ -19,6 +19,12 @@ export interface AccountPreferences {
   poolEnabled?: boolean
   /** Absent means no separate picker entries. */
   independentEntry?: boolean
+  /**
+   * Claude only. Absent keeps the route's usage floors (50% session, 89% weekly)
+   * in force; true leaves the account selectable past them until a window is
+   * actually full. It waives only those reserves, not the 100% full band.
+   */
+  ignoreUsageFloor?: boolean
   /** Absent allows every model; [] allows none. */
   poolModels?: string[]
 }
@@ -67,6 +73,12 @@ export function validatePreferences(provider: ProviderId, input: unknown): Provi
           if (typeof account[field] !== 'boolean') throw new Error(`${field} must be a boolean`)
           parsed[field] = account[field]
         }
+      }
+      if (account.ignoreUsageFloor !== undefined) {
+        if (provider !== 'claude' || typeof account.ignoreUsageFloor !== 'boolean') {
+          throw new Error('ignoreUsageFloor must be a boolean and is supported only for Claude')
+        }
+        parsed.ignoreUsageFloor = account.ignoreUsageFloor
       }
       if (account.poolModels !== undefined) {
         if (!Array.isArray(account.poolModels) || account.poolModels.some(id => typeof id !== 'string' || !id.trim())) throw new Error('poolModels must be an array of model ids')
@@ -257,4 +269,22 @@ export class ProviderSettingsStore {
     }
     this.current = next
   }
+}
+
+/**
+ * Whether one account's stored policy waives its route's usage floors.
+ *
+ * Read through {@link ProviderSettingsStore.get}, so a pending account rename
+ * projects onto the canonical key exactly as every other policy read does.
+ * @param store - the durable preference store.
+ * @param provider - the provider route.
+ * @param account - the resolved account key.
+ * @returns true when the account's owner turned the waiver on.
+ */
+export function waivesUsageFloor(
+  store: ProviderSettingsStore,
+  provider: ProviderId,
+  account: string,
+): boolean {
+  return store.get(provider).accounts?.[account]?.ignoreUsageFloor === true
 }

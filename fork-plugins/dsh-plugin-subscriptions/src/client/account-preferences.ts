@@ -89,6 +89,18 @@ export function unlistedPoolModels(
   return unlisted
 }
 
+/**
+ * Whether the account card offers the usage-floor waiver.
+ *
+ * Claude is the only route that reserves usage floors, so offering the switch
+ * beside another provider's account would state a setting with no effect.
+ * @param provider - the provider whose account card is rendered.
+ * @returns true when the card shows the waiver checkbox.
+ */
+export function showsUsageFloorWaiver(provider: string): boolean {
+  return provider === 'claude'
+}
+
 /** Preserve the latest account and automatic credit settings when saving the model editor. */
 export function mergeLatestAccounts(draft: ProviderPreferences, latest: ProviderPreferences): ProviderPreferences {
   const { accounts: _stale, autoResetCredits: _staleAutoReset, ...settings } = draft

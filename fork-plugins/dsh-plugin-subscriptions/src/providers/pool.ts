@@ -86,6 +86,12 @@ export interface PoolAdapterOptions {
   tiers: Record<string, PoolMemberRef[]>
   /** Optional quota recovery for a depleted bound account before it is rematched. */
   recoverQuota?: (member: ConcretePoolMember, signal?: AbortSignal) => Promise<boolean>
+  /**
+   * Whether the account's owner waived the route's usage floors, answered from
+   * retained user policy and never from a network read. A waived account stays
+   * selectable past them; the 100% full band and provider refusals still apply.
+   */
+  floorExempt?: (provider: ProviderId, account: string) => boolean
   onWarn: (message: string) => void
 }
 
@@ -139,14 +145,16 @@ function breachingWindows(
  * @param member - the candidate member.
  * @param quota - its cached quota, when usage is known.
  * @param scheduling - the resolved policy naming both floors.
+ * @param exempt - the owner waived the floors for this account.
  * @returns true when the account must not be selected.
  */
 function pastClaudeFloor(
   member: ConcretePoolMember,
   quota: MemberQuota | undefined,
   scheduling: PoolSchedulingPolicy,
+  exempt: boolean,
 ): boolean {
-  return usageFloorBreaches(member.provider, quota, scheduling).length > 0
+  return usageFloorBreaches(member.provider, quota, scheduling, exempt).length > 0
 }
 
 /**
@@ -172,35 +180,40 @@ function allowanceExhausted(classification: PoolFailureAction): boolean {
  * @param provider - the provider route.
  * @param quota - the account's retained quota, when usage is known.
  * @param scheduling - the resolved policy naming both floors.
+ * @param exempt - the owner waived the floors for this account.
  * @returns the breaching windows, in their original order; empty when none do.
  */
 export function usageFloorBreaches(
   provider: ProviderId,
   quota: MemberQuota | undefined,
   scheduling: PoolSchedulingPolicy,
+  exempt = false,
 ): UsageWindow[] {
-  if (!carriesUsageFloor(provider)) return []
+  if (exempt || !carriesUsageFloor(provider)) return []
   return breachingWindows(floorWindows(quota), scheduling)
 }
 
 /**
  * The windows that keep one member out of selection: a Claude usage floor, or a
- * window the account's own quota rule reports as full.
+ * window the account's own quota rule reports as full. A waived floor releases
+ * only the reserve; a full window is the allowance itself and still blocks.
  * @param member - the excluded member.
  * @param quota - its retained reading, when usage is known.
  * @param scheduling - the resolved policy naming both floors.
+ * @param exempt - the owner waived the floors for this account.
  * @returns the blocking windows, in their original order.
  */
 function blockingWindows(
   member: ConcretePoolMember,
   quota: MemberQuota | undefined,
   scheduling: PoolSchedulingPolicy,
+  exempt: boolean,
 ): UsageWindow[] {
   const full = member.provider === 'codex' || member.provider === 'claude'
     ? CONSUMABLE_QUOTA_FULL_PERCENT : QUOTA_FULL_PERCENT
   return floorWindows(quota).filter(window =>
     window.usedPercent >= full
-    || breachingWindows([window], scheduling).length > 0)
+    || (!exempt && breachingWindows([window], scheduling).length > 0))
 }
 
 /**
@@ -713,7 +726,13 @@ export class PoolAdapter extends LlmAdapter {
       !excluded.has(member)
       && this.options.adapters[member.provider] !== undefined
       && this.options.health.isMemberAvailable(member.provider, member.account, member.model)
-      && !pastClaudeFloor(member, quotas.get(member), this.options.scheduling))
+      && !pastClaudeFloor(member, quotas.get(member), this.options.scheduling,
+        this.floorWaived(member.provider, member.account)))
+  }
+
+  /** Whether the account's owner waived the route's usage floors (retained policy, no network). */
+  private floorWaived(provider: ProviderId, account: string): boolean {
+    return this.options.floorExempt?.(provider, account) === true
   }
 
   /**
@@ -731,7 +750,8 @@ export class PoolAdapter extends LlmAdapter {
 
   /** Whether a reading breaches this account's configured usage floor (a hard reserve). */
   private floorBlocked(member: ConcretePoolMember, quota: MemberQuota): boolean {
-    return usageFloorBreaches(member.provider, quota, this.options.scheduling).length > 0
+    return usageFloorBreaches(member.provider, quota, this.options.scheduling,
+      this.floorWaived(member.provider, member.account)).length > 0
   }
 
   /** Whether a reading reports the account's allowance as spent (a soft, last-resort signal). */
@@ -763,7 +783,8 @@ export class PoolAdapter extends LlmAdapter {
   async accountAtFloor(provider: ProviderId, account: string): Promise<boolean> {
     if (!carriesUsageFloor(provider)) return false
     const quota = this.options.usage.quotaFor({ provider, account })
-    return usageFloorBreaches(provider, quota, this.options.scheduling).length > 0
+    return usageFloorBreaches(provider, quota, this.options.scheduling,
+      this.floorWaived(provider, account)).length > 0
   }
 
   /**
@@ -801,7 +822,8 @@ export class PoolAdapter extends LlmAdapter {
     const quota = ensure
       ? await this.options.usage.ensureForUse(member)
       : this.options.usage.quotaFor(member)
-    const breaching = usageFloorBreaches(provider, quota, this.options.scheduling)
+    const breaching = usageFloorBreaches(provider, quota, this.options.scheduling,
+      this.floorWaived(provider, account))
     if (breaching.length === 0) return undefined
     const reset = earliestReset(breaching, now)
     // A floor is a spent allowance, not a refusal: `RATE_LIMIT` is what the pool-exhausted
@@ -1006,7 +1028,8 @@ export class PoolAdapter extends LlmAdapter {
     const recovery = this.options.health.earliestRecovery(keys, now)
     // Only a window that actually holds the account back states a usable wait: a
     // window under its floor releases nothing when it resets.
-    const blocked = pool.flatMap(member => blockingWindows(member, quotas.get(member), this.options.scheduling))
+    const blocked = pool.flatMap(member => blockingWindows(member, quotas.get(member),
+      this.options.scheduling, this.floorWaived(member.provider, member.account)))
     const windows = earliestReset(blocked, now)
     const next = recovery === undefined ? windows
       : windows === undefined ? recovery : Math.min(recovery, windows)

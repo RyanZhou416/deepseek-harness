@@ -235,7 +235,7 @@ import { createXSearchTool } from './tools/x-search.js'
 import { createImageGenerateTool } from './tools/image-generate.js'
 import { createVideoGenerateTool, videosDirectory } from './tools/video-generate.js'
 import { proxiedFetch, proxyGetConfig, proxySetConfig, proxyTestConnection } from './http.js'
-import { ProviderSettingsStore, PROVIDER_TOOLS, validatePreferences } from './provider-settings.js'
+import { ProviderSettingsStore, PROVIDER_TOOLS, validatePreferences, waivesUsageFloor } from './provider-settings.js'
 
 export type { ModelEntry, ProviderUsage, UsageWindow } from './providers/common.js'
 export type { RateLimitConfig, RateLimitWait } from './providers/rate-limit.js'
@@ -3269,6 +3269,9 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
       tiers: poolConfig?.tiers ?? {},
       recoverQuota: (member, signal) => member.provider === 'codex'
         ? recoverCodexQuota(member.account, signal) : Promise.resolve(false),
+      // Read on each selection so the Settings switch needs no restart: only the
+      // route's own reserve is waived, never the account's 100% full band.
+      floorExempt: (provider, account) => waivesUsageFloor(preferences, provider, account),
       onWarn,
     })
     // The pool binds each session's turns to one account and limits how many

@@ -5,6 +5,7 @@ import {
   mergeAccountChanges,
   mergeLatestAccounts,
   modelPoolCells,
+  showsUsageFloorWaiver,
   unlistedPoolModels,
 } from '../src/client/account-preferences.js'
 import type { ModelPoolAccount } from '../src/client/account-preferences.js'
@@ -116,4 +117,22 @@ test('account manager has bilingual copy and explicitly limits isolation claims'
   assert.match(en.accountsHint, /only to LLM routing/)
   assert.match(en.accountsIndependentHint, /no fallback/)
   assert.match(zh.accountsIndependentHint, /不会回退/)
+})
+
+test('the usage-floor waiver is offered only where the route reserves a floor', () => {
+  // The switch is account policy, so it must not appear beside a provider whose
+  // route never holds an account back for usage.
+  assert.equal(showsUsageFloorWaiver('claude'), true)
+  for (const provider of ['codex', 'grok', 'copilot', 'antigravity', 'cursor']) {
+    assert.equal(showsUsageFloorWaiver(provider), false, provider)
+  }
+})
+
+test('the usage-floor waiver names both floors and their release in both languages', () => {
+  assert.match(en.accountsIgnoreUsageFloor, /50% session/)
+  assert.match(en.accountsIgnoreUsageFloor, /89% weekly/)
+  assert.match(en.accountsIgnoreUsageFloorHint, /actually full/)
+  assert.match(zh.accountsIgnoreUsageFloor, /50%/)
+  assert.match(zh.accountsIgnoreUsageFloor, /89%/)
+  assert.match(zh.accountsIgnoreUsageFloorHint, /真正用满/)
 })

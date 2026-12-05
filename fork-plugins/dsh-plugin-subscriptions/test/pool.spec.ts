@@ -7,6 +7,9 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import './keep-alive.js'
 import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmModelInfo, LlmResolvedModelInfo, ResolvedRetryPolicy, StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -26,6 +29,7 @@ import { DEFAULT_RETRY, resolveRateLimitWait, subscriptionRetryPolicy } from '..
 import type { ProviderUsage, UsagePoolState } from '../src/providers/common.js'
 import type { ProviderId } from '../src/auth/store.js'
 import type { AccountAwareAdapter } from '../src/providers/accounts.js'
+import { ProviderSettingsStore, waivesUsageFloor } from '../src/provider-settings.js'
 import { pluginLlmError } from '../src/llm-error.js'
 
 /** Brand a string as a GenerateOptions sessionId (the loop-stamped session identity). */
@@ -193,6 +197,7 @@ function makePool(
     defaultAccount?: string
     familiesFn?: () => Promise<Map<string, PoolDefinition>>
     recoverQuota?: PoolAdapterOptions['recoverQuota']
+    floorExempt?: PoolAdapterOptions['floorExempt']
   } = {},
 ): PoolHarness {
   const health = new PoolHealthRegistry()
@@ -219,6 +224,7 @@ function makePool(
     tiers: options.tiers ?? {},
     onWarn: message => { warnings.push(message) },
     ...(options.recoverQuota === undefined ? {} : { recoverQuota: options.recoverQuota }),
+    ...(options.floorExempt === undefined ? {} : { floorExempt: options.floorExempt }),
   })
   return { pool, health, usage, warnings }
 }
@@ -1336,6 +1342,7 @@ function claudeFloorFamilies(): Map<string, PoolDefinition> {
 function claudeFloorPool(
   windowsFor: (account: string) => FloorWindow[],
   scheduling?: Partial<PoolSchedulingPolicy>,
+  floorExempt?: (provider: ProviderId, account: string) => boolean,
 ) {
   const adapter = new FakeAdapter(() => serveOk())
   const families = claudeFloorFamilies()
@@ -1343,6 +1350,7 @@ function claudeFloorPool(
     families,
     usage: (_provider, account) => async () => ({ supported: true, windows: windowsFor(account) }),
     ...scheduling === undefined ? {} : { scheduling },
+    ...floorExempt === undefined ? {} : { floorExempt },
   })
   return { ...harness, adapter }
 }
@@ -1386,6 +1394,94 @@ test('the floors are configurable, and other providers keep their own rule', asy
   })
   await collect(codex.pool.stream(OPTIONS))
   assert.deepEqual(codexAdapter.accounts, ['a1'])
+})
+
+test('an account whose owner waived the floor stays selectable past it', async () => {
+  // The Settings switch is a per-account waiver of that route's reserve: the reading
+  // that holds both accounts back by default leaves the waived one selectable.
+  const { adapter, pool } = claudeFloorPool(
+    () => [{ kind: 'session', usedPercent: 60 }, { kind: 'weekly', usedPercent: 90 }],
+    undefined,
+    (_provider, account) => account === 'a1',
+  )
+  await collect(pool.stream(CLAUDE_OPTIONS))
+  assert.deepEqual(adapter.accounts, ['a1'])
+})
+
+test('the waiver does not release a window that is actually full', async () => {
+  // 100% is the allowance itself, not the reserve: a waived account still counts as
+  // spent, so the pool defers to a member with quota left.
+  const { adapter, pool } = claudeFloorPool(
+    account => account === 'a1'
+      ? [{ kind: 'weekly', usedPercent: 100, resetsAt: Date.now() + 60_000 }]
+      : [{ kind: 'weekly', usedPercent: 5 }],
+    undefined,
+    () => true,
+  )
+  await collect(pool.stream(CLAUDE_OPTIONS))
+  assert.deepEqual(adapter.accounts, ['a2'])
+})
+
+test('a waived peer counts as an account that can serve', async () => {
+  // The card's peer test is the pool's own availability rule, so a waiver must reach
+  // it: otherwise the card claims no failover exists while a request would use a2.
+  const harness = claudeFloorPool(
+    account => account === 'a1' ? [{ kind: 'session', usedPercent: 5 }] : [{ kind: 'session', usedPercent: 60 }],
+    undefined,
+    (_provider, account) => account === 'a2',
+  )
+  harness.health.markUnavailable(accountKey('claude', 'a1'), 60_000, 'RATE_LIMIT')
+  await harness.usage.ensureForUse({ provider: 'claude', account: 'a2', model: 'm' })
+  const waived = await usagePoolState(harness.health, harness.pool, 'claude', 'a1', ['a1', 'a2'], () => true)
+  assert.equal(waived.peerAvailable, true)
+})
+
+test('a single Claude account serves past the floor when waived, under both strategies', async () => {
+  // The user's actual shape: one logged-in Claude account owns the model, so the
+  // pool has one member and no sibling can absorb the request.
+  for (const strategy of ['priority', 'quota_aware'] as const) {
+    const waived = new FakeAdapter(() => serveOk())
+    const harness = makePool({ claude: waived }, {
+      strategy,
+      families: new Map([[poolKey('claude', 'm'), { members: [{ provider: 'claude' as const, model: 'm', account: 'solo' }] }]]),
+      usage: () => async () => ({ supported: true, windows: [{ kind: 'weekly' as const, usedPercent: 90 }] }),
+      floorExempt: () => true,
+    })
+    await collect(harness.pool.stream(CLAUDE_OPTIONS))
+    assert.deepEqual(waived.accounts, ['solo'], `${strategy}: the waiver is not a ranking preference`)
+
+    const reserved = new FakeAdapter(() => serveOk())
+    const strict = makePool({ claude: reserved }, {
+      strategy,
+      families: new Map([[poolKey('claude', 'm'), { members: [{ provider: 'claude' as const, model: 'm', account: 'solo' }] }]]),
+      usage: () => async () => ({ supported: true, windows: [{ kind: 'weekly' as const, usedPercent: 90 }] }),
+    })
+    await assert.rejects(collect(strict.pool.stream(CLAUDE_OPTIONS)), (error: unknown) => {
+      assert.ok(error instanceof PoolGateError)
+      assert.equal(error.gateReason, 'no_available_account')
+      return true
+    })
+    assert.deepEqual(reserved.accounts, [], `${strategy}: without the waiver the reserve holds`)
+  }
+})
+
+test('a saved waiver takes effect on the next selection without rebuilding the pool', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'waiver-live-'))
+  try {
+    const store = new ProviderSettingsStore(join(dir, 'settings.json'))
+    const { adapter, pool } = claudeFloorPool(
+      account => account === 'a1' ? [{ kind: 'weekly', usedPercent: 90 }] : [{ kind: 'weekly', usedPercent: 5 }],
+      undefined,
+      (provider, account) => waivesUsageFloor(store, provider, account),
+    )
+    // Stored policy starts without the waiver, so the reserve holds.
+    await collect(pool.stream(CLAUDE_OPTIONS))
+    assert.deepEqual(adapter.accounts, ['a2'])
+    await store.set('claude', { accounts: { a1: { ignoreUsageFloor: true } } })
+    // No invalidate(), no new PoolAdapter: the resolver reads the store per selection.
+    await collect(pool.stream(CLAUDE_OPTIONS))
+    assert.deepEqual(adapter.accounts, ['a2', 'a1'])
+  } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
 test('the usage card counts a peer only when the pool would accept it', async () => {

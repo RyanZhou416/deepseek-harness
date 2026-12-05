@@ -60,7 +60,7 @@
 
 只有已登录的 provider 才会出现在会话模型选择器里;登录/退出后列表自动刷新。支持视觉的模型会声明 `['text', 'image']` 输入模态,图片内容会被翻译成各 provider 的 wire 格式。
 
-已登录的卡片还会显示**订阅用量**——按限额窗口(5 小时会话窗、每周窗,以及计划包含的按模型每周窗)展示已用百分比、进度条和重置时间,并带刷新按钮(该按钮会向服务商重新读取该账号的用量;仍在冷却中的失败读取不会被绕过)。普通读取只返回账号已缓存的窗口。失败的读取会记录安全分类以及观测到的 HTTP status 与固定 OAuth error code；卡片因此可以显示 `刷新失败：unauthorized（HTTP 401 invalid_grant）`，而不会持久化服务商消息、响应正文或 token。显式刷新会向 `plugins/subscriptions/usage-refresh.log` 追加一行安全 JSON，记录开始/结果、耗时、缓存状态、分类、稳定 errorCode/cause、HTTP status 和固定 OAuth code，不包含 token、请求正文或服务商消息。日志默认关闭；创建 `plugins/subscriptions/usage-refresh.enabled` 即开启，删除该文件即停止，无需重启 Host。Codex 用量来自 `chatgpt.com/backend-api/wham/usage`(同时报告计划类型),Claude 用量来自 `api.anthropic.com/api/oauth/usage`,Grok 用量来自 Grok Build CLI 代理的 `cli-chat-proxy.grok.com/v1/billing`(即 CLI `/usage` 面板的数据源,报告共享每周额度和订阅档位)。Antigravity 会在上游字段存在时从 `loadCodeAssist` 与 `fetchAvailableModels` 显示订阅档位、积分及按模型限额。Copilot 没有用量接口,其卡片不显示用量区块。账号无法提供服务时，卡片会显示一条红字提示：数据来自本机发出的 Messages 响应上的 `anthropic-ratelimit-unified-*` 响应头，优先于用量百分比，并分别说明是账号本身超额或需要重新登录，还是账号池已改用其他账号提供服务。 Claude 账号的会话窗用量达到或超过一半、或每周窗达到或超过 89% 时，会被排除在池选号之外，直到窗口重置（两个阈值都可在 `pool.scheduling` 配置）。当只有这些阈值挡住了池时，报告的等待时间取最早的一次窗口重置。若已启用的池对某个模型没有任何条目，路由会**明确提示一次**，并改由单个账号提供服务，而不是静默降级。
+已登录的卡片还会显示**订阅用量**——按限额窗口(5 小时会话窗、每周窗,以及计划包含的按模型每周窗)展示已用百分比、进度条和重置时间,并带刷新按钮(该按钮会向服务商重新读取该账号的用量;仍在冷却中的失败读取不会被绕过)。普通读取只返回账号已缓存的窗口。失败的读取会记录安全分类以及观测到的 HTTP status 与固定 OAuth error code；卡片因此可以显示 `刷新失败：unauthorized（HTTP 401 invalid_grant）`，而不会持久化服务商消息、响应正文或 token。显式刷新会向 `plugins/subscriptions/usage-refresh.log` 追加一行安全 JSON，记录开始/结果、耗时、缓存状态、分类、稳定 errorCode/cause、HTTP status 和固定 OAuth code，不包含 token、请求正文或服务商消息。日志默认关闭；创建 `plugins/subscriptions/usage-refresh.enabled` 即开启，删除该文件即停止，无需重启 Host。Codex 用量来自 `chatgpt.com/backend-api/wham/usage`(同时报告计划类型),Claude 用量来自 `api.anthropic.com/api/oauth/usage`,Grok 用量来自 Grok Build CLI 代理的 `cli-chat-proxy.grok.com/v1/billing`(即 CLI `/usage` 面板的数据源,报告共享每周额度和订阅档位)。Antigravity 会在上游字段存在时从 `loadCodeAssist` 与 `fetchAvailableModels` 显示订阅档位、积分及按模型限额。Copilot 没有用量接口,其卡片不显示用量区块。账号无法提供服务时，卡片会显示一条红字提示：数据来自本机发出的 Messages 响应上的 `anthropic-ratelimit-unified-*` 响应头，优先于用量百分比，并分别说明是账号本身超额或需要重新登录，还是账号池已改用其他账号提供服务。 Claude 账号的会话窗用量达到或超过一半、或每周窗达到或超过 89% 时，会被排除在池选号之外，直到窗口重置（两个阈值都可在 `pool.scheduling` 配置，账号自己的**管理**卡片也可只对该登录豁免）。当只有这些阈值挡住了池时，报告的等待时间取最早的一次窗口重置。豁免只释放这项预留：窗口真正用满、服务商拒绝，以及其他账号的闸门都不受影响。若已启用的池对某个模型没有任何条目，路由会**明确提示一次**，并改由单个账号提供服务，而不是静默降级。
 
 在 **订阅 → ChatGPT → 管理** 中，**额度耗尽时自动使用重置卡** 默认关闭，点击 **保存更改** 后生效。该设置适用于 Codex LLM 请求，包括独立账号入口。当前账号的会话窗或周额度耗尽时，只有所有已登录 ChatGPT 账号中都没有更早到期的可用卡，才会使用当前账号最早到期的可用 `codex_rate_limits` 卡。退出账号池的账号也参加比较；其他账号仍有额度不影响用卡，并列最早到期也符合条件。仅调用图片或搜索工具不会触发该功能。
 
@@ -87,7 +87,7 @@ Codex 编辑走 `/backend-api/codex/images/edits`，Grok 编辑走 `/v1/images/e
 
 ### 管理账号与 Pool 模型
 
-在 **设置 → 订阅 → 对应 provider → 管理** 中编辑账号别名、自动 Pool 参与范围与独立账号模型入口。每个模型在服务商模型列表中只出现一行，该行携带自己的行设置，以及目录包含该模型的每个账号各自的 Pool 勾选框；`(1M)` 变体各自保留独立行，因为它们是不同的 wire id。默认维持自动 Pool；独立入口固定使用一个账号，失效时不会回退到其他账号。此配置仅约束 LLM 路由，不改变图片、视频和搜索工具的账号策略。详见[账号与模型管理](docs/account-management.md)。
+在 **设置 → 订阅 → 对应 provider → 管理** 中编辑账号别名、自动 Pool 参与范围与独立账号模型入口。每个模型在服务商模型列表中只出现一行，该行携带自己的行设置，以及目录包含该模型的每个账号各自的 Pool 勾选框；`(1M)` 变体各自保留独立行，因为它们是不同的 wire id。默认维持自动 Pool；独立入口固定使用一个账号，失效时不会回退到其他账号。Claude 账号卡片还提供**忽略 Claude 用量闸门（会话窗 50% / 周窗 89%）**，即「订阅用量」一节所述池预留的账号级豁免。此配置仅约束 LLM 路由，不改变图片、视频和搜索工具的账号策略。详见[账号与模型管理](docs/account-management.md)。
 
 ### 模型列表与用量的缓存
 
@@ -277,6 +277,8 @@ Claude 和 ChatGPT 在已用量低于 100% 时仍留在主要候选组，其他�
 | `otherResetHorizonMs` | `86400000` | 其他窗口的最后一天 |
 | `resetWeight` | `2` | 临近重置的最大额外权重 |
 | `codexDrainBelowPercent` | `10` | ChatGPT 余额收尾范围 |
+| `claudeSessionPercentFloor` | `50` | Claude 会话窗用量达到该值即退出池选号；设为 `100` 时只有真正用满的窗口才会挡住它 |
+| `claudeWeeklyPercentFloor` | `89` | Claude 周窗用量达到该值即退出池选号；设为 `100` 时只有真正用满的窗口才会挡住它 |
 | `codexDrainWeight` | `2` | 收尾的最大额外权重 |
 | `freshCreditWeight` | `0.5` | 周窗口刚重置且卡将到期的最大加分 |
 | `loadPenalty` | `1` | 账号每个活跃池请求的负载惩罚 |
