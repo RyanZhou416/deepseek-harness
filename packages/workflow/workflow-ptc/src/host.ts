@@ -1,6 +1,7 @@
 /** Workflow child ownership and progress over the shared sandboxed PTC executor. */
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type { PtcBindingFunction, PtcJsonValue, PtcRuntime } from '@deepseek-ai/dsh-ptc-runtime'
 import type { SandboxExecutionPolicy } from '@deepseek-ai/dsh-sandbox'
@@ -215,6 +216,7 @@ export class PtcWorkflowRun implements WorkflowRun {
   private async startChild(request: ChildStartRequest): Promise<PtcJsonValue> {
     this.requireActive()
     const callId = ++this.started
+    const agentOptions = this.resolveChildAgentOptions(request)
     const run = await this.subagents.startActivation({
       provider: this.provider,
       label: `${this.meta.name} child ${callId}`,
@@ -224,12 +226,7 @@ export class PtcWorkflowRun implements WorkflowRun {
       prompt: [{ type: 'text', text: request.prompt }],
       parent: this.parent,
       ...request.schema === undefined ? {} : { outputSchema: request.schema },
-      ...request.provider === undefined && request.model === undefined ? {} : {
-        agentOptions: {
-          ...request.provider === undefined ? {} : { provider: request.provider },
-          ...request.model === undefined ? {} : { model: request.model },
-        },
-      },
+      ...agentOptions === undefined ? {} : { agentOptions },
     })
     const record: ChildRecord = { callId, run }
     this.children.set(callId, record)
@@ -239,6 +236,28 @@ export class PtcWorkflowRun implements WorkflowRun {
       throw new Error('workflow child started after cancellation')
     }
     return { callId, childId: run.childId }
+  }
+
+  /**
+   * Resolve per-child `agentOptions`: explicit script route fields win; otherwise
+   * honor the live Host `subagentModelSelection` default route whenever the
+   * provider supports `agentOptions` and has no provider-owned route defaults.
+   */
+  private resolveChildAgentOptions(request: ChildStartRequest): AgentOptions | undefined {
+    if (request.provider !== undefined || request.model !== undefined) {
+      return {
+        ...request.provider === undefined ? {} : { provider: request.provider },
+        ...request.model === undefined ? {} : { model: request.model },
+      }
+    }
+    const subagentProvider = this.subagents.getProvider(this.provider)
+    if (subagentProvider?.capabilities.agentOptions !== true || subagentProvider.agentRouteDefaults !== undefined) {
+      return undefined
+    }
+    const defaultRoute = this.ctx.get('subagentModelSelection')?.defaultRoute()
+    if (defaultRoute === undefined) return undefined
+    // Like tool-subagent, the Host default route clears inherited effort so the selected model's default applies.
+    return { provider: defaultRoute.provider, model: defaultRoute.model, reasoningEffort: undefined }
   }
 
   private async childResult(record: ChildRecord): Promise<PtcJsonValue> {

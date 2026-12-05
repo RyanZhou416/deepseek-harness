@@ -316,7 +316,7 @@ describe('dsh-tool-subagent', () => {
     expect(resolved[0]).toEqual({ provider: 'alpha', model: 'child-model' })
   })
 
-  it('keeps tool-configured routes and non-selectable tools off the Host default route, but not effort-only tools', async () => {
+  it('applies the Host default route to non-selectable agentOptions tools while respecting configured, provider-owned, and incapable routes', async () => {
     const seen: SubagentStartRequest[] = []
     const configured = await setup({
       provider: 'mock',
@@ -342,14 +342,53 @@ describe('dsh-tool-subagent', () => {
 
     const plain = await setup({ provider: 'mock', maxDepth: 'provider-managed' }, { onStart: (request) => { seen.push(request) } })
     await plain.plugin(SubagentModelSelectionConfig, { defaultModel: { provider: 'alpha', model: 'child-model' } })
+    plain.llm.registerAdapter(['alpha'], new MockAdapter([]))
     const plainResult = await callSubagent(plain, { description: 'd', prompt: 'p' })
     if (plainResult.isError) throw new Error(text(plainResult))
+
+    const forkLike = await setup(
+      { provider: 'mock', maxDepth: 'provider-managed' },
+      { inheritsParentContext: true, onStart: (request) => { seen.push(request) } },
+    )
+    await forkLike.plugin(SubagentModelSelectionConfig, { defaultModel: { provider: 'alpha', model: 'child-model' } })
+    forkLike.llm.registerAdapter(['alpha'], new MockAdapter([]))
+    const forkResult = await callSubagent(forkLike, { description: 'd', prompt: 'p' })
+    if (forkResult.isError) throw new Error(text(forkResult))
+    const forkExplicit = await callSubagent(forkLike, {
+      description: 'd',
+      prompt: 'p',
+      provider: 'alpha',
+      model: 'other-model',
+    })
+    expect(forkExplicit.isError).toBe(true)
+    expect(forkExplicit.error?.info).toEqual({ name: 'SubagentError', code: 'MODEL_SELECTION_DISABLED' })
+
+    const providerOwned = await setup(
+      { provider: 'mock', maxDepth: 'provider-managed' },
+      { agentRouteDefaults: { provider: 'alpha', model: 'provider-model' }, onStart: (request) => { seen.push(request) } },
+    )
+    await providerOwned.plugin(SubagentModelSelectionConfig, { defaultModel: { provider: 'alpha', model: 'child-model' } })
+    const providerOwnedResult = await callSubagent(providerOwned, { description: 'd', prompt: 'p' })
+    if (providerOwnedResult.isError) throw new Error(text(providerOwnedResult))
+
+    const incapable = await setup(
+      { provider: 'mock', maxDepth: 'provider-managed' },
+      { capabilities: { agentOptions: false }, onStart: (request) => { seen.push(request) } },
+    )
+    await incapable.plugin(SubagentModelSelectionConfig, { defaultModel: { provider: 'alpha', model: 'child-model' } })
+    const incapableResult = await callSubagent(incapable, { description: 'd', prompt: 'p' })
+    if (incapableResult.isError) throw new Error(text(incapableResult))
 
     expect(seen.map(request => request.agentOptions)).toEqual([
       { provider: 'alpha', model: 'configured-model' },
       { provider: 'alpha', model: 'child-model' },
+      { provider: 'alpha', model: 'child-model' },
+      { provider: 'alpha', model: 'child-model' },
+      undefined,
       undefined,
     ])
+    expect(Object.hasOwn(seen[2]!.agentOptions!, 'reasoningEffort')).toBe(true)
+    expect(Object.hasOwn(seen[3]!.agentOptions!, 'reasoningEffort')).toBe(true)
   })
 
   it('does not inherit parent effort for a provider-owned route default', async () => {
@@ -789,6 +828,15 @@ describe('dsh-tool-subagent', () => {
   ])('rejects removed composition configuration at plugin load: %j', async (removed) => {
     await expect(setup({ provider: 'mock', ...removed }))
       .rejects.toThrow(/no longer supported; configure persona and tool plugins in an Agent Preset/)
+  })
+
+  it.each([
+    { modelSelectionSettings: true },
+    { modelSelectionSettings: false },
+    { modelSelectionSettings: undefined },
+  ])('rejects retired modelSelectionSettings configuration at plugin load: %j', async (retired) => {
+    await expect(setup({ provider: 'mock', ...retired }))
+      .rejects.toThrow(/modelSelectionSettings is no longer supported; use modelSelection/)
   })
 
   it('an omitted agentOptions does not materialize an empty object onto the request', async () => {

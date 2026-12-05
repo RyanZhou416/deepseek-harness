@@ -9,6 +9,7 @@ import SessionProjections from '@deepseek-ai/dsh-session-projection'
 import SandboxPolicy from '@deepseek-ai/dsh-sandbox-policy'
 import SubagentRuntime from '@deepseek-ai/dsh-subagent'
 import type { SubagentActivation, SubagentResult } from '@deepseek-ai/dsh-subagent'
+import SubagentModelSelectionConfig from '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import PtcWorkflowEngine from '../src/index.ts'
 import { fakeParent } from './setup.ts'
@@ -221,6 +222,117 @@ describe('workflow runtime outcomes', () => {
     } finally {
       released.resolve(undefined)
       await run.dispose()
+    }
+  })
+
+  it('applies Host subagent defaultModel when script omits provider/model, while respecting explicit overrides and provider capabilities', async () => {
+    const { ctx, parent, start } = await setup(async (bindings) => {
+      await bindings.startChild!({ prompt: 'defaulted' })
+      await bindings.startChild!({ prompt: 'explicit', provider: 'custom', model: 'selected' })
+      return completed
+    })
+    await ctx.plugin(SubagentModelSelectionConfig, {
+      defaultModel: { provider: 'deepseek-official', model: 'deepseek-flash' },
+    })
+    const activation = vi.spyOn(ctx.subagents, 'startActivation')
+    const run = start()
+    try {
+      await expect(run.result).resolves.toMatchObject({ stopReason: 'completed' })
+      expect(activation).toHaveBeenCalledTimes(2)
+      const first = activation.mock.calls[0]![0]
+      const second = activation.mock.calls[1]![0]
+      expect(first.agentOptions).toEqual({
+        provider: 'deepseek-official',
+        model: 'deepseek-flash',
+        reasoningEffort: undefined,
+      })
+      expect(Object.hasOwn(first.agentOptions!, 'reasoningEffort')).toBe(true)
+      expect(second.agentOptions).toEqual({ provider: 'custom', model: 'selected' })
+    } finally {
+      await run.dispose()
+    }
+
+    // Providers with agentRouteDefaults or without agentOptions support stay off Host defaultModel.
+    ctx.subagents.registerProvider({
+      name: 'provider-owned',
+      capabilities: { agentOptions: true, agentPreset: false, outputSchema: true, depthLimit: false },
+      inheritsParentContext: false,
+      agentRouteDefaults: { provider: 'alpha', model: 'fixed' },
+      start: async () => ({
+        id: brandString<SessionId>('fixed-child'),
+        result: Promise.resolve({ output: [], stopReason: 'completed' }),
+        dispose: () => Promise.resolve(),
+      }),
+    })
+    ctx.subagents.registerProvider({
+      name: 'incapable',
+      capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false },
+      inheritsParentContext: false,
+      start: async () => ({
+        id: brandString<SessionId>('incapable-child'),
+        result: Promise.resolve({ output: [], stopReason: 'completed' }),
+        dispose: () => Promise.resolve(),
+      }),
+    })
+    const fixedRun = ctx.workflowEngine.start({
+      script: 'return null',
+      meta: { name: 'fixed-test', description: 'provider route defaults' },
+      parent,
+      subagentProvider: 'provider-owned',
+    })
+    try {
+      await expect(fixedRun.result).resolves.toMatchObject({ stopReason: 'completed' })
+      expect(activation).toHaveBeenCalledTimes(4)
+      expect(activation.mock.calls[2]![0].agentOptions).toBeUndefined()
+      expect(activation.mock.calls[3]![0].agentOptions).toEqual({ provider: 'custom', model: 'selected' })
+    } finally {
+      await fixedRun.dispose()
+    }
+
+    const incapableRun = ctx.workflowEngine.start({
+      script: 'return null',
+      meta: { name: 'incapable-test', description: 'no agentOptions capability' },
+      parent,
+      subagentProvider: 'incapable',
+    })
+    try {
+      await expect(incapableRun.result).resolves.toMatchObject({ stopReason: 'error' })
+      expect(activation).toHaveBeenCalledTimes(6)
+      expect(activation.mock.calls[4]![0].agentOptions).toBeUndefined()
+      // Explicit request on incapable provider still reaches SubagentRuntime capability rejection.
+      expect(activation.mock.calls[5]![0].agentOptions).toEqual({ provider: 'custom', model: 'selected' })
+    } finally {
+      await incapableRun.dispose()
+    }
+
+    // Omitting provider/model on an incapable provider succeeds cleanly without injecting agentOptions.
+    const { ctx: incapableCtx, parent: incapableParent } = await setup(async (bindings) => {
+      await bindings.startChild!({ prompt: 'defaulted-only' })
+      return completed
+    })
+    await incapableCtx.plugin(SubagentModelSelectionConfig, {
+      defaultModel: { provider: 'deepseek-official', model: 'deepseek-flash' },
+    })
+    incapableCtx.subagents.registerProvider({
+      name: 'incapable',
+      capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false },
+      inheritsParentContext: false,
+      start: async () => ({
+        id: brandString<SessionId>('incapable-ok-child'),
+        result: Promise.resolve({ output: [], stopReason: 'completed' }),
+        dispose: () => Promise.resolve(),
+      }),
+    })
+    const incapableOk = incapableCtx.workflowEngine.start({
+      script: 'return null',
+      meta: { name: 'incapable-ok', description: 'default omitted on incapable provider' },
+      parent: incapableParent,
+      subagentProvider: 'incapable',
+    })
+    try {
+      await expect(incapableOk.result).resolves.toMatchObject({ stopReason: 'completed' })
+    } finally {
+      await incapableOk.dispose()
     }
   })
 

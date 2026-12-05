@@ -155,6 +155,9 @@ export function apply(ctx: Context, config: Config): void {
       throw new Error(`tool-subagent: ${field} is no longer supported; configure persona and tool plugins in an Agent Preset and select it with agentPreset (spawn only)`)
     }
   }
+  if (Object.hasOwn(config, 'modelSelectionSettings')) {
+    throw new Error('tool-subagent: modelSelectionSettings is no longer supported; use modelSelection (and modelDiscovery for list_subagent_models)')
+  }
   const presets = new SubagentPresetSelection(config)
   if (presets.configured && ctx.get('agentPresets') === undefined) {
     throw new Error('tool-subagent: agent preset selection requires the agent-presets service')
@@ -198,10 +201,13 @@ export function apply(ctx: Context, config: Config): void {
 
   /**
    * Read the Host default child route for a call without route fields. It
-   * replaces only parent inheritance: tool or provider route defaults win.
+   * replaces only parent inheritance whenever the provider supports child
+   * `agentOptions`: tool or provider route defaults win, regardless of
+   * whether this tool exposes explicit model-selection fields.
    */
   const settingsDefaultRoute = (subagentProvider: SubagentProvider): AllowedModelRoute | undefined => (
-    modelSelectionEnabled && subagentProvider.agentRouteDefaults === undefined
+    subagentProvider.capabilities.agentOptions
+      && subagentProvider.agentRouteDefaults === undefined
       && config.agentOptions?.provider === undefined && config.agentOptions?.model === undefined
       ? ctx.get('subagentModelSelection')?.defaultRoute()
       : undefined

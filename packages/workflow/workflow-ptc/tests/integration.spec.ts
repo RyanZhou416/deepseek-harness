@@ -6,6 +6,7 @@ import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-test
 import SubagentRuntime from '@deepseek-ai/dsh-subagent'
 import * as spawn from '@deepseek-ai/dsh-subagent-spawn-in-process'
 import { STRUCTURED_OUTPUT_TOOL } from '@deepseek-ai/dsh-subagent'
+import SubagentModelSelectionConfig from '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
 import { MockAdapter, textResponse, toolCallResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
 import PtcWorkflowEngine from '../src/index.ts'
 import { mountPtcRuntime } from './setup.ts'
@@ -109,6 +110,31 @@ return { got: judged === null ? 'null' : 'value' }`,
       expect(logs).toEqual(Array.from({ length: 200 }, (_, index) => String(index)))
       expect(starts).toHaveLength(1)
       expect(ctx.agents.get(brandString<SessionId>(starts[0]!))).toBeUndefined()
+    } finally {
+      await run.dispose()
+    }
+  })
+
+  it('runs default workflow children on the Host subagent defaultModel instead of inheriting parent model', async () => {
+    const { ctx, parent, adapter: parentAdapter } = await setup([])
+    const childAdapter = new MockAdapter([textResponse('from default route')])
+    ctx.llm.registerAdapter(['fast-provider'], childAdapter)
+    await ctx.plugin(SubagentModelSelectionConfig, {
+      enabled: false,
+      defaultModel: { provider: 'fast-provider', model: 'fast-model' },
+    })
+    const run = ctx.workflowEngine.start({
+      meta: { name: 'default-model', description: 'honor Host subagent defaultModel' },
+      script: 'return await agent("run on default model")',
+      parent,
+    })
+    try {
+      const result = await run.result
+      expect(result.stopReason, result.error?.split('\n')[0]).toBe('completed')
+      expect(result.value).toBe('from default route')
+      expect(parentAdapter.requests).toHaveLength(0)
+      expect(childAdapter.requests).toHaveLength(1)
+      expect(childAdapter.requests[0]!.model).toBe('fast-model')
     } finally {
       await run.dispose()
     }
