@@ -49,6 +49,7 @@ import { SubscriptionUsageBadge } from './SubscriptionUsageBadge.js'
 import type { SubscriptionUsageBadgeInjected } from './SubscriptionUsageBadge.js'
 import { createSubscriptionsCache } from './subscriptions-cache.js'
 import type { ObservableSnapshot } from './subscriptions-cache.js'
+import { callSubscriptionsAuth } from './subscriptions-rpc.js'
 import { en, zh } from './locales.js'
 import type { SubscriptionsKey } from './locales.js'
 
@@ -311,6 +312,34 @@ export function apply(ctx: ClientContext): void {
         },
       },
     }), 'dsh-plugin-subscriptions: /fast contribution')
+  })
+
+  // `/claude-recover` is the one-time migration for a Claude session whose
+  // preserved thinking blocks were bound to a tool set an upgrade replaced.
+  // It arms the Host; the next request asks the provider to drop those blocks,
+  // then every later request omits the blocks that predate the boundary.
+  ctx.inject(['commandUi'], (scope: ClientContext) => {
+    const command = scope.get('commandUi') as CommandUiContract
+    scope.effect(() => command.register({
+      name: 'claude-recover',
+      description: () => t('commandRecover'),
+      available: () => true,
+      ui: {
+        kind: 'popupSelect',
+        options: async (session) => {
+          const current = await resolveCurrentModel(models, session.sessionId)
+          if (current?.provider !== 'claude') throw new Error(t('commandRecoverUnavailable'))
+          return [{
+            id: 'recover',
+            label: t('commandRecover'),
+            detail: t('commandRecoverDetail'),
+          }]
+        },
+        onSelect: async (_option, session) => {
+          await callSubscriptionsAuth(connection.rpc, 'claudeRecover', { sessionId: session.sessionId })
+        },
+      },
+    }), 'dsh-plugin-subscriptions: /claude-recover contribution')
   })
 }
 

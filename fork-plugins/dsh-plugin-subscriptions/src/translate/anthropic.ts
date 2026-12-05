@@ -79,8 +79,8 @@ import type { ResolvedToolResultBlock, TranslatableMessage } from './resolved.js
  */
 export // The genuine client substitutes this when stripping blank text leaves a message empty.
 const NO_CONTENT_TEXT = '(no content)'
-const SYSTEM_REMINDER_OPEN = '<system-reminder>'
-const SYSTEM_REMINDER_CLOSE = '</system-reminder>'
+export const SYSTEM_REMINDER_OPEN = '<system-reminder>'
+export const SYSTEM_REMINDER_CLOSE = '</system-reminder>'
 
 /**
  * The genuine client's own text for the `tool_result` it synthesizes when a
@@ -307,6 +307,34 @@ function serverReplayBlock(entry: ClaudeServerReplay): WireBlock {
 }
 
 /**
+ * Whether the wire accepts a mid-conversation system message at one position.
+ *
+ * The provider requires the system role to follow a user message or an
+ * assistant message ending in a server tool result, and to precede an assistant
+ * message or end the array. Anywhere else the same text is sent as a user-role
+ * `<system-reminder>` instead, which the wire accepts at every position.
+ * @param previous - the previously assembled wire message, when one exists.
+ * @param next - the next harness message, when one exists.
+ * @returns true when the system role is legal between those messages.
+ */
+function isLegalSystemPlacement(
+  previous: AnthropicMessage | undefined,
+  next: TranslatableMessage | undefined,
+): boolean {
+  const previousLegal = previous !== undefined
+    && (previous.role === 'user' || endsInServerToolResult(previous))
+  const nextLegal = next === undefined || next.role === 'assistant'
+  return previousLegal && nextLegal
+}
+
+/** Whether one wire assistant message ends in a server-produced tool result. */
+function endsInServerToolResult(previous: AnthropicMessage): boolean {
+  if (previous.role !== 'assistant' || !Array.isArray(previous.content) || previous.content.length === 0) return false
+  const last = previous.content[previous.content.length - 1]
+  return last !== undefined && typeof last.type === 'string' && last.type.endsWith('_tool_result')
+}
+
+/**
  * Convert harness messages into Anthropic messages. Consecutive same-role
  * messages merge into one message with multiple content blocks; tool results
  * arrive as user messages with `tool_result` blocks, which a merged user
@@ -331,12 +359,15 @@ function serverReplayBlock(entry: ClaudeServerReplay): WireBlock {
  * @param midConversationSystem - whether this model accepts a mid-conversation system
  *   message. The caller answers with the same predicate that decides the beta header, so
  *   the message and the header cannot disagree.
+ * @param dropThinking - marks messages whose recorded thinking signatures belong to a
+ *   replaced prefix and must not be replayed. Absent replays every captured signature.
  * @returns Anthropic messages in conversation order.
  */
 export function toAnthropicMessages(
   messages: readonly TranslatableMessage[],
   model?: string,
   midConversationSystem = false,
+  dropThinking?: (message: TranslatableMessage) => boolean,
 ): AnthropicMessage[] {
   const out: AnthropicMessage[] = []
   const start = conversationStart(messages)
@@ -354,13 +385,26 @@ export function toAnthropicMessages(
         .filter((block) => block.type === 'text')
         .map((block) => (block.type === 'text' ? block.text : ''))
         .join('')
-      if (text.trim().length > 0) {
+      // The provider accepts the system role only between a user message (or
+      // an assistant ending in a server tool result) and an assistant message
+      // or the end of the array. In-history tool-guidance and persona updates
+      // can land after an assistant text or before another user message; those
+      // positions are refused, so the same text continues below as a user-role
+      // <system-reminder>, which is accepted anywhere.
+      if (text.trim().length > 0 && isLegalSystemPlacement(out.at(-1), messages[index + 1])) {
         out.push({ role: 'system', content: text, clear_at: 'next_user_message' })
+        continue
       }
-      continue
     }
     const role = message.role === 'system' ? 'user' : message.role
-    const replay = claudeReplayBlocks(message, model)
+    const recorded = claudeReplayBlocks(message, model)
+    // A recovered session omits thinking blocks whose prefix the provider
+    // replaced: the signatures stay in the log, but replaying them would fail the
+    // same check the recovery just cleared. Server-tool captures are not
+    // thinking and keep their positions.
+    const replay = dropThinking?.(message) === true
+      ? { blocks: [], serverBlocks: recorded.serverBlocks }
+      : recorded
     const blocks: WireBlock[] = []
     let droppedBlankText = false
     let serverCursor = 0

@@ -83,6 +83,8 @@ export interface TranslatableMessage {
   content: readonly TranslatableBlock[]
   /** Preserved for adapters whose provider-private replay metadata is required. */
   source?: Message['source']
+  /** Stable message identity, used to bound which thinking blocks may be replayed. */
+  id?: Message['id']
 }
 
 /** Adapt V4 tool-role messages to the translators' internal result block. */
@@ -93,11 +95,17 @@ function translatable(message: RequestMessage, content: readonly TranslatableBlo
   if (message.role === 'tool') return {
     role: 'user',
     source: message.source,
+    ...message.id === undefined ? {} : { id: message.id },
     content: [{ type: 'tool-result', toolCallId: message.toolCallId,
       ...message.isError === undefined ? {} : { isError: message.isError }, content }],
   }
   if (content === message.content) return message
-  return { role: message.role, content, ...message.source === undefined ? {} : { source: message.source } }
+  return {
+    role: message.role,
+    content,
+    ...message.id === undefined ? {} : { id: message.id },
+    ...message.source === undefined ? {} : { source: message.source },
+  }
 }
 
 /**

@@ -30,7 +30,7 @@ import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import type { ClaudeSession } from '../auth/store.js'
 import type { TranslatableMessage } from '../translate/resolved.js'
-import { toAnthropicMessages, toAnthropicSystem, toAnthropicTools } from '../translate/anthropic.js'
+import { SYSTEM_REMINDER_CLOSE, SYSTEM_REMINDER_OPEN, toAnthropicMessages, toAnthropicSystem, toAnthropicTools } from '../translate/anthropic.js'
 import { resolveSuppressBetas } from '../claude-engine/request-policy.js'
 import type { ClaudeEnginePolicy } from '../claude-engine/request-policy.js'
 import { oversizeWireError } from './claude-images.js'
@@ -438,6 +438,142 @@ export function assertPolicyRequestShape(messages: readonly TranslatableMessage[
   }
 }
 
+/** Beta that lets a request state what the provider should do with a failed prefix check. */
+const THINKING_BINDING_BETA = 'thinking-binding-controls-2026-08-01'
+
+/**
+ * Order two harness message ids.
+ *
+ * Message ids are opaque strings to the model, but the harness mints them with
+ * a monotonically increasing suffix, which is what makes a recovered boundary
+ * stable across later appends and compactions.
+ * @param id - one harness message id.
+ * @returns the numeric suffix when the id carries one, otherwise undefined.
+ */
+function messageOrder(id: string): number | undefined {
+  const match = /\{\{message:(\d+)\}\}/.exec(id) ?? /^(\d+)$/.exec(id)
+  return match === null ? undefined : Number(match[1])
+}
+
+/**
+ * Whether one message's thinking blocks predate a recovered boundary.
+ * @param id - the message being translated, when it has an identity.
+ * @param boundary - the last message id the recovery replaced.
+ * @returns true when the message's recorded signatures must not be replayed.
+ */
+export function isAtOrBeforeBoundary(id: string | undefined, boundary: string | undefined): boolean {
+  if (id === undefined || boundary === undefined) return false
+  const left = messageOrder(id)
+  const right = messageOrder(boundary)
+  if (left !== undefined && right !== undefined) return left <= right
+  return id <= boundary
+}
+
+/**
+ * Add the provider's `drop_block` recovery directive to one built request.
+ *
+ * The pinned builder deliberately omits `thinking.block_binding`, because the
+ * genuine client emits it only under an internal override that this route does
+ * not present. Recovery adds it after construction, together with the beta that
+ * declares it, so the request still states the prefix mismatch and lets the
+ * provider drop exactly the blocks it rejects.
+ * @param built - the request the pinned builder returned.
+ * @returns the same request with the beta header and body directive added.
+ * @throws LlmError when the built body carries no thinking parameter to extend.
+ */
+export function withDropBlock<T extends {
+  readonly body: string
+  readonly headers: readonly (readonly [string, string])[]
+}>(built: T): T {
+  const parsed: unknown = JSON.parse(built.body)
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new LlmError('claude session recovery: the built request body is not a JSON object', 'INVALID_REQUEST')
+  }
+  const record = parsed as Record<string, unknown>
+  const thinking = record.thinking
+  if (typeof thinking !== 'object' || thinking === null || Array.isArray(thinking)) {
+    throw new LlmError('claude session recovery: the request carries no thinking parameter', 'INVALID_REQUEST')
+  }
+  ;(thinking as Record<string, unknown>).block_binding = { prefix_mismatch_behavior: 'drop_block' }
+  const headers = built.headers.map(([name, value]) => [name, value] as const)
+  const betaIndex = headers.findIndex(([name]) => name.toLowerCase() === 'anthropic-beta')
+  if (betaIndex === -1) {
+    headers.push(['anthropic-beta', THINKING_BINDING_BETA])
+  } else {
+    const [name, value] = headers[betaIndex] as readonly [string, string]
+    if (!value.split(',').some(entry => entry.trim() === THINKING_BINDING_BETA)) {
+      headers[betaIndex] = [name, `${value},${THINKING_BINDING_BETA}`]
+    }
+  }
+  return { ...built, body: JSON.stringify(record), headers }
+}
+
+/** One wire message as the final request body carries it. */
+interface WireMessageRecord {
+  role?: unknown
+  content?: unknown
+}
+
+/** Whether one wire assistant message ends in a server-produced tool result. */
+function wireEndsInServerToolResult(message: WireMessageRecord | undefined): boolean {
+  if (message === undefined || message.role !== 'assistant' || !Array.isArray(message.content)) return false
+  const last = message.content[message.content.length - 1]
+  return typeof last === 'object' && last !== null && typeof (last as { type?: unknown }).type === 'string'
+    && ((last as { type: string }).type).endsWith('_tool_result')
+}
+
+/**
+ * Enforce the provider's two mid-conversation system placement rules on one
+ * built request.
+ *
+ * The pinned builder validates the request shape but not where an in-history
+ * system update sits. The provider accepts a system role only between a user
+ * message (or an assistant ending in a server tool result) and an assistant
+ * message or the end of the array; a position outside that window refuses the
+ * whole request. This final pass rewrites such a message into a user-role
+ * `<system-reminder>`, which the provider accepts anywhere, so no placement the
+ * translator did not anticipate can reach the provider as a system role.
+ * @param built - the request the pinned builder returned.
+ * @returns the same request with illegal system messages rewritten.
+ */
+export function sanitizeClaudeSystemPlacement<T extends { readonly body: string }>(built: T): T {
+  const parsed: unknown = JSON.parse(built.body)
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return built
+  const record = parsed as Record<string, unknown>
+  const messages = record.messages
+  if (!Array.isArray(messages)) return built
+  const source = messages as WireMessageRecord[]
+  const output: WireMessageRecord[] = []
+  let changed = false
+  for (const [index, message] of source.entries()) {
+    const previous = output[output.length - 1]
+    const next = source[index + 1]
+    const previousLegal = previous !== undefined
+      && (previous.role === 'user' || wireEndsInServerToolResult(previous))
+    const nextLegal = next === undefined || next.role === 'assistant'
+    if (message.role === 'system' && !(previousLegal && nextLegal)) {
+      const text = typeof message.content === 'string'
+        ? message.content
+        : Array.isArray(message.content)
+          ? message.content
+            .map(block => typeof block === 'object' && block !== null && (block as { type?: unknown }).type === 'text'
+              ? String((block as { text?: unknown }).text ?? '')
+              : '')
+            .join('')
+          : ''
+      output.push({
+        role: 'user',
+        content: [{ type: 'text', text: `${SYSTEM_REMINDER_OPEN}${text}${SYSTEM_REMINDER_CLOSE}` }],
+      })
+      changed = true
+      continue
+    }
+    output.push(message)
+  }
+  if (!changed) return built
+  return { ...built, body: JSON.stringify({ ...record, messages: output }) }
+}
+
 /**
  * Build the pinned Claude Code request for one attempt.
  * @param options - the caller's generate options.
@@ -452,6 +588,10 @@ export function assertPolicyRequestShape(messages: readonly TranslatableMessage[
  * @param identityLine - the deployment's own identity line, when it configured one.
  * @param fast - whether this session selected the fast tier.
  * @param policy - the caller's resolved policy, when it stated one.
+ * @param dropThinkingBefore - the recovered boundary; messages at or before it omit
+ *   their recorded thinking signatures instead of replaying a replaced prefix.
+ * @param omitAllThinking - omit every thinking signature in this request, used when the
+ *   route carries no thinking parameter and cannot ask the provider to drop blocks.
  * @returns the built request: pinned URL, header plan, and serialized body.
  */
 export async function buildClaudeWireRequest(
@@ -466,6 +606,8 @@ export async function buildClaudeWireRequest(
   identityLine?: string,
   fast = false,
   policy?: ClaudeEnginePolicy,
+  dropThinkingBefore?: string,
+  omitAllThinking = false,
 ): Promise<BuiltClaudeCodeRequest> {
   const sessionId = continuation.sessionId
   if (session.deviceId === undefined || session.accountUuid === undefined) {
@@ -556,6 +698,14 @@ export async function buildClaudeWireRequest(
   // The ordinal of the user prompt this request serves. A tool continuation repeats the
   // anchor it started under, so the turn state below and the prompt id always agree.
   const turn = promptTurn(messages)
+  const dropThinking = omitAllThinking
+    ? () => true
+    : dropThinkingBefore === undefined
+      ? undefined
+      : (message: TranslatableMessage) => isAtOrBeforeBoundary(
+        message.id === undefined ? undefined : String(message.id),
+        dropThinkingBefore,
+      )
   const built = await buildClaudeCodeRequest({
     accessToken: session.accessToken,
     model: options.model,
@@ -571,6 +721,7 @@ export async function buildClaudeWireRequest(
       // message is refused by the caller's own gate rather than degraded into a top-level prompt.
       supportsMidConversationSystem(options.model, CLAUDE_CODE_2_1_288_PROFILE)
         && resolveSuppressBetas(policy) === undefined,
+      dropThinking,
     ),
     system,
     ...tools === undefined ? {} : { tools },

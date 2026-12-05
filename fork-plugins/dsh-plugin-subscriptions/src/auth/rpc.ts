@@ -19,6 +19,7 @@ import type { SpeedTier } from '../model-defaults.js'
 import type { ProviderUsage, ResetCreditConsumeResult, ResetCreditList } from '../providers/common.js'
 import type { ProxyConfigView, ProxyDraft, ProxyInput, ProxyTestResult } from '../http.js'
 import type { ControlRequirements } from '../claude-core/control-requirements.js'
+import type { ClaudeRecoveryController } from '../providers/claude-session-recovery.js'
 
 /**
  * Endpoint-name prefix under the shared `/api` channel: endpoint `status`
@@ -39,6 +40,7 @@ const SUBSCRIPTIONS_AUTH_ENDPOINTS = [
   'speed', 'setSpeed',
   'proxyGet', 'proxySet', 'proxyTest',
   'setModelDefault',
+  'claudeRecover',
 ] as const
 
 /** Media types the attachment store accepts (ImageMediaType). */
@@ -922,6 +924,16 @@ function readForce(payload: unknown): boolean {
   return readRefreshFlag(payload, 'force')
 }
 
+/** The session a recovery command targets is stated by the caller, never inferred. */
+function readSessionId(payload: unknown): string {
+  if (typeof payload !== 'object' || payload === null) throw new BadRequest('payload must be an object')
+  const sessionId = (payload as Record<string, unknown>).sessionId
+  if (typeof sessionId !== 'string' || sessionId.length === 0) {
+    throw new BadRequest('payload.sessionId must be a non-empty string')
+  }
+  return sessionId
+}
+
 /** Refresh flags are validated at the RPC boundary, never inferred from truthiness. */
 function readRefreshFlag(payload: unknown, key: 'force' | 'refresh'): boolean {
   if (typeof payload !== 'object' || payload === null) return false
@@ -1018,6 +1030,7 @@ async function dispatch(
   payload: unknown,
   signal: AbortSignal,
   providerSettings?: ProviderSettingsController,
+  recovery?: ClaudeRecoveryController,
 ): Promise<RpcResult<unknown>> {
   switch (endpoint) {
     case 'providerSettings':
@@ -1123,6 +1136,11 @@ async function dispatch(
         await modelDefaults.set(input.provider, input.model, input.effort)
       }
       return ok({ ok: true })
+    case 'claudeRecover': {
+      if (recovery === undefined) throw new BadRequest('claude recovery is unavailable')
+      recovery.arm(readSessionId(payload))
+      return ok({ armed: true })
+    }
     default:
       throw new BadRequest(`unknown /subscriptions-auth endpoint "${endpoint}"`)
   }
@@ -1143,6 +1161,7 @@ export function registerAuthRpc(
   proxy: ProxyConfigController | undefined = undefined,
   modelDefaults: ModelDefaultsController | undefined = undefined,
   providerSettings: ProviderSettingsController | undefined = undefined,
+  recovery: ClaudeRecoveryController | undefined = undefined,
 ): void {
   // `connection` is not in this plugin's inject list (headless compositions
   // lack it), so its startup order is unconstrained: defer registration until
@@ -1160,7 +1179,7 @@ export function registerAuthRpc(
     const connection = ctx.get('connection') as HostConnectionHandle
     const handler: FetchRpcHandler = async (endpoint, payload, signal) => {
       try {
-        return await dispatch(controller, speed, proxy, modelDefaults, endpoint, payload, signal, providerSettings)
+        return await dispatch(controller, speed, proxy, modelDefaults, endpoint, payload, signal, providerSettings, recovery)
       } catch (error) {
         return failure(error)
       }

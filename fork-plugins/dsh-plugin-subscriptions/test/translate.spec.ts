@@ -214,14 +214,15 @@ test('resolveImages: passthrough, loud failure without attachments, and resoluti
 
 test('V4 tool messages keep their call identity, error flag and request-only user input', async () => {
   const callId = ToolCallId('v4-call')
+  const toolResult = createToolResultMessage({ callId, isError: true, content: [{ type: 'text', text: 'failed' }] })
   const input: RequestMessage[] = [
     { role: 'user', content: [{ type: 'text', text: 'start' }] },
-    createToolResultMessage({ callId, isError: true, content: [{ type: 'text', text: 'failed' }] }),
+    toolResult,
   ]
   const resolved = await resolveImages(input, undefined)
   assert.equal(resolved[0], input[0])
   assert.deepEqual(resolved[1], {
-    role: 'user', source: { kind: 'tool', callId },
+    role: 'user', source: { kind: 'tool', callId }, id: toolResult.id,
     content: [{ type: 'tool-result', toolCallId: callId, isError: true, content: [{ type: 'text', text: 'failed' }] }],
   })
   assert.deepEqual(toChatMessages(resolved), [

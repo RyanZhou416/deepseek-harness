@@ -161,6 +161,7 @@ import {
 } from './providers/claude.js'
 import { ClaudeMaintenanceController } from './providers/claude-maintenance.js'
 import { ClaudeContinuationState } from './providers/claude-continuation-state.js'
+import { ClaudeSessionRecovery } from './providers/claude-session-recovery.js'
 import { LOCAL_CONTINUATION_STATE_UNAVAILABLE } from './providers/claude-continuation-io.js'
 import type { ClaudeContinuationReadiness } from './providers/claude.js'
 import { ClaudeProtocolBlockStore } from './providers/claude-protocol-state.js'
@@ -2353,6 +2354,9 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
   const handles = new Map<string, AdapterRegistrationHandle>()
   // The constructed adapters, for the pool route to fail over between.
   const adapters = new Map<ProviderId, AccountAwareAdapter>()
+  // The `/claude-recover` command's durable state: the Claude adapter reads it
+  // while assembling, and the Host endpoint arms one session.
+  const claudeRecovery = new ClaudeSessionRecovery()
   // Per-provider account token managers; also the pool's account lists.
   const accountTokens = new Map<ProviderId, AccountTokenManager<StoredSession>>()
   // Pool state, assigned when the pool route registers below; read here so an
@@ -2804,6 +2808,9 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
           tokens,
           discovery: !overridden.has('claude'),
           onWarn,
+          onRawError: (message: string): void => {
+            ctx.logger.error(`dsh-plugin-subscriptions: ${message}`)
+          },
           resolveAttachments,
           catalogStore: catalogStore('claude', { onWarn }),
           usageObserverFor: account => poolUsage?.captureUnifiedObserver('claude', account) ?? (() => {}),
@@ -2815,6 +2822,7 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
           // adopted policy_limits state: a confirmed HIPAA taint withholds the pinned
           // mid-conversation betas, and every other account states nothing.
           requestPolicy: ({ account }) => claudeRequestPolicyFor(claudePolicyLimits?.status(account)),
+          recovery: claudeRecovery,
           maintenance: {
             // The seam the live-session binding and the policy gate hang off: it is
             // awaited before the first wire request, and a refusal throws so the
@@ -3611,7 +3619,7 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
       poolAdapter?.invalidate()
       for (const [route, handle] of handles) handle.replace([route])
     },
-  })
+  }, claudeRecovery)
 
   // Proactively keep legacy-writeback Claude accounts synced with Claude Code's own store
   // (Keychain/file) every 5 minutes, so a session left idle between requests does not go stale

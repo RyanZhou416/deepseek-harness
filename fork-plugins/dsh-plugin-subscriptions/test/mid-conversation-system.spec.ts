@@ -15,8 +15,8 @@ function conversation(): TranslatableMessage[] {
   return [
     { role: 'system', content: [{ type: 'text', text: 'opening instruction' }] },
     { role: 'user', content: [{ type: 'text', text: 'hello' }] },
-    { role: 'assistant', content: [{ type: 'text', text: 'hi' }] },
     { role: 'system', content: [{ type: 'text', text: 'mid-conversation context' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'hi' }] },
     { role: 'user', content: [{ type: 'text', text: 'again' }] },
   ]
 }
@@ -33,7 +33,7 @@ test('a capable model receives mid-conversation context as a system message', ()
   // rather than folding it into another message.
   assert.equal(system[0]?.content, 'mid-conversation context')
   assert.equal(system[0]?.clear_at, 'next_user_message')
-  assert.deepEqual(wire.map(message => message.role), ['user', 'assistant', 'system', 'user'])
+  assert.deepEqual(wire.map(message => message.role), ['user', 'system', 'assistant', 'user'])
 })
 
 test('a model without the capability keeps the reminder-block fallback', () => {
@@ -49,7 +49,7 @@ test('a model without the capability keeps the reminder-block fallback', () => {
   assert.match(text, /<system-reminder>mid-conversation context<\/system-reminder>/)
 })
 
-test('a mid-conversation system message never merges with its neighbours', () => {
+test('two adjacent system messages use the reminder form', () => {
   const wire = toAnthropicMessages([
     { role: 'user', content: [{ type: 'text', text: 'one' }] },
     { role: 'system', content: [{ type: 'text', text: 'note' }] },
@@ -57,7 +57,34 @@ test('a mid-conversation system message never merges with its neighbours', () =>
     { role: 'user', content: [{ type: 'text', text: 'two' }] },
   ], 'claude-opus-5', true)
 
-  assert.deepEqual(wire.map(message => message.role), ['user', 'system', 'system', 'user'])
+  // Neither is sandwiched between a user and an assistant, so both become
+  // user-role reminders rather than a system role the provider refuses.
+  assert.deepEqual(wire.map(message => message.role), ['user'])
+  assert.match(JSON.stringify(wire), /<system-reminder>note<\/system-reminder>/)
+  assert.match(JSON.stringify(wire), /<system-reminder>another note<\/system-reminder>/)
+})
+
+test('a system message after a user but before another user uses the reminder form', () => {
+  const wire = toAnthropicMessages([
+    { role: 'user', content: [{ type: 'text', text: 'one' }] },
+    { role: 'system', content: [{ type: 'text', text: 'persona update' }] },
+    { role: 'user', content: [{ type: 'text', text: 'two' }] },
+  ], 'claude-opus-5', true)
+
+  assert.deepEqual(wire.map(message => message.role), ['user'])
+  assert.match(JSON.stringify(wire), /<system-reminder>persona update<\/system-reminder>/)
+})
+
+test('a system message after an assistant text uses the reminder form', () => {
+  const wire = toAnthropicMessages([
+    { role: 'user', content: [{ type: 'text', text: 'one' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'two' }] },
+    { role: 'system', content: [{ type: 'text', text: 'apply patch guidance' }] },
+    { role: 'user', content: [{ type: 'text', text: 'three' }] },
+  ], 'claude-opus-5', true)
+
+  assert.deepEqual(wire.map(message => message.role), ['user', 'assistant', 'user'])
+  assert.match(JSON.stringify(wire), /<system-reminder>apply patch guidance<\/system-reminder>/)
 })
 
 test('dated and dotted ids normalize to the same catalogue decision', () => {
@@ -114,8 +141,8 @@ test('a marked capable model gets the mid-conversation form from the same predic
   // The caller answers with the marker-stripped predicate, so a marked id cannot send the
   // in-history form without the beta the builder composes for the plain id.
   const wire = toAnthropicMessages(conversation(), 'claude-sonnet-5[1m]', true)
-  assert.deepEqual(wire.map(message => message.role), ['user', 'assistant', 'system', 'user'])
-  assert.equal(wire[2]?.clear_at, 'next_user_message')
+  assert.deepEqual(wire.map(message => message.role), ['user', 'system', 'assistant', 'user'])
+  assert.equal(wire[1]?.clear_at, 'next_user_message')
 })
 
 /** One account session; this test never reaches the transport. */

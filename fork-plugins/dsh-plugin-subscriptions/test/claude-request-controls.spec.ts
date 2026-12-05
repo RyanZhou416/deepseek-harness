@@ -65,8 +65,8 @@ function history(): TranslatableMessage[] {
 function midConversationHistory(): TranslatableMessage[] {
   return [
     { role: 'user', content: [{ type: 'text', text: 'hello' }] },
-    { role: 'assistant', content: [{ type: 'text', text: 'hi' }] },
     { role: 'system', content: [{ type: 'text', text: 'mid-conversation context' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'hi' }] },
     { role: 'user', content: [{ type: 'text', text: 'again' }] },
   ]
 }
@@ -302,7 +302,7 @@ test('a capable model and its marked ids decide the mid-conversation form the sa
     assert.equal(system[0]?.content, 'mid-conversation context')
     // The form is the client's: the context rides a system-role message in place, ahead of
     // the turn that follows it, rather than merging into a neighbour.
-    assert.deepEqual(messages.map(message => message.role), ['user', 'assistant', 'system', 'user'])
+    assert.deepEqual(messages.map(message => message.role), ['user', 'system', 'assistant', 'user'])
     // The pinned builder's cache-control pass keeps the message's own field, so the
     // translated `clear_at` reaches the wire beside the two betas that declare it.
     assert.equal((system[0] as { clear_at?: string } | undefined)?.clear_at, 'next_user_message')

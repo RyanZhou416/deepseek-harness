@@ -6,6 +6,9 @@
  */
 
 import { createHash } from 'node:crypto'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { EMPTY_RESPONSE_CODE, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions,
@@ -41,8 +44,11 @@ import {
   boundedTwoLevelMap,
   buildClaudeWireRequest,
   mapClaudeWireError,
+  sanitizeClaudeSystemPlacement,
+  withDropBlock,
 } from './claude-wire.js'
 import type { ClaudeWireContinuation } from './claude-wire.js'
+import type { ClaudeRecoveryPort } from './claude-session-recovery.js'
 import {
   CLAUDE_REQUEST_RECORD_CONTEXT_REQUIRED,
   CLAUDE_WIRE_RECORD_LIBRARY,
@@ -1888,6 +1894,13 @@ interface ClaudeAdapterOptions {
    * @returns the policy to apply to this request.
    */
   requestPolicy?: (input: { account: string; sessionId?: string }) => ClaudeEnginePolicy
+  /**
+   * Durable per-session recovery state for the `/claude-recover` command.
+   *
+   * Absent disables recovery; the Host always supplies it on the subscription
+   * route, and a request reads it synchronously while assembling.
+   */
+  recovery?: ClaudeRecoveryPort
   /** Identity line a Claude request carries in place of the harness identity section. */
   identityLine?: string
   models: readonly ModelEntry[]
@@ -1901,6 +1914,11 @@ interface ClaudeAdapterOptions {
   /** Stable hashed OS identity supplier; defaults to this host, never a request/model input. */
   deviceFingerprint?: () => string
   onWarn?: (message: string) => void
+  /**
+   * Raw failure sink: the complete provider response plus a file containing
+   * the exact request. Used for diagnosis; the Host wires it to its error log.
+   */
+  onRawError?: (message: string) => void
   /** How long this route may hold a turn open waiting for a rate-limit window; defaults to waiting on, six-hour ceiling. */
   rateLimit?: RateLimitWait
   /** Resolve the attachment service per request; absent means image requests fail loudly. */
@@ -2755,6 +2773,12 @@ export class ClaudeAdapter extends PoolBackedAdapter {
     if (requestPolicy?.suppressMidConversationSystem === true) {
       assertPolicyRequestShape(messages, options.model)
     }
+    // Only the conversation request carries the history whose prefix changed;
+    // a title or compaction request must not consume the one-shot arm.
+    const recoveryState = options.sessionId === undefined || (options.purpose ?? 'conversation') !== 'conversation'
+      ? undefined
+      : this.options.recovery?.state(options.sessionId)
+    const recovering = recoveryState?.armed === true
     let built: BuiltClaudeCodeRequest
     try {
       // Every continuation fact is explicit: the wire session this span committed, the pin it
@@ -2766,9 +2790,19 @@ export class ClaudeAdapter extends PoolBackedAdapter {
       }
       built = await buildClaudeWireRequest(
         options, identitySession, messages, maxTokens, thinking, effort, wire, chainAccount,
-        this.options.identityLine, fast, requestPolicy,
+        this.options.identityLine, fast, requestPolicy, recoveryState?.boundary,
+        recovering && thinking === undefined,
       )
+      // A recovery request keeps the stale blocks on the wire and asks the
+      // provider to drop them; the pinned builder never emits that directive,
+      // so it is added to the request it just produced.
+      if (recovering && thinking !== undefined) built = withDropBlock(built)
+      // Final placement guard: the provider refuses a mid-conversation system
+      // role outside its user/assistant window, so rewrite any such message to
+      // a user reminder before the body is recorded and sent.
+      built = sanitizeClaudeSystemPlacement(built)
     } catch (error: unknown) {
+      this.logRawClaudeException(error, options)
       const mapped = mapClaudeWireError(error, messages)
       if (mapped !== undefined) throw mapped
       throw error
@@ -2801,11 +2835,127 @@ export class ClaudeAdapter extends PoolBackedAdapter {
     // any response is retryable through the Host's transport policy; delivered output remains a
     // hard stop in claudeStreamFailure.
     onSend()
-    return await fetchFn(built.url, {
-      method: built.method,
-      headers: Object.fromEntries(built.headers),
-      body: built.body,
-      signal,
-    })
+    let response: Response
+    try {
+      response = await fetchFn(built.url, {
+        method: built.method,
+        headers: Object.fromEntries(built.headers),
+        body: built.body,
+        signal,
+      })
+    } catch (error: unknown) {
+      this.logRawClaudeException(error, options, built)
+      throw error
+    }
+    if (!response.ok) await this.logRawClaudeFailure(response, built, options)
+    if (recovering && response.ok && options.sessionId !== undefined) {
+      const boundary = options.messages.at(-1)?.id
+      // Without an identity to anchor it the recovery would have to arm again
+      // for the next request; the successful one already cleared the mismatch,
+      // so only a boundary that exists is recorded.
+      if (boundary !== undefined) this.options.recovery?.complete(options.sessionId, String(boundary))
+    }
+    return response
+  }
+
+  /**
+   * Print a request-assembly or transport exception with its full stack.
+   *
+   * These fail before the provider answers, so the HTTP dump above does not see
+   * them; the Host log still gets the exact error and the request identity.
+   * @param error - the thrown value.
+   * @param options - the generate call the request belongs to.
+   * @param built - the request, when assembly had already produced one.
+   */
+  private logRawClaudeException(
+    error: unknown,
+    options: GenerateOptions,
+    built?: BuiltClaudeCodeRequest,
+  ): void {
+    const sink = this.options.onRawError ?? this.options.onWarn
+    if (sink === undefined) return
+    const detail = error instanceof Error
+      ? `${error.name}: ${error.message}\n${error.stack ?? '(no stack)'}`
+      : String(error)
+    const bytes = built === undefined ? '' : ` request body bytes: ${String(Buffer.byteLength(built.body, 'utf8'))};`
+    sink(`claude raw exception: model ${options.model} purpose ${options.purpose ?? 'conversation'} session ${options.sessionId ?? 'unknown'}${bytes}\n${detail}`)
+  }
+
+  /**
+   * Dump one failed Claude HTTP exchange verbatim.
+   *
+   * The provider's error body is the only statement of why a request was
+   * refused, and the normal message deliberately drops it. This path prints the
+   * complete response (status, headers, body) to the Host log and writes the
+   * complete request beside it, headers included, so a refusal is diagnosable
+   * without guessing or redacting which part of it failed.
+   * @param response - the failed response, still unread by the caller.
+   * @param built - the exact request that was sent.
+   * @param options - the generate call the request belongs to.
+   */
+  private async logRawClaudeFailure(
+    response: Response,
+    built: BuiltClaudeCodeRequest,
+    options: GenerateOptions,
+  ): Promise<void> {
+    const sink = this.options.onRawError ?? this.options.onWarn
+    if (sink === undefined) return
+    const clone = response.clone()
+    let responseBody: string
+    try {
+      responseBody = await clone.text()
+    } catch (error) {
+      responseBody = `(response body read failed: ${String(error)})`
+    }
+    const responseHeaders: Record<string, string> = {}
+    response.headers.forEach((value, name) => { responseHeaders[name] = value })
+    const requestHeaders = Object.fromEntries(built.headers) as Record<string, string>
+    let toolSummary = '(request body is not JSON)'
+    try {
+      const parsed = JSON.parse(built.body) as {
+        tools?: readonly { name?: unknown }[]
+        max_tokens?: unknown
+        thinking?: unknown
+      }
+      const names = (parsed.tools ?? [])
+        .map(tool => tool.name)
+        .filter((name): name is string => typeof name === 'string')
+      toolSummary = `${String(names.length)} tools: ${names.join(', ')}`
+    } catch (error) {
+      toolSummary = `(request body parse failed: ${String(error)})`
+    }
+    const bytes = Buffer.byteLength(built.body, 'utf8')
+    const file = dshHomePath('plugins', 'subscriptions', 'claude-raw-error-last.txt')
+    const report = [
+      `[claude raw failure] ${new Date().toISOString()}`,
+      `status: ${String(response.status)} ${response.statusText}`,
+      `url: ${built.url}`,
+      `model: ${options.model}`,
+      `purpose: ${options.purpose ?? 'conversation'}`,
+      `sessionId: ${options.sessionId ?? 'unknown'}`,
+      `request body bytes: ${String(bytes)}`,
+      `request tools: ${toolSummary}`,
+      `request headers: ${JSON.stringify(requestHeaders)}`,
+      `response headers: ${JSON.stringify(responseHeaders)}`,
+      'response body:',
+      responseBody,
+      'request body:',
+      built.body,
+    ].join('\n')
+    try {
+      mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(file, report, 'utf8')
+    } catch (error) {
+      sink(`dsh-plugin-subscriptions: could not write raw Claude failure file ${file}: ${String(error)}`)
+    }
+    sink([
+      `claude raw failure: HTTP ${String(response.status)} ${response.statusText} ${built.url}`,
+      `model: ${options.model} purpose: ${options.purpose ?? 'conversation'} session: ${options.sessionId ?? 'unknown'}`,
+      `request body bytes: ${String(bytes)}; ${toolSummary}`,
+      `response headers: ${JSON.stringify(responseHeaders)}`,
+      'response body:',
+      responseBody,
+      `full request/response: ${file}`,
+    ].join('\n'))
   }
 }
