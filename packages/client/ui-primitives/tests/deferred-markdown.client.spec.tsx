@@ -2,7 +2,7 @@
 
 import { act, cleanup, render, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { recheckDeferredMarkdown } from '../src/markdown/useDeferredMarkdown.ts'
+import { recheckDeferredMarkdown } from '../src/client/markdown/useDeferredMarkdown.ts'
 import { MarkdownText } from './markdown-test-components.tsx'
 
 class IntersectionObserverStub {

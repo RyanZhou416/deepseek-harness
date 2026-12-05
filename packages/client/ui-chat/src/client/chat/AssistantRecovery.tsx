@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import type { AssistantBlock } from '@deepseek-ai/dsh-client-ui-conversation/client'
-import type { OccurrenceRecovery, TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
+import type { OccurrenceRecovery, TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ChatNode } from '../contract/chat-nodes.ts'
 
 /**

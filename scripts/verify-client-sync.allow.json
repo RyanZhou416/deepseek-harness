@@ -8,6 +8,7 @@
   "stale-read:packages/client/ui-reference:workspaceFiles.stat": "Read when a reference is resolved for insertion; not retained.",
   "stale-read:packages/client/ui-sidebar-files:workspaceFiles.list": "Directory nodes re-list on every workspace change-feed notice, and the feed sends a refresh notice after each reopen (packages/api/workspace-files change-feed).",
   "stale-read:packages/client/ui-sidebar-files:workspaceFiles.search": "Read per search query.",
+  "stale-read:packages/experimental/client-ui-office-frame-forwarding:officePreview.availability": "Desktop-only probe checked once on mount to decide whether native Office preview is registered; host locality is static for the lifetime of one connection.",
   "stale-read:packages/experimental/deepseek-chat-import:deepseekChatImport.limits": "Read at the start of each import.",
   "stream-gives-up:packages/api/remote-access/src/client/mount.ts": "Reached only on a terminal stream failure (an end before the opening snapshot or a non-carrier error); carrier losses and restarting services reopen, and the Host waits for pending reloads before answering an open.",
   "stream-gives-up:packages/experimental/inspector/src/client/plugin.ts": "Experimental developer tool; the bootstrap is read again on every connection/reset.",

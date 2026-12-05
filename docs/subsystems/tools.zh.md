@@ -137,6 +137,8 @@ interface ToolGuidance {
   readonly text: string | ((available: readonly string[]) => string)
   /** Notice for Sessions that saw the section once no registration of it remains. */
   readonly retirement?: string
+  /** Whether the section belongs to the stable prompt prefix ahead of dynamic sections. */
+  readonly stable?: boolean
 }
 ```
 

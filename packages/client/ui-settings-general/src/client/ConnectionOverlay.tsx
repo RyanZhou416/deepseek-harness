@@ -1,10 +1,10 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import type { ConnectionState } from '@deepseek-ai/dsh-client-connection/client'
-import { ConnectionIndicator } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { ConnectionIndicatorState } from '@deepseek-ai/dsh-client-ui-primitives'
+import { ConnectionIndicator } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { ConnectionIndicatorState } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {
   HostObservable, InjectFace, PropsLocale, PropsRuntime,
-} from '@deepseek-ai/dsh-client-ui-slots'
+} from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SettingsKey } from './locales.ts'
 import css from './ConnectionOverlay.module.css'
 

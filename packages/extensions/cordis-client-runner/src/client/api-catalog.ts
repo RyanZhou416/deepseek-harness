@@ -185,7 +185,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       {
         signature: 'retain(target: SessionTarget, options: SessionRetainOptions): SessionReference',
         description: 'Retain an exact Client generation and start its shared initial history opening.',
-        parameters: [{ name: 'target', description: 'known identity or durable direct-parent address.' }, { name: 'options', description: 'required consumer source and optional independent waiter cancellation.' }],
+        parameters: [{ name: 'target', description: 'known identity or durable direct-parent address.' }, { name: 'options', description: 'required consumer source, optional independent waiter cancellation, and optional provisional acceptance of a catalog-unconfirmed identity.' }],
         returns: 'an owned reference immediately; await `reference.ready` when the initial open attempt must settle first.',
       },
       {
@@ -202,9 +202,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
       {
         signature: 'refreshProjections(sessionId: SessionId): Promise<void>',
-        description: 'Read projections without starting migration; retry failed or migration-deferred reads.',
-        parameters: [{ name: 'sessionId', description: 'Session to inspect without opening its conversation.' }],
-        returns: 'completion of the current or newly started refresh.',
+        description: 'Request exact whole-log projections for one Session without starting migration. Statistics and Context surfaces call this on an explicit user action that needs whole-session values; it is not mounted behavior. A generation that is already exact (a cache-hit opening baseline, a control baseline, or a completed read), a Session already read in this Host generation, and a terminal access refusal are satisfied without another read. A pending request belongs to the current Host generation and stops when its Session leaves the view.',
+        parameters: [{ name: 'sessionId', description: 'Session whose exact projections are requested.' }],
+        returns: 'completion of the current or newly started read.',
       },
       {
         signature: 'search( query: string, signal: AbortSignal, ): Promise<RemoteResult<{ items: SessionSearchResultItem[]; hasMore: boolean }>>',
@@ -677,11 +677,11 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'ISession',
-    declaration: 'export interface ISession {\n    readonly sessionId: SessionId;\n    readonly projections: ProjectionsFace;\n    beginSubmission(input: BeginSubmissionInput): SubmissionHandle;\n    prompt(content: PromptContentPart[], mode: \'queue\' | \'steer\', signal?: AbortSignal, requestId?: SessionRequestId): Promise<RemoteResult<{\n        accepted: true;\n    }>>;\n    readAttachment(attachment: ImageAttachmentRef): Promise<RemoteResult<{\n        attachment: ImageAttachmentRef;\n        data: Uint8Array;\n    }>>;\n    updateQueue(itemId: MessageId, action: QueueAction): Promise<RemoteResult<{\n        accepted: true;\n    }>>;\n    cancel(): Promise<RemoteResult<{\n        accepted: true;\n    }>>;\n    rename(title: string): Promise<RemoteResult<{\n        title: string;\n        seq: SessionSeq;\n    }>>;\n    loadOlder(options?: {\n        deferConsumption?: boolean;\n    }): Promise<void>;\n    consumeOlder(): boolean;\n    loadThrough(seq: SessionSeq): Promise<void>;\n    command(line: string): Promise<RemoteResult<{\n        matched: boolean;\n    }>>;\n}',
+    declaration: 'export interface ISession {\n    readonly sessionId: SessionId;\n    readonly projections: ProjectionsFace;\n    requestExactProjections(): void;\n    beginSubmission(input: BeginSubmissionInput): SubmissionHandle;\n    prompt(content: PromptContentPart[], mode: \'queue\' | \'steer\', signal?: AbortSignal, requestId?: SessionRequestId): Promise<RemoteResult<{\n        accepted: true;\n    }>>;\n    readAttachment(attachment: ImageAttachmentRef): Promise<RemoteResult<{\n        attachment: ImageAttachmentRef;\n        data: Uint8Array;\n    }>>;\n    updateQueue(itemId: MessageId, action: QueueAction): Promise<RemoteResult<{\n        accepted: true;\n    }>>;\n    cancel(): Promise<RemoteResult<{\n        accepted: true;\n    }>>;\n    rename(title: string): Promise<RemoteResult<{\n        title: string;\n        seq: SessionSeq;\n    }>>;\n    loadOlder(options?: {\n        deferConsumption?: boolean;\n    }): Promise<void>;\n    requireEventDetails(): () => void;\n    consumeOlder(): boolean;\n    loadThrough(seq: SessionSeq): Promise<void>;\n    command(line: string): Promise<RemoteResult<{\n        matched: boolean;\n    }>>;\n}',
   },
   {
     name: 'ISessions',
-    declaration: 'export interface ISessions {\n    readonly list: ObservableSnapshot<SessionListState>;\n    retain(target: SessionTarget, options: SessionRetainOptions): SessionReference;\n    using<T>(target: SessionTarget, options: SessionRetainOptions, operation: (reference: SessionReference) => T | Promise<T>): Promise<T>;\n    retainInfo(id: SessionId): ObservableSnapshot<SessionRetainInfo>;\n    readonly searchResultLimit: number;\n    create(opts?: {\n        workspaceId?: WorkspaceId;\n        cwd?: string;\n        sessionId?: SessionId;\n        agentPreset?: string;\n    }): Promise<SessionId>;\n    subagentAddress(id: SessionId): SubagentAddress | undefined;\n    refreshProjections(sessionId: SessionId): Promise<void>;\n    refresh(): Promise<void>;\n    search(query: string, signal: AbortSignal): Promise<RemoteResult<{\n        items: SessionSearchResultItem[];\n        hasMore: boolean;\n    }>>;\n    fork(opts: {\n        sessionId: SessionId;\n        atSeq?: number;\n        increaseTitle?: boolean;\n        onCreated?: (childId: SessionId) => void;\n        allowMigration?: boolean;\n        origin?: \'side\';\n    }): Promise<SessionId>;\n    scope(id: SessionId): AgentContext | undefined;\n    scopeOf(ctx: Context): SessionId | undefined;\n    sessionOf(ctx: Context): SessionFace | undefined;\n    binding(id: SessionId): SessionBinding | undefined;\n}',
+    declaration: 'export interface ISessions {\n    readonly list: ObservableSnapshot<SessionListState>;\n    retain(target: SessionTarget, options: SessionRetainOptions): SessionReference;\n    using<T>(target: SessionTarget, options: SessionRetainOptions, operation: (reference: SessionReference) => T | Promise<T>): Promise<T>;\n    retainInfo(id: SessionId): ObservableSnapshot<SessionRetainInfo>;\n    readonly searchResultLimit: number;\n    create(opts?: {\n        workspaceId?: WorkspaceId;\n        cwd?: string;\n        sessionId?: SessionId;\n        agentPreset?: string;\n    }): Promise<SessionId>;\n    subagentAddress(id: SessionId): SubagentAddress | undefined;\n    refreshProjections(sessionId: SessionId): Promise<void>;\n    loadProjectionPage(sessionId: SessionId, key: string, limit: number): Promise<void>;\n    refresh(): Promise<void>;\n    refreshArchived(): Promise<void>;\n    search(query: string, signal: AbortSignal): Promise<RemoteResult<{\n        items: SessionSearchResultItem[];\n        hasMore: boolean;\n    }>>;\n    fork(opts: {\n        sessionId: SessionId;\n        atSeq?: number;\n        increaseTitle?: boolean;\n        onCreated?: (childId: SessionId) => void;\n        allowMigration?: boolean;\n        origin?: \'side\';\n    }): Promise<SessionId>;\n    editLastMessage(request: SessionEditLastMessageRequest): Promise<void>;\n    scope(id: SessionId): AgentContext | undefined;\n    scopeOf(ctx: Context): SessionId | undefined;\n    sessionOf(ctx: Context): SessionFace | undefined;\n    binding(id: SessionId): SessionBinding | undefined;\n}',
   },
   {
     name: 'KeyedHooksSources',
@@ -796,6 +796,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type PendingSubmissionRetirement = {\n    readonly reason: \'observed\';\n    readonly attachments: readonly (ImageAttachmentRef | FileAttachmentRef)[];\n} | {\n    readonly reason: \'failed\';\n};',
   },
   {
+    name: 'ProjectionAvailability',
+    declaration: 'export type ProjectionAvailability = {\n    readonly state: \'unavailable\';\n    readonly reason: ProjectionUnavailableReason;\n} | {\n    readonly state: \'loading\';\n    readonly reason: ProjectionUnavailableReason;\n} | {\n    readonly state: \'exact\';\n    readonly asOfSeq: ProjectionWatermark;\n};',
+  },
+  {
     name: 'ProjectionsBaseline',
     declaration: 'export interface ProjectionsBaseline {\n    asOfSeq: SessionSeqCursor;\n    values: Readonly<Record<string, unknown>>;\n}',
   },
@@ -804,8 +808,16 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ProjectionsFace {\n    faceOf(key: string): ObservableSnapshot<unknown>;\n}',
   },
   {
+    name: 'ProjectionUnavailableReason',
+    declaration: 'export type ProjectionUnavailableReason = \'opening-absent\' | \'read-failed\' | \'refused\';',
+  },
+  {
     name: 'ProjectionValueStore',
-    declaration: 'export class ProjectionValueStore {\n    faceOf(key: string): ObservableSnapshot<unknown>;\n    get(key: string): unknown;\n    seqOf(key: string): SessionSeqCursor | undefined;\n    values(): Readonly<Partial<SessionProjectionMap>>;\n    subscribeAny(listener: () => void): () => void;\n    apply(key: string, value: unknown, seq: SessionSeqCursor): void;\n    applyCached(values: Readonly<Record<string, unknown>>): void;\n    seed(baseline: ProjectionsBaseline): void;\n    clear(): void;\n}',
+    declaration: 'export class ProjectionValueStore {\n    faceOf(key: string): ObservableSnapshot<unknown>;\n    get(key: string): unknown;\n    seqOf(key: string): SessionSeqCursor | undefined;\n    values(): Readonly<Partial<SessionProjectionMap>>;\n    subscribeAny(listener: () => void): () => void;\n    availability(): ProjectionAvailability;\n    subscribeAvailability(listener: () => void): () => void;\n    markLoading(reason: ProjectionUnavailableReason): void;\n    markUnavailable(reason: ProjectionUnavailableReason): void;\n    apply(key: string, value: unknown, seq: SessionSeqCursor): boolean;\n    applyCached(values: Readonly<Record<string, unknown>>): void;\n    applySummary(baseline: ProjectionsBaseline): boolean;\n    seed(baseline: ProjectionsBaseline): boolean;\n    clear(): void;\n}',
+  },
+  {
+    name: 'ProjectionWatermark',
+    declaration: 'export type ProjectionWatermark = number;',
   },
   {
     name: 'PromptContentPart',
@@ -893,7 +905,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'Session',
-    declaration: 'export class Session implements SessionFace {\n    readonly projections: ProjectionValueStore;\n    readonly eventSource;\n    constructor(readonly sessionId: SessionId, private readonly remote: SessionRemotes, private readonly options: SessionOptions = {});\n    bindScope(actx: Context): void;\n    unbindScope(): void;\n    beginSubmission(input: BeginSubmissionInput): SubmissionHandle;\n    async prompt(content: PromptContentPart[], mode: \'queue\' | \'steer\', signal?: AbortSignal, requestId?: SessionRequestId): Promise<RemoteResult<{\n        accepted: true;\n    }>>;\n    async readAttachment(attachment: ImageAttachmentRef): Promise<RemoteResult<{\n        attachment: ImageAttachmentRef;\n        data: Uint8Array;\n    }>>;\n    async updateQueue(itemId: MessageId, action: QueueAction): Promise<RemoteResult<{\n        accepted: true;\n    }>>;\n    async cancel(): Promise<RemoteResult<{\n        accepted: true;\n    }>>;\n    async rename(title: string): Promise<RemoteResult<{\n        title: string;\n        seq: SessionSeq;\n    }>>;\n    async command(line: string): Promise<RemoteResult<{\n        matched: boolean;\n    }>>;\n    open(): Promise<void>;\n    async loadOlder(options?: {\n        deferConsumption?: boolean;\n    }): Promise<void>;\n    consumeOlder(): boolean;\n    loadThrough(seq: SessionSeq): Promise<void>;\n    async resync(): Promise<void>;\n    subscribe(listener: () => void): () => void;\n    getSnapshot(): SessionSnapshot;\n    handleRunning(running: boolean): void;\n    configureSubagent(address: SubagentAddress | undefined): void;\n    handleBlank(blank: boolean): void;\n    handleRemoved(): void;\n    handleAgentError(message: string): void;\n    bufferOlder(): void;\n    async disconnect(): Promise<void>;\n    async dispose(): Promise<void>;\n}',
+    declaration: 'export class Session implements SessionFace {\n    readonly projections: ProjectionValueStore;\n    readonly eventSource;\n    constructor(readonly sessionId: SessionId, private readonly remote: SessionRemotes, private readonly options: SessionOptions = {});\n    bindScope(actx: Context): void;\n    unbindScope(): void;\n    beginSubmission(input: BeginSubmissionInput): SubmissionHandle;\n    async prompt(content: PromptContentPart[], mode: \'queue\' | \'steer\', signal?: AbortSignal, requestId?: SessionRequestId): Promise<RemoteResult<{\n        accepted: true;\n    }>>;\n    async readAttachment(attachment: ImageAttachmentRef): Promise<RemoteResult<{\n        attachment: ImageAttachmentRef;\n        data: Uint8Array;\n    }>>;\n    async updateQueue(itemId: MessageId, action: QueueAction): Promise<RemoteResult<{\n        accepted: true;\n    }>>;\n    async cancel(): Promise<RemoteResult<{\n        accepted: true;\n    }>>;\n    async rename(title: string): Promise<RemoteResult<{\n        title: string;\n        seq: SessionSeq;\n    }>>;\n    async command(line: string): Promise<RemoteResult<{\n        matched: boolean;\n    }>>;\n    open(): Promise<void>;\n    requestExactProjections(): void;\n    async loadOlder(options?: {\n        deferConsumption?: boolean;\n    }): Promise<void>;\n    consumeOlder(): boolean;\n    loadThrough(seq: SessionSeq): Promise<void>;\n    async resync(): Promise<void>;\n    subscribe(listener: () => void): () => void;\n    getSnapshot(): SessionSnapshot;\n    projectionAvailability(): ProjectionAvailability;\n    handleRunning(running: boolean): void;\n    configureSubagent(address: SubagentAddress | undefined): void;\n    handleBlank(blank: boolean): void;\n    handleRemoved(): void;\n    handleAgentError(message: string): void;\n    bufferOlder(): void;\n    async disconnect(): Promise<void>;\n    async dispose(): Promise<void>;\n    requireEventDetails(): () => void;\n}',
   },
   {
     name: 'SessionAreaProps',
@@ -912,12 +924,16 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SessionCommandsRemote {\n    execute(agentId: SessionId, line: string, attachments: readonly CommandSubmitAttachment[], signal?: AbortSignal): Promise<RemoteResult<object | undefined>>;\n}',
   },
   {
+    name: 'SessionEditLastMessageRequest',
+    declaration: 'export interface SessionEditLastMessageRequest {\n    readonly sessionId: SessionId;\n    readonly seq: number;\n    readonly text: string;\n    readonly requestId: SessionRequestId;\n}',
+  },
+  {
     name: 'SessionEventChange',
-    declaration: 'export type SessionEventChange = {\n    readonly kind: \'replace\';\n    readonly entries: readonly SessionEventLikeEntry[];\n} | {\n    readonly kind: \'prepend\';\n    readonly entries: readonly SessionEventLikeEntry[];\n} | {\n    readonly kind: \'append\';\n    readonly entries: readonly SessionEventLikeEntry[];\n} | {\n    readonly kind: \'settle-assistant\';\n    readonly attemptId: LlmAttemptId;\n    readonly entry?: SessionAssistantSettlementEntry;\n};',
+    declaration: 'export type SessionEventChange = {\n    readonly kind: \'replace\';\n    readonly entries: readonly SessionEventLikeEntry[];\n} | {\n    readonly kind: \'prepend\';\n    readonly entries: readonly SessionEventLikeEntry[];\n} | {\n    readonly kind: \'append\';\n    readonly entries: readonly SessionEventLikeEntry[];\n} | {\n    readonly kind: \'insert-assistant\';\n    readonly entry: SessionAssistantSettlementEntry;\n} | {\n    readonly kind: \'settle-assistant\';\n    readonly attemptId: LlmAttemptId;\n    readonly entry?: SessionAssistantSettlementEntry;\n};',
   },
   {
     name: 'SessionEventLikeEntry',
-    declaration: 'export type SessionEventLikeEntry = {\n    readonly type: \'event\';\n    readonly event: SessionEvent;\n} | {\n    readonly type: \'transient\';\n    readonly event: AssistantLiveChunkEvent;\n};',
+    declaration: 'export type SessionEventLikeEntry = {\n    readonly type: \'event\';\n    readonly event: SessionEvent;\n    readonly elided?: true;\n} | {\n    readonly type: \'transient\';\n    readonly event: AssistantLiveChunkEvent;\n};',
   },
   {
     name: 'SessionEventSource',
@@ -949,11 +965,11 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionOptions',
-    declaration: 'export interface SessionOptions {\n    address?: SubagentAddress;\n    onEngaged?(session: Session): void;\n    projections?: ProjectionValueStore;\n}',
+    declaration: 'export interface SessionOptions {\n    address?: SubagentAddress;\n    onEngaged?(session: Session): void;\n    projections?: ProjectionValueStore;\n    onOpeningProjectionsAbsent?(session: Session): void;\n    onExactProjectionsRequested?(session: Session): void;\n}',
   },
   {
     name: 'SessionProjectionSnapshot',
-    declaration: 'export interface SessionProjectionSnapshot {\n    readonly values: Readonly<Partial<SessionProjectionViewValues>>;\n    readonly state: \'idle\' | \'loading\' | \'ready\' | \'migration-required\' | \'error\';\n    readonly error: RemoteFailure | null;\n}',
+    declaration: 'export interface SessionProjectionSnapshot {\n    readonly values: Readonly<Partial<SessionProjectionViewValues>>;\n    readonly state: \'idle\' | \'loading\' | \'ready\' | \'migration-required\' | \'error\';\n    readonly error: RemoteFailure | null;\n    readonly availability?: ProjectionAvailability;\n    readonly unread?: Readonly<Record<string, number>>;\n}',
   },
   {
     name: 'SessionProviderComponent',
@@ -997,7 +1013,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionRetainOptions',
-    declaration: 'export interface SessionRetainOptions {\n    readonly source: SessionReferenceSource;\n    readonly connection?: boolean | undefined;\n    readonly facets?: Readonly<Partial<Record<SessionRetainFacet, true>>> | undefined;\n    readonly signal?: AbortSignal | undefined;\n}',
+    declaration: 'export interface SessionRetainOptions {\n    readonly source: SessionReferenceSource;\n    readonly connection?: boolean | undefined;\n    readonly facets?: Readonly<Partial<Record<SessionRetainFacet, true>>> | undefined;\n    readonly signal?: AbortSignal | undefined;\n    readonly allowUnknown?: boolean;\n}',
   },
   {
     name: 'SessionSearchResultItem',
@@ -1005,7 +1021,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionSnapshot',
-    declaration: 'export interface SessionSnapshot {\n    readonly sessionId: SessionId;\n    readonly pendingSubmissions: readonly PendingSubmission[];\n    readonly running: boolean;\n    readonly subagent: {\n        readonly address: SubagentAddress;\n    } | null;\n    readonly removed: boolean;\n    readonly openState: OpenState;\n    readonly openError: RemoteFailure | null;\n    readonly hasMore: boolean;\n    readonly historyWasPartial: boolean;\n    readonly loadingOlder: boolean;\n    readonly historyLoadStatus: \'idle\' | \'loading\' | \'pendingConsumption\' | \'error\';\n    readonly promptError: PromptError | null;\n    readonly blank: boolean;\n    readonly lastAgentError: string | null;\n    readonly promptAttempted: boolean;\n    readonly awaitingFirstTurn: boolean;\n}',
+    declaration: 'export interface SessionSnapshot {\n    readonly sessionId: SessionId;\n    readonly pendingSubmissions: readonly PendingSubmission[];\n    readonly running: boolean;\n    readonly subagent: {\n        readonly address: SubagentAddress;\n    } | null;\n    readonly removed: boolean;\n    readonly openState: OpenState;\n    readonly openError: RemoteFailure | null;\n    readonly hasMore: boolean;\n    readonly historyWasPartial: boolean;\n    readonly loadingOlder: boolean;\n    readonly historyLoadStatus: \'idle\' | \'loading\' | \'pendingConsumption\' | \'error\';\n    readonly promptError: PromptError | null;\n    readonly blank: boolean;\n    readonly lastAgentError: string | null;\n    readonly promptAttempted: boolean;\n    readonly awaitingFirstTurn: boolean;\n    readonly projectionAvailability: ProjectionAvailability;\n}',
   },
   {
     name: 'SessionStandardProps',
@@ -1034,6 +1050,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SlotFactoryMap',
     declaration: 'export interface SlotFactoryMap {\n}',
+  },
+  {
+    name: 'SlotFailureScope',
+    declaration: 'export type SlotFailureScope = \'registration\' | \'occurrence\';',
   },
   {
     name: 'SlotInjectFace',
@@ -1081,7 +1101,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'StoredEntry',
-    declaration: 'export interface StoredEntry {\n    component: unknown;\n    options: {\n        key?: string;\n        id?: string;\n        order?: number;\n        label?: SlotLabel;\n        priority?: number;\n    };\n    select?: ((owner: never) => unknown) | undefined;\n    inject?: ((...args: never[]) => Record<string, unknown>) | undefined;\n    children?: Readonly<Record<string, SlotSpec<SlotEntryDef>>> | undefined;\n    store?: StoreDecl | undefined;\n    locale?: string | undefined;\n    registrant?: string | undefined;\n    module?: string | undefined;\n}',
+    declaration: 'export interface StoredEntry {\n    component: unknown;\n    options: {\n        key?: string;\n        id?: string;\n        order?: number;\n        label?: SlotLabel;\n        priority?: number;\n    };\n    select?: ((owner: never) => unknown) | undefined;\n    inject?: ((...args: never[]) => Record<string, unknown>) | undefined;\n    children?: Readonly<Record<string, SlotSpec<SlotEntryDef>>> | undefined;\n    store?: StoreDecl | undefined;\n    locale?: string | undefined;\n    failureScope?: SlotFailureScope | undefined;\n    registrant?: string | undefined;\n    module?: string | undefined;\n}',
   },
   {
     name: 'StoredFactory',

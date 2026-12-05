@@ -1,6 +1,6 @@
 /** Turn-aware DOM scrolling and geometry, without history-loading or follow policy. */
 import { useLayoutEffect, useRef, useState, type RefObject } from 'react'
-import { recheckDeferredMarkdown } from '@deepseek-ai/dsh-client-ui-primitives'
+import { recheckDeferredMarkdown } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ChatScrollPosition } from '../contract/slots.ts'
 import type { ChatSnapshot } from '../contract/snapshot.ts'
 import { createFlowMotion, type InputFoldBox, type InputFoldDriver } from './flow-motion.ts'

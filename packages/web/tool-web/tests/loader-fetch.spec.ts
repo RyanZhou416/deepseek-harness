@@ -8,12 +8,15 @@ import Loader from '@deepseek-ai/cordis-plugin-loader'
 import Include from '@deepseek-ai/cordis-plugin-include'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import * as systemPrompt from '@deepseek-ai/dsh-system-prompt'
 import * as tools from '@deepseek-ai/dsh-tools'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import * as web from '@deepseek-ai/dsh-web'
 import * as fetchHttp from '@deepseek-ai/dsh-web-fetch-http'
 import * as toolWeb from '@deepseek-ai/dsh-tool-web'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import AgentRegistry, { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 
 let context: Context | undefined
@@ -52,8 +55,11 @@ describe('web_fetch real Loader composition', () => {
     ctx.baseUrl = new URL('./fixtures/', import.meta.url).href
     await ctx.plugin(Loader)
     const modules = new Map<string, unknown>([
+      ['@deepseek-ai/dsh-session-projection', SessionProjectionRegistry],
       ['@deepseek-ai/dsh-system-prompt', systemPrompt],
       ['@deepseek-ai/dsh-tools', tools],
+      ['@deepseek-ai/dsh-tool-registry-native', NativeToolRegistry],
+      ['@deepseek-ai/dsh-agent', AgentRegistry],
       ['@deepseek-ai/dsh-web', web],
       ['@deepseek-ai/dsh-web-fetch-http', fetchHttp],
       ['@deepseek-ai/dsh-tool-web', toolWeb],
@@ -71,18 +77,19 @@ describe('web_fetch real Loader composition', () => {
     })
     await ctx.loader.await()
 
-    // web_fetch is a conditional registration, so each call needs its step admission.
-    const agent = { id: SessionId('tool-web-loader-fetch') } as Agent
+    // web_fetch is offered per Agent after creation checks its route readiness.
+    const agent = {
+      id: SessionId('tool-web-loader-fetch'),
+      model: { current: () => ({ provider: 'test', model: 'test' }) },
+      session: { requestContext: () => ({ provider: 'test', model: 'test' }) },
+    } as never as Agent
+    await agentEvents(ctx, agent).serial('agent/created', { source: 'startup' })
     const call = async (id: string, url: string) => {
       const signal = new AbortController().signal
-      const toolSet = await ctx.tools.resolve({ agent, modelSelection: { provider: 'test', model: 'test' }, signal })
-      try {
-        return await executeToolFixture(ctx, {
-          agent, toolSet, name: 'web_fetch', callId: ToolCallId(id), arguments: { url }, signal,
-        })
-      } finally {
-        toolSet.dispose()
-      }
+      const toolStep = ToolStep.capture(ctx.tools, agent)
+      return await executeToolFixture(ctx, {
+        agent, toolStep, name: 'web_fetch', callId: ToolCallId(id), arguments: { url }, signal,
+      })
     }
     const result = await call('fetch-loopback', url)
     expect(result.isError).toBe(false)

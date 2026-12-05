@@ -1,7 +1,7 @@
 /** General Settings switch for the Host's unattended-mode entry. */
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
-import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { GeneralToggleRow } from './GeneralToggleRow.tsx'
 
 /** Fields owned by the `unattended-mode` Host entry. */

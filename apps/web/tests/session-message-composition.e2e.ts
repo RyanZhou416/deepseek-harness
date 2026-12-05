@@ -17,7 +17,7 @@ afterEach(async () => {
 
 it('scopes Session-addressed tools to full Web Agent presets', async () => {
   scaffold = await launchWebScaffold()
-  expect(scaffold.ctx.tools.schemas()).toEqual([])
+  expect(scaffold.ctx.tools.getAll()).toEqual([])
 
   for (const preset of ['standard', 'ptc', 'cordis'] as const) {
     const id = SessionId(`session-message-${preset}`)
@@ -28,7 +28,7 @@ it('scopes Session-addressed tools to full Web Agent presets', async () => {
     })
     const agent = scaffold.ctx.agents.get(id)
     if (agent === undefined) throw new Error(`${preset} Agent was not created`)
-    expect(scaffold.ctx.tools.schemas(agent).map(schema => schema.name)).toEqual(expect.arrayContaining([
+    expect(scaffold.ctx.tools.getAll(agent).map(tool => tool.name)).toEqual(expect.arrayContaining([
       'session',
       'session_query',
     ]))
@@ -42,7 +42,7 @@ it('scopes Session-addressed tools to full Web Agent presets', async () => {
   })
   const minimal = scaffold.ctx.agents.get(minimalId)
   if (minimal === undefined) throw new Error('minimal Agent was not created')
-  expect(scaffold.ctx.tools.schemas(minimal).map(schema => schema.name)).not.toEqual(expect.arrayContaining([
+  expect(scaffold.ctx.tools.getAll(minimal).map(tool => tool.name)).not.toEqual(expect.arrayContaining([
     'session',
     'session_query',
   ]))

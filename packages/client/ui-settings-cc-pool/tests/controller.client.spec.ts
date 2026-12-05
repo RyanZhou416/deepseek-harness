@@ -2,7 +2,7 @@
 
 import { describe, expect, it, vi } from 'vitest'
 import { stubConfigForm } from '@deepseek-ai/dsh-client-test-runtime'
-import type { SettingsFormPathOp } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { SettingsFormPathOp } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { CcPoolModel, CcPoolSettings } from '../src/client/contract.ts'
 import { CC_POOL_API_KEY_REF, CC_POOL_NS, CC_POOL_PROVIDER } from '../src/client/contract.ts'
 import type { CcPoolDiscoveryOutcome, CcPoolOperations } from '../src/client/operations.ts'

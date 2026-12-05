@@ -27,24 +27,24 @@ id: 2026-09-28-user-message-revisions
 baseline: false
 changes:
   - root: "event:agent/inbox/spliced"
-    previous: "2026-11-19-cua-input-notices"
-    after: "d14b0c68498e095d27b2c9fa67f1638fcffd9cfc534870d5ce1cfd152ba28ca5"
+    previous: "2026-11-24-todo-reminder-source"
+    after: "54d67cc93cfaaad4c5297ada2c7fe4ea43e11a8333d86142ac3c19cd26f8d728"
     decision: same-version
   - root: "event:developer/message"
-    previous: "2026-11-19-cua-input-notices"
-    after: "86470b16c479a8ff37a95ebbf37e4d17b395816f0edb8f7b55e8d6a9d0360b7c"
+    previous: "2026-11-24-todo-reminder-source"
+    after: "5c7141680a932a4178523f28ee0eda8af3f038ce9ac1636bf0cf9297d386444a"
     decision: same-version
   - root: "event:llm/request-record"
     previous: "2026-10-15-claude-request-record-and-retry-disposition"
     after: "07a2d3cebb38b31956542cb5da3004c8ee5965bde94558a4a3b160882c753ea5"
     decision: same-version
   - root: "event:session/title-llm-request"
-    previous: "2026-11-19-cua-input-notices"
-    after: "377033e3dd28f5c13db68f547465a5a233691fd2acb8042f0bc4a5ef0b6fd2cf"
+    previous: "2026-11-24-todo-reminder-source"
+    after: "01a819a06dfa377fc2f960add75fb7bf30d270906ac6e2a572d25914c63a86fb"
     decision: same-version
   - root: "event:user/message"
-    previous: "2026-11-19-cua-input-notices"
-    after: "9eb4b800ca2efd80c05f75bf6e7a89dc4fde4103235322ba95123cb6f5e51476"
+    previous: "2026-11-24-todo-reminder-source"
+    after: "71f1404c544be0de6c4250e0864637c0d03a6b2052b58ac1c24f1fb23dee556b"
     decision: same-version
 ```
 

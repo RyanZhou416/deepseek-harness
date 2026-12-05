@@ -30,7 +30,7 @@ export function recheckDeferredMarkdown(): void {
  * @param enabled - whether this render may defer; streaming passes false.
  * @returns whether the caller must render the lightweight plain-text form now.
  */
-export function useDeferredMarkdown(target: RefObject<Element>, enabled: boolean): boolean {
+export function useDeferredMarkdown(target: RefObject<Element | null>, enabled: boolean): boolean {
   const [activated, setActivated] = useState(false)
   const activate = useCallback(() => { setActivated(true) }, [])
 

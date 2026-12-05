@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { MessageId, ToolCallId, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, MessageId, ToolCallId, createUserMessage, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import SessionStore, { SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -203,20 +203,20 @@ function resultText(result: Awaited<ReturnType<typeof execute>>): string {
 describe('dsh-tool-session-message', () => {
   it('registers exactly the merged mutation and query tools', async () => {
     const { ctx } = await setup()
-    expect(ctx.tools.schemas().map(schema => schema.name).toSorted()).toEqual(['session', 'session_query'])
-    const mutation = ctx.tools.schemas().find(schema => schema.name === 'session')!
+    expect(ctx.tools.getAll().map(schema => schema.name).toSorted()).toEqual(['session', 'session_query'])
+    const mutation = ctx.tools.getAll().find(schema => schema.name === 'session')!
     const mutationProperties = (mutation.parameters as { properties?: Record<string, unknown> }).properties ?? {}
     expect(Object.keys(mutationProperties)).toEqual([
       'action', 'task', 'title', 'session_id', 'message', 'model', 'provider', 'reasoning_effort', 'pinned',
     ])
     expect(mutation.description).toContain('`session_query`')
     expect(mutation.description).toContain('Archive requires prior user authorization')
-    const query = ctx.tools.schemas().find(schema => schema.name === 'session_query')!
+    const query = ctx.tools.getAll().find(schema => schema.name === 'session_query')!
     const queryProperties = (query.parameters as { properties?: Record<string, unknown> }).properties ?? {}
     expect(Object.keys(queryProperties)).toEqual(['action', 'query', 'session_id', 'message_id'])
     expect(query.description).toContain('`status` reports one exact Session')
     expect(query.description).toContain('`archived`')
-    expect(ctx.tools.schemas().some(schema => ['session_create', 'session_find', 'session_message_status',
+    expect(ctx.tools.getAll().some(schema => ['session_create', 'session_find', 'session_message_status',
       'session_send_message', 'session_workspace'].includes(schema.name))).toBe(false)
   })
 
@@ -559,6 +559,15 @@ describe('dsh-tool-session-message', () => {
     const ctx = new Context()
     context = ctx
     await mountAgentLoopTestDependencies(ctx)
+    class ReplyAdapter extends LlmAdapter {
+      override async *stream(): AsyncIterable<StreamChunk> {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'ok' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'ok' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    ctx.llm.registerAdapter(['test-provider'], new ReplyAdapter())
     const resolveAgent = vi.fn<SessionController['resolveAgent']>()
     ctx.provide('sessionController', Object.assign(Object.create(SessionController.prototype) as SessionController, { resolveAgent }))
     ctx.provide('sessionReferenceResolver', {
@@ -575,8 +584,8 @@ describe('dsh-tool-session-message', () => {
     } as never)
     await ctx.plugin(tool)
     const harness = await mountAgentLoopTestHarness(ctx)
-    const sender = await harness.create(SessionId('real-sender'))
-    const target = await harness.create(SessionId('real-target'))
+    const sender = await harness.create(SessionId('real-sender'), { provider: 'test-provider', model: 'test-model' })
+    const target = await harness.create(SessionId('real-target'), { provider: 'test-provider', model: 'test-model' })
     const turnStarted = new Promise<void>((resolve) => {
       const dispose = ctx.on('session/event', (session, event) => {
         if (session !== target.session || event.type !== 'turn/start') return
@@ -791,11 +800,11 @@ describe('dsh-tool-session-message', () => {
 
   it('unregisters the tool with its plugin fiber', async () => {
     const { ctx, fiber } = await setup()
-    expect(ctx.tools.schemas().some(schema => schema.name === 'session')).toBe(true)
-    expect(ctx.tools.schemas().some(schema => schema.name === 'session_query')).toBe(true)
+    expect(ctx.tools.getAll().some(schema => schema.name === 'session')).toBe(true)
+    expect(ctx.tools.getAll().some(schema => schema.name === 'session_query')).toBe(true)
     await fiber.dispose()
-    expect(ctx.tools.schemas().some(schema => schema.name === 'session')).toBe(false)
-    expect(ctx.tools.schemas().some(schema => schema.name === 'session_query')).toBe(false)
+    expect(ctx.tools.getAll().some(schema => schema.name === 'session')).toBe(false)
+    expect(ctx.tools.getAll().some(schema => schema.name === 'session_query')).toBe(false)
   })
 
   it('has the namespace-plugin export shape', () => {

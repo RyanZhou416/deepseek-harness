@@ -3,11 +3,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { Session, SessionHeader } from '@deepseek-ai/dsh-session'
-import { projectToolSchema } from '@deepseek-ai/dsh-tools'
-import { executeToolBatch, ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
-import type {
-  ToolBatchInput, ToolBatchResult, ToolDefinition, ToolExecutor, ToolModelInput,
-} from '@deepseek-ai/dsh-tools'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 
 /** One projection unit whose empty-log state these tests serve. */
 interface ProjectionUnit {
@@ -48,28 +44,11 @@ export const projectionRegistryFixture = {
   },
 }
 
-/** Native-equivalent executor so the merged batch API runs in a hand-mounted context. */
-class FixtureToolExecutor implements ToolExecutor {
-  private readonly pipeline: ToolExecutionPipeline
-
-  constructor(ctx: Context) {
-    this.pipeline = new ToolExecutionPipeline(ctx)
-  }
-
-  describe(tools: readonly ToolDefinition[]): ToolModelInput {
-    return { schemas: tools.map(definition => projectToolSchema(definition, false)) }
-  }
-
-  execute(input: ToolBatchInput): Promise<ToolBatchResult> {
-    return executeToolBatch(input, this.pipeline, () => 10)
-  }
-}
-
-/** Select the fixture executor in the composing scope. */
+/** Select the native root registry in the composing scope. */
 export const toolExecutorFixture = {
   name: 'fixture-tool-executor',
   inject: ['tools'],
   apply(ctx: Context): void {
-    ctx.tools.setExecutor(new FixtureToolExecutor(ctx))
+    ctx.tools.setRoot(new NativeToolRegistry())
   },
 }

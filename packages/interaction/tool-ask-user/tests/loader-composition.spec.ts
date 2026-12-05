@@ -9,7 +9,7 @@ import Loader from '@deepseek-ai/cordis-plugin-loader'
 import Include from '@deepseek-ai/cordis-plugin-include'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import * as sessionProjectionPlugin from '@deepseek-ai/dsh-session-projection'
 import * as systemPromptPlugin from '@deepseek-ai/dsh-system-prompt'
 import * as toolsPlugin from '@deepseek-ai/dsh-tools'
@@ -41,8 +41,8 @@ describe('ask_user_question real Loader composition', () => {
       '  name: cordis:systemPrompt',
       '- id: tools',
       '  name: cordis:tools',
-      '- id: tool-executor-native',
-      '  name: cordis:nativeToolExecutor',
+      '- id: tool-registry-native',
+      '  name: cordis:nativeToolRegistry',
       '- id: user-questions',
       '  name: cordis:userQuestions',
       '- id: unattended-mode',
@@ -61,7 +61,7 @@ describe('ask_user_question real Loader composition', () => {
       sessionProjections: sessionProjectionPlugin,
       systemPrompt: systemPromptPlugin,
       tools: toolsPlugin,
-      nativeToolExecutor: NativeToolExecutor,
+      nativeToolRegistry: NativeToolRegistry,
       userQuestions: userQuestionsPlugin,
       unattendedMode: unattendedModePlugin,
       askUser: askUserPlugin,

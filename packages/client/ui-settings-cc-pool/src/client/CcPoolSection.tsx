@@ -15,8 +15,8 @@
  */
 
 import type { ReactNode } from 'react'
-import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import { Button, Modal, SettingsForm, SettingsSecretField, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import { Button, Modal, SettingsForm, SettingsSecretField, Tag } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { CC_POOL_REASONING_LEVELS } from './contract.ts'
 import type { CcPoolModelField } from './model-draft.ts'
 import { formLabels } from './locales.ts'

@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { bindSnapshotSelector } from '@deepseek-ai/dsh-client-test-runtime'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
-import type { SettingsFormScopeSnapshot } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { SettingsFormScopeSnapshot } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import {
   SessionCreateOverrideRow,
   type SessionCreateOverrideSettings,

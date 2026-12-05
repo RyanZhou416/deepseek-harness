@@ -129,7 +129,7 @@ describe('tool-session-message through a real Loader composition', () => {
     })
     await context.loader.await()
 
-    expect(context.tools.schemas().map(schema => schema.name).toSorted()).toEqual([
+    expect(context.tools.getAll().map(schema => schema.name).toSorted()).toEqual([
       'session',
       'session_query',
     ])

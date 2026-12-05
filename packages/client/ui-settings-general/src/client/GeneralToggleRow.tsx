@@ -1,6 +1,6 @@
 /** Shared General Settings toggle row: copy, failure feedback, and the write state. */
 import { useState } from 'react'
-import { Switch } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import css from './GeneralToggleRow.module.css'
 
 /** Localized copy and accepted state supplied by one General Settings row owner. */

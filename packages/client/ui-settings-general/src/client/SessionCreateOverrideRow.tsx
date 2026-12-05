@@ -3,9 +3,9 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { ModelReasoning } from '@deepseek-ai/dsh-api-remotes/client'
-import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import type { MenuEntry, SettingsFormScopeSnapshot } from '@deepseek-ai/dsh-client-ui-primitives'
-import { IconChevronDownOutlineRegular, Menu } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type { MenuEntry, SettingsFormScopeSnapshot } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { IconChevronDownOutlineRegular, Menu } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { SessionCreateOverrideCatalog } from './session-create-override-store.ts'
 import css from './SessionCreateOverrideRow.module.css'
 

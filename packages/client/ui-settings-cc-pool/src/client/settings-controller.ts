@@ -24,7 +24,7 @@
  */
 
 import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client-store'
-import type { SettingsFormPathOp, SettingsFormScope } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { SettingsFormPathOp, SettingsFormScope } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { CC_POOL_API_KEY_REF, CC_POOL_NS, type CcPoolModel, type CcPoolSettings } from './contract.ts'
 import { draftsEqual, draftsOf, emptyDraft, modelsOfDrafts, validateDrafts } from './model-draft.ts'
 import type {

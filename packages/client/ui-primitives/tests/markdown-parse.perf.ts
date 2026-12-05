@@ -20,8 +20,8 @@ import { gfmFromMarkdown } from 'mdast-util-gfm'
 import { mathFromMarkdown } from 'mdast-util-math'
 import { gfm } from 'micromark-extension-gfm'
 import { math } from 'micromark-extension-math'
-import { cjkFriendlyStrong } from '../src/markdown/cjkFriendlyStrong.ts'
-import { mathCompatibility } from '../src/markdown/mathCompatibility.ts'
+import { cjkFriendlyStrong } from '../src/client/markdown/cjkFriendlyStrong.ts'
+import { mathCompatibility } from '../src/client/markdown/mathCompatibility.ts'
 
 /** Target source sizes in code units; generation rounds each up to a whole cycle. */
 const TARGET_SIZES = [100_000, 1_000_000, 4_000_000] as const

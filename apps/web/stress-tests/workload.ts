@@ -86,7 +86,7 @@ export function forkProfile(): { hmr: false; packages: { dir: string; enabled: t
 
 /**
  * Write the overlay that mirrors the heavy deployment's composition choices:
- * children route to a separate model through `subagent.modelOverride`, and the
+ * children route to a separate model through `subagent-model-selection-settings.defaultModel`, and the
  * dsh-context bounds match the deployment when that bundle is mounted.
  * @param dir - test-owned directory for the overlay file.
  * @param idleSessionRetentionMs - Session controller idle eviction delay.
@@ -97,9 +97,9 @@ export async function writeWorkloadOverlay(dir: string, idleSessionRetentionMs: 
     '- id: session-controller',
     '  config:',
     `    idleSessionRetentionMs: ${String(idleSessionRetentionMs)}`,
-    '- id: subagent',
+    '- id: subagent-model-selection-settings',
     '  config:',
-    '    modelOverride:',
+    '    defaultModel:',
     `      provider: ${PROVIDER}`,
     `      model: ${CHILD_MODEL}`,
   ]
@@ -172,7 +172,7 @@ export interface WorkloadCounters {
 /**
  * Deterministic model whose behavior depends only on the request: the marker
  * of the latest human or delegated prompt, the replies after it, and the model
- * route chosen by `subagent.modelOverride`.
+ * route chosen by `subagent-model-selection-settings.defaultModel`.
  */
 export class WorkloadAdapter extends LlmAdapter {
   readonly counters: WorkloadCounters = {

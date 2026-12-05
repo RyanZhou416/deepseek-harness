@@ -1,6 +1,6 @@
 /** Locale bundles for the CC subscription pool settings page. */
 
-import type { SettingsFormLabels } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { SettingsFormLabels } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { CcPoolSaveError } from './settings-controller.ts'
 
 /** Locale keys the page renders. */

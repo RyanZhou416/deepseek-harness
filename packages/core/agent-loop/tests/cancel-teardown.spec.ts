@@ -107,7 +107,7 @@ describe('Agent.cancel() against an unwinding lifecycle', () => {
       constructor(public ctx: Context) {
         agent = new ReactLoopAgent(ctx, id, { provider: 'mock', model: 'mock' }, session, {
           modelSelection: () => ({ lastUsed: null, pending: null }),
-          inbox: () => ({ 'next-turn': [], 'next-step': [] }),
+          inbox: () => ({ queues: { 'next-turn': [], 'next-step': [] }, claim: { pending: [], interrupted: [] } }),
           inboxRegistered: () => false,
         }, 0, new AbortController().signal)
       }

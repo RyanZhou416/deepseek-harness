@@ -45,7 +45,7 @@ export type { CcPoolModelDraft } from './model-draft.ts'
 export type { CcPoolSyncProblem } from './sync.ts'
 export type { CcPoolSettingsLocaleKey } from './locales.ts'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     /** CC subscription pool settings page copy. */
     'settings.ccPool': CcPoolSettingsLocaleKey

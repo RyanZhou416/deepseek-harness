@@ -1,6 +1,6 @@
 /** Inline latest-message draft; failed submissions retain text and their retry identity. */
 import { useRef, useState } from 'react'
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { ChatViewSlotProps } from '../contract/slots.ts'

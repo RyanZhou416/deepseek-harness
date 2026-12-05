@@ -42,7 +42,7 @@
       "path": "../../core/tools"
     },
     {
-      "path": "../../core/tool-executor-ptc"
+      "path": "../../core/tool-registry-ptc"
     },
     {
       "path": "../session-controller/tsconfig.host.json"
