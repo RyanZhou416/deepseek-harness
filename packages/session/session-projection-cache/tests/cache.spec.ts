@@ -42,6 +42,7 @@ import SessionProjectionCache, {
 import { checkpointRecord, projectionCacheDomainSpec } from '../src/spec.ts'
 import type { CheckpointRecord } from '../src/spec.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 
 declare module '@deepseek-ai/dsh-session-projection/types' {
   interface SessionProjectionMap {
@@ -1612,5 +1613,32 @@ describe('SessionProjectionCache summary reads', () => {
     })
     // No record for this id: a key-subset read reports absence like the complete face.
     expect(cache.cachedSnapshot(headerOf(brandString<SessionId>('summary-absent')), summaryKeys)).toBeUndefined()
+  })
+})
+
+describe('resume-row audit', () => {
+  it('writes the resume row for a state that covers its log', async () => {
+    const { ctx, root } = await harness()
+    const session = Session.create(brandString<SessionId>('resume-audit-ok'))
+    session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await ctx.sessionProjectionCache.write(session)
+    expect((await storedRows(root, session.id))?.['$resume']).toBeDefined()
+    expect(ctx.sessionProjectionCache.windowResume(session.id)).toBeDefined()
+  })
+
+  it('omits the resume row when the exported state omits a surface event it covers', async () => {
+    const { ctx, root } = await harness()
+    const session = Session.create(brandString<SessionId>('resume-audit-bad'))
+    session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    const healthy = session.resumeState()
+    expect(healthy.surface.nodes.length).toBeGreaterThan(0)
+    const tampered = { ...healthy, surface: { ...healthy.surface, nodes: healthy.surface.nodes.slice(0, -1) } }
+    const spy = vi.spyOn(session, 'resumeState').mockReturnValue(tampered)
+    await ctx.sessionProjectionCache.write(session)
+    spy.mockRestore()
+    expect((await storedRows(root, session.id))?.['$resume']).toBeUndefined()
+    expect(ctx.sessionProjectionCache.windowResume(session.id)).toBeUndefined()
   })
 })

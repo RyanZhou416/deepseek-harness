@@ -571,7 +571,7 @@ declare class Session {
    * @param loadPrefix - synchronous reader of the stored events below the window.
    * @param projections - pure interpreters for plugin-owned message changes.
    * @returns a restored detached session.
-   * @throws when the header is seeded, the window does not cover the resume state, or validation fails.
+   * @throws when the header is seeded, the window does not cover the resume state, the state contradicts the window, or validation fails.
    */
   static fromWindow(
     id: SessionId,

@@ -15,7 +15,7 @@ import type { Message } from '@deepseek-ai/dsh-llm'
 import { SessionLogOffset, SessionSeq } from './types.ts'
 import type { TypertLookup } from '@deepseek-ai/dsh-typert-protocol'
 import type { CreateSessionOptions, EpochHeader, PluginRecord, PluginRecordMap, PluginRecordType, PrepareSessionOptions, SessionPrefix, SessionResumeState, RequestContext, SessionEvent, SessionEventInput, SessionEventMap, SessionEventType, SessionHeader, SessionId, SessionSeedEventState, SurfaceIntent, SurfaceEventType } from './types.ts'
-import { SurfaceManager, validateSessionEventData, validateSurfaceMetadata } from './surface.ts'
+import { SurfaceManager, validateSessionEventData, validateSurfaceMetadata, windowResumeMismatch } from './surface.ts'
 import type { SessionSurface, SessionMessageProjection } from './surface.ts'
 import { foldRequestHeader } from './request-header.ts'
 import { ToolHistoryProjection } from './tool-history.ts'
@@ -46,7 +46,7 @@ export type {
   SystemSurfaceNode, SessionSurface, SurfaceFoldReplacement, SurfaceFoldResult, SurfaceResumeState, SessionMessageProjection,
   SessionMessageProjectionContext,
 } from './surface.ts'
-export { deriveEventMessage, foldSurface, isAppendSurfaceEvent, isReplacementSurfaceEvent, isSurfaceEvent, isSurfaceEligibleType } from './surface.ts'
+export { deriveEventMessage, foldSurface, isAppendSurfaceEvent, isReplacementSurfaceEvent, isSurfaceEvent, isSurfaceEligibleType, windowResumeMismatch } from './surface.ts'
 export { canonicalHeader, foldRequestHeader, headerEquals } from './request-header.ts'
 export { KNOWN_SESSION_EVENT_TYPES } from './known-event-types.ts'
 export { buildSessionHeader, needsInheritedSeedMarker, validateSessionLog } from './validation.ts'
@@ -452,7 +452,7 @@ export class Session {
    * @param loadPrefix - synchronous reader of the stored events below the window.
    * @param projections - pure interpreters for plugin-owned message changes.
    * @returns a restored detached session.
-   * @throws when the header is seeded, the window does not cover the resume state, or validation fails.
+   * @throws when the header is seeded, the window does not cover the resume state, the state contradicts the window, or validation fails.
    */
   static fromWindow(
     id: SessionId,
@@ -467,6 +467,12 @@ export class Session {
     if (base === undefined) throw new Error('session window restore requires at least one event')
     if (base > Session.resumeWindowFloor(resume) || resume.throughSeq > base + window.length - 1) {
       throw new Error(`session window starting at seq ${base} does not cover its resume state`)
+    }
+    // A state that contradicts the window would silently drop model-visible history: the
+    // import trusts its nodes for everything at or below the cut and replays only later events.
+    const mismatch = windowResumeMismatch(resume.throughSeq, resume.surface.nodes, window)
+    if (mismatch !== undefined) {
+      throw new Error(`session window starting at seq ${base} contradicts its resume state: ${mismatch}`)
     }
     return new Session(id, window, header, eventState, SessionLogOffset(0), projections, {
       base: SessionLogOffset(base), resume, loadPrefix,

@@ -12,6 +12,7 @@ import {
   isReplacementSurfaceEvent,
   isSurfaceEligibleType,
   isSurfaceEvent,
+  windowResumeMismatch,
 } from '@deepseek-ai/dsh-session'
 import { SurfaceManager } from '@deepseek-ai/dsh-session/surface'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -1078,4 +1079,49 @@ describe('pending human revisions', () => {
     const invalid = JSON.stringify([{ ...original, data: { ...original.data, source: { kind: 'user', pendingRevision: false } } }])
     expect(() => Session.create(session.id, JSON.parse(invalid) as SessionEvent[])).toThrow('pendingRevision must be true')
   })
+})
+
+describe('window resume state validation', () => {
+  const turnStart: SessionEvent = {
+    type: 'turn/start', seq: SessionSeq(0), time: 0, data: { turn: 1 },
+  } as SessionEvent
+
+  it('accepts a state whose nodes cover every surface event at or below its cut', () => {
+    const events = [turnStart, toolResultEvent(SessionSeq(1), 'a'), toolResultEvent(SessionSeq(2), 'b')]
+    expect(windowResumeMismatch(SessionSeq(2), [SessionSeq(1), SessionSeq(2)], events)).toBeUndefined()
+  })
+
+  it('rejects a state that omits a surface event its cut covers', () => {
+    const events = [toolResultEvent(SessionSeq(0), 'a'), toolResultEvent(SessionSeq(1), 'b')]
+    expect(windowResumeMismatch(SessionSeq(1), [SessionSeq(0)], events))
+      .toMatch(/surface event 1 \(tool\/result\) is missing from the resume nodes/)
+  })
+
+  it('accepts nodes a replacement in the window shadows', () => {
+    const events = [
+      toolResultEvent(SessionSeq(0), 'a'),
+      toolResultEvent(SessionSeq(1), 'b'),
+      toolResultEvent(SessionSeq(2), 'c', { op: 'replace', startSeq: 0, endSeq: 1 }, [0, 1]),
+      toolResultEvent(SessionSeq(3), 'd', { op: 'replace', startSeq: 2, endSeq: 2 }, [2]),
+    ]
+    expect(windowResumeMismatch(SessionSeq(3), [SessionSeq(3)], events)).toBeUndefined()
+  })
+
+  it('rejects a node beyond the cut, a node with no event, and a non-surface node', () => {
+    const events = [toolResultEvent(SessionSeq(0), 'a')]
+    expect(windowResumeMismatch(SessionSeq(0), [SessionSeq(0), SessionSeq(4)], events))
+      .toMatch(/beyond the cut/)
+    expect(windowResumeMismatch(SessionSeq(2), [SessionSeq(0), SessionSeq(2), SessionSeq(1)],
+      [toolResultEvent(SessionSeq(0), 'a'), toolResultEvent(SessionSeq(2), 'b')]))
+      .toMatch(/has no event in the window/)
+    expect(windowResumeMismatch(SessionSeq(0), [SessionSeq(0)], [turnStart]))
+      .toMatch(/not a surface event/)
+  })
+
+  it('rejects an empty window and a cut beyond the window end', () => {
+    expect(windowResumeMismatch(SessionSeq(0), [], [])).toMatch(/holds no events/)
+    expect(windowResumeMismatch(SessionSeq(3), [SessionSeq(0)], [toolResultEvent(SessionSeq(0), 'a')]))
+      .toMatch(/beyond the window end/)
+  })
+
 })

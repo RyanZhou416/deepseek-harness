@@ -19,7 +19,7 @@
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { isJsonValue, snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
-import { parseSessionResumeState, Session, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
+import { parseSessionResumeState, Session, SessionLogOffset, SessionSeq, windowResumeMismatch } from '@deepseek-ai/dsh-session'
 import type {
   SessionEvent,
   SessionHeader,
@@ -188,6 +188,13 @@ export class SessionProjectionCache extends Service {
   /** Keys the cache wrote while a retention pass runs; the pass must not replace them. */
   private readonly writtenDuringCompaction = new Set<SessionId>()
   private compacting = false
+  /**
+   * Next sequence each live Session has audited into its resume row. A failed audit does not
+   * advance, so every later checkpoint re-examines the unverified tail instead of trusting it.
+   */
+  private readonly auditedResume = new WeakMap<Session, number>()
+  /** Sessions whose failed audit was already reported; the cache stays stale until one passes. */
+  private readonly reportedAudit = new WeakSet<Session>()
 
   constructor(ctx: Context, public config: Config) {
     super(ctx, 'sessionProjectionCache')
@@ -389,15 +396,29 @@ export class SessionProjectionCache extends Service {
    * Durably checkpoint one live session NOW (all mandatory points call
    * this; tests and carriers may too). The registry cut is snapshotted at
    * this boundary (states are live references), then the session's record is
-   * replaced on the domain's write chain. NOT fail-soft — callers on the
-   * fail-soft paths contain it.
+   * replaced on the domain's write chain. The resume row is audited against
+   * the events it covers first: a state that contradicts the log is left out,
+   * so the next resume reads the complete log instead of trusting it. NOT
+   * fail-soft — callers on the fail-soft paths contain it.
    * @param session - the live session to checkpoint.
    * @returns resolution after durability and event emission.
    */
   async write(session: Session): Promise<void> {
     const rows = this.ctx.sessionProjections.checkpoint(session)
     // Written at the same cut as the unit rows, so a later resume can load only the trailing window of the log.
-    if (session.seq > 0) rows[RESUME_ROW] = { ver: RESUME_ROW_VERSION, seq: SessionSeq(session.seq - 1), val: session.resumeState() }
+    if (session.seq > 0) {
+      const resume = session.resumeState()
+      const mismatch = this.auditResume(session, resume)
+      if (mismatch === undefined) {
+        rows[RESUME_ROW] = { ver: RESUME_ROW_VERSION, seq: SessionSeq(session.seq - 1), val: resume }
+        this.reportedAudit.delete(session)
+      } else if (!this.reportedAudit.has(session)) {
+        // The row is what the next resume trusts without reading the log, so an unverified
+        // one is left out: the record keeps its rows but resumes from the complete log.
+        this.reportedAudit.add(session)
+        this.ctx.logger.warn(`session projection cache: omitting the resume row for "${session.id}": ${mismatch}`)
+      }
+    }
     this.markClean(session)
     // Durability barrier: the checkpoint cut was taken above, so flushing
     // AFTER it guarantees every event inside the cut is durably logged
@@ -413,6 +434,34 @@ export class SessionProjectionCache extends Service {
       rows,
       'owned',
     )
+  }
+
+  /**
+   * Verify the resume state against the log events it covers before persisting it.
+   *
+   * The row is a fold shortcut the next resume trusts without re-reading the log, so a state
+   * that contradicts its own log would erase model-visible history. Only the events not yet
+   * audited are examined: an earlier audit established that prefix, and a window-restored
+   * Session's imported prefix is covered by the restore's own validation.
+   * @param session - live session being checkpointed.
+   * @param resume - state exported at this cut.
+   * @returns a fixed diagnostic when the state contradicts the log, or undefined when it does not.
+   */
+  private auditResume(session: Session, resume: SessionResumeState): string | undefined {
+    const cut = SessionSeq(session.seq - 1)
+    if (resume.throughSeq !== cut) {
+      return `the resume cut ${Number(resume.throughSeq)} does not match the log end ${Number(cut)}`
+    }
+    if (resume.surface.throughSeq !== cut) {
+      return `the surface cut ${Number(resume.surface.throughSeq)} does not match the log end ${Number(cut)}`
+    }
+    const next = this.auditedResume.get(session) ?? session.firstResidentSeq
+    if (Number(next) > Number(cut)) return undefined
+    // oxlint-disable-next-line typescript/no-deprecated -- existing Session history read; migration deferred.
+    const events = session.snapshotEvents(SessionLogOffset(next), SessionLogOffset(cut + 1))
+    const mismatch = windowResumeMismatch(cut, resume.surface.nodes, events)
+    if (mismatch === undefined) this.auditedResume.set(session, Number(cut) + 1)
+    return mismatch
   }
 
   /**

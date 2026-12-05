@@ -153,6 +153,61 @@ export function deriveEventMessage(
   }
 }
 
+/**
+ * Explain why a stored resume state does not describe a stored window, or undefined when it does.
+ *
+ * A window restore imports the state's surface nodes for every event at or below its cut and
+ * replays only later events, so an event the cut covers but the state omits is never rebuilt:
+ * it silently disappears from the derived history. An event is legitimately absent from the
+ * nodes only when a replacement in the window shadows it through `sourceEventSeqs`.
+ *
+ * The window must contain every event from the restore floor to the log end; the state's nodes
+ * may refer to earlier events, which this check cannot verify and therefore leaves alone.
+ * @param throughSeq - last event the resume state covers.
+ * @param nodes - current surface event sequences the state carries.
+ * @param events - stored window events in seq order.
+ * @returns a fixed diagnostic when the state contradicts the window, or undefined when it does not.
+ */
+export function windowResumeMismatch(
+  throughSeq: SessionSeq,
+  nodes: readonly SessionSeq[],
+  events: readonly SessionEvent[],
+): string | undefined {
+  const first = events[0]
+  const last = events.at(-1)
+  if (first === undefined || last === undefined) return 'the window holds no events'
+  if (throughSeq > last.seq) return `the resume cut ${Number(throughSeq)} is beyond the window end ${Number(last.seq)}`
+  const nodeSet = new Set<SessionSeq>()
+  for (const node of nodes) {
+    if (node > throughSeq) return `the resume surface node ${Number(node)} is beyond the cut ${Number(throughSeq)}`
+    nodeSet.add(node)
+  }
+  const bySeq = new Map<SessionSeq, SessionEvent>()
+  const shadowed = new Set<SessionSeq>()
+  for (const event of events) {
+    bySeq.set(event.seq, event)
+    if (event.surfaceOp !== undefined && event.surfaceOp !== 'append' && Array.isArray(event.sourceEventSeqs)) {
+      for (const source of event.sourceEventSeqs) shadowed.add(source)
+    }
+  }
+  for (const event of events) {
+    if (event.seq > throughSeq) break
+    if (event.surfaceOp === undefined || !SURFACE_EVENT_TYPES.has(event.type)) continue
+    if (!nodeSet.has(event.seq) && !shadowed.has(event.seq)) {
+      return `the surface event ${Number(event.seq)} (${event.type}) is missing from the resume nodes`
+    }
+  }
+  for (const node of nodes) {
+    if (node < first.seq) continue
+    const event = bySeq.get(node)
+    if (event === undefined) return `the resume surface node ${Number(node)} has no event in the window`
+    if (event.surfaceOp === undefined || !SURFACE_EVENT_TYPES.has(event.type)) {
+      return `the resume surface node ${Number(node)} (${event.type}) is not a surface event`
+    }
+  }
+  return undefined
+}
+
 /** Whether a payload field is a JSON object rather than an array or scalar. */
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)

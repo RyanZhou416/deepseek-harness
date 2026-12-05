@@ -276,3 +276,23 @@ describe('Session window restore', () => {
     expect(() => Session.create(brandString<SessionId>('empty')).resumeState()).toThrow('no events to resume from')
   })
 })
+
+describe('Session window restore state validation', () => {
+  it('refuses a resume state that omits a surface event inside its cut', () => {
+    const source = history()
+    const healthy = source.resumeState()
+    expect(healthy.surface.nodes.length).toBeGreaterThan(1)
+    const tampered = { ...healthy, surface: { ...healthy.surface, nodes: healthy.surface.nodes.slice(0, -1) } }
+    const events = source.snapshotEvents()
+    const floor = Session.resumeWindowFloor(tampered)
+    expect(() => Session.fromWindow(source.id, events.slice(floor), source.header, 'shared-frozen', tampered, () => {
+      throw new Error('the prefix must not be read')
+    }, projections)).toThrow(/contradicts its resume state/)
+  })
+
+  it('still restores from a state that covers the window', () => {
+    const source = history()
+    const { complete, windowed } = restorePair(source, source.resumeState())
+    expect(observed(windowed)).toEqual(observed(complete))
+  })
+})

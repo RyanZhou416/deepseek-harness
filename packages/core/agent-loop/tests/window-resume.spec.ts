@@ -278,3 +278,20 @@ describe('window resume', () => {
     void brandString
   })
 })
+
+describe('window resume validation', () => {
+  it('falls back to the complete log when the resume state contradicts the window', async () => {
+    const captured = await stored()
+    const ctx = await mount(captured.root, 10)
+    const nodes = captured.resume.surface.nodes
+    const tampered = { ...captured.resume, surface: { ...captured.resume.surface, nodes: nodes.slice(0, -1) } }
+    const cache = cacheOf(ctx, captured, { resume: tampered })
+    const handle = await ctx.agents.resume({ resumeSessionId: captured.id })
+    const session = handle.agent.session
+    expect(cache.windowResume).toHaveBeenCalled()
+    // The window restore declined, so the complete read produced the same history.
+    expect(session.complete).toBe(true)
+    expect(session.deriveMessages()).toEqual(captured.messages)
+    await handle.dispose()
+  })
+})
