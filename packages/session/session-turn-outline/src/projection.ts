@@ -107,13 +107,20 @@ const turnOutlineStateSchema: ZodType<TurnOutlineState> = z.object({
 
 const EMPTY_OUTLINE: TurnOutlineState = { turns: [], draft: '' }
 
+type TurnOutlineWire = NonNullable<ProjectionDefinition<'turnOutline', TurnOutlineState>['wire']>
+
+/** Type of {@link createTurnOutlineProjectionDefinition}: the fold plus its Client view wire. */
+export type TurnOutlineProjectionDefinition = Omit<ProjectionDefinition<'turnOutline', TurnOutlineState>, 'wire'> & {
+  wire: TurnOutlineWire & Required<Pick<TurnOutlineWire, 'hintView'>>
+}
+
 /**
  * Build the `turnOutline` unit. Client payloads carry the newest `hintTurns`
  * items; Host snapshots and checkpoints stay complete.
  * @param hintTurns - newest outline items every Client payload carries.
  * @returns the unit to register on `ctx.sessionProjections`.
  */
-export function createTurnOutlineProjectionDefinition(hintTurns: number) {
+export function createTurnOutlineProjectionDefinition(hintTurns: number): TurnOutlineProjectionDefinition {
   return {
     key: 'turnOutline',
     stateVersion: 2,

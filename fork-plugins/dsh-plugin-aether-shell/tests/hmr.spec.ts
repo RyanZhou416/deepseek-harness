@@ -31,17 +31,17 @@ async function setup(options: Parameters<typeof createHarness>[0] = {}): Promise
 describe('aether-shell registration lifecycle', () => {
   it('unregisters every tool when the owning fiber is disposed', async () => {
     const mounted = await setup()
-    expect(mounted.ctx.tools.schemas().map(schema => schema.name)).toHaveLength(4)
+    expect(mounted.ctx.tools.getAll().map(schema => schema.name)).toHaveLength(4)
     await mounted.pluginFiber.dispose()
     // The tool registry itself belongs to the surviving context.
-    expect(mounted.ctx.tools.schemas()).toEqual([])
+    expect(mounted.ctx.tools.getAll()).toEqual([])
   })
 
   it('re-registers cleanly when the plugin is loaded again', async () => {
     const mounted = await setup()
     await mounted.pluginFiber.dispose()
     harness = await createHarness({ workspaceRoot: mounted.workspace })
-    expect(harness.ctx.tools.schemas().map(schema => schema.name).sort())
+    expect(harness.ctx.tools.getAll().map(schema => schema.name).sort())
       .toEqual(['aether_call', 'aether_discover', 'aether_eval', 'aether_pipeline'])
     expect(valueOf(await harness.call('aether_call', { builtin: 'pwd' }))['kind']).toBe('value')
   })
@@ -50,7 +50,7 @@ describe('aether-shell registration lifecycle', () => {
     const mounted = await setup()
     await mounted.pluginFiber.dispose()
     await mounted.pluginFiber.dispose()
-    expect(mounted.ctx.tools.schemas()).toEqual([])
+    expect(mounted.ctx.tools.getAll()).toEqual([])
   })
 
   it('refuses a call once the plugin is unloaded', async () => {

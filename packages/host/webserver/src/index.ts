@@ -276,6 +276,11 @@ export function acceptsBrotli(headers: Headers): boolean {
   return new Negotiator({ headers: accept === null ? {} : { 'accept-encoding': accept } }).encoding(['br', 'identity']) === 'br'
 }
 
+/**
+ * Whether a bind address names an unspecified wildcard interface.
+ * @param host - bind address from configuration.
+ * @returns true for `0.0.0.0`, `::`, and their IPv4-mapped forms.
+ */
 export function isWildcardHost(host: string): boolean {
   const parsed = parseIpLiteral(host)
   return parsed !== undefined && isWildcardAddress(parsed)

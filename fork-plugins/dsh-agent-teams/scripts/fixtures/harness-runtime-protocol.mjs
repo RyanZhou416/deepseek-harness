@@ -110,7 +110,8 @@ class ProtocolAdapter extends LlmAdapter {
 
 async function enablePtc(agent) {
     if (typeof agent.ctx.tools.presentAs === 'function') return agent.ctx.tools.presentAs('ptc');
-    const ptc = await import('@deepseek-ai/dsh-tool-executor-ptc');
+    let ptc;
+    try { ptc = await import('@deepseek-ai/dsh-tool-registry-ptc'); } catch { ptc = await import('@deepseek-ai/dsh-tool-executor-ptc'); }
     const fork = agent.ctx.plugin({ name: ptc.name, inject: ptc.inject, Config: ptc.Config, apply: ptc.apply });
     return () => fork.dispose();
 }

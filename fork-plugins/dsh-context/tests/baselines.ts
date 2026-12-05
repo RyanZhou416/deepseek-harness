@@ -1,9 +1,10 @@
-// DeepSeek Harness fork modification: the 0.2.3-alpha.2 host baseline.
-export type BaselineId = 'v0.2.0-rc.2' | 'v0.2.1-rc.2' | 'v0.2.2-rc.1' | 'v0.2.2-rc.3' | 'v0.2.3-alpha.2'
+// DeepSeek Harness fork modification: the 0.2.3-alpha.2 and 0.2.3-alpha.3 host baselines.
+export type BaselineId = 'v0.2.0-rc.2' | 'v0.2.1-rc.2' | 'v0.2.2-rc.1' | 'v0.2.2-rc.3' | 'v0.2.3-alpha.2' | 'v0.2.3-alpha.3'
 
 export interface ClientSeam {
   imageFaceMethod: string
   markdownChrome: string
+  markdownTextFile: string
   jsonTree: {
     file: string
     needles: readonly string[]
@@ -138,8 +139,10 @@ function baseline(id: BaselineId, tag: string, session: string, line: {
   stateOfNeedle?: string
   fallbackStateOfNeedle?: string
   awaitableRegister?: boolean
+  uiPrimitivesRoot?: string
   account?: Partial<Omit<Baseline['balance']['account'], 'bundleFile'>>
 } = {}): Baseline {
+  const uiPrimitivesRoot = line.uiPrimitivesRoot ?? 'packages/client/ui-primitives/src'
   return {
     id,
     tag,
@@ -159,8 +162,9 @@ function baseline(id: BaselineId, tag: string, session: string, line: {
     client: {
       imageFaceMethod: 'imageUrl',
       markdownChrome: 'labels',
+      markdownTextFile: `${uiPrimitivesRoot}/markdown/MarkdownText.tsx`,
       jsonTree: {
-        file: 'packages/client/ui-primitives/src/JsonTree.tsx',
+        file: `${uiPrimitivesRoot}/JsonTree.tsx`,
         needles: ['data-json-expander', 'aria-expanded', 'css.summary', 'css.preview', 'css.punctuation', 'expandTopLevel', 'copyButtonTitle'],
       },
       platformModules: line.platformModules ?? DEFAULT_PLATFORM_MODULES,
@@ -202,9 +206,9 @@ function baseline(id: BaselineId, tag: string, session: string, line: {
         sessionsOpen: false,
       },
       codeHighlight: [
-        { file: 'packages/client/ui-primitives/src/code-highlighting.ts', needle: 'useCodeHighlighter', what: 'the highlighter hook the panel binds' },
-        { file: 'packages/client/ui-primitives/src/markdown/highlight.ts', needle: "lang: 'shellscript'", what: 'the shell grammar is pre-tokenized at boot' },
-        { file: 'packages/client/ui-primitives/src/markdown/highlight.ts', needle: '@shikijs/langs/powershell', what: 'the pwsh grammar loads through the lazy table' },
+        { file: `${uiPrimitivesRoot}/code-highlighting.ts`, needle: 'useCodeHighlighter', what: 'the highlighter hook the panel binds' },
+        { file: `${uiPrimitivesRoot}/markdown/highlight.ts`, needle: "lang: 'shellscript'", what: 'the shell grammar is pre-tokenized at boot' },
+        { file: `${uiPrimitivesRoot}/markdown/highlight.ts`, needle: '@shikijs/langs/powershell', what: 'the pwsh grammar loads through the lazy table' },
         { file: 'packages/client/ui-theme/src/styles/shiki.css', needle: 'shiki-token-function', what: 'the token sheet the runs resolve against' },
       ],
       subagentAddress: {
@@ -329,6 +333,18 @@ export const BASELINES: readonly Baseline[] = [
   baseline('v0.2.3-alpha.2', 'dsh-v0.2.3-alpha.2', '0.2.3-alpha.2', {
     ...line022Seams,
     cordis: '4.2.0-alpha.1',
+    account: {
+      serviceFile: 'packages/account/deepseek-account/src/index.ts',
+      serviceNeedle: 'interface Context { deepseekAccount: DeepSeekAccount }',
+      providerFile: 'packages/account/deepseek-account/src/index.ts',
+      providerNeedle: 'getBalance(client: AccountClientMetadata)',
+      bundleNeedle: "'@deepseek-ai/dsh-deepseek-account'",
+    },
+  }),
+  baseline('v0.2.3-alpha.3', 'dsh-v0.2.3-alpha.3', '0.2.3-alpha.3', {
+    ...line022Seams,
+    cordis: '4.2.0-alpha.2',
+    uiPrimitivesRoot: 'packages/client/ui-primitives/src/client',
     account: {
       serviceFile: 'packages/account/deepseek-account/src/index.ts',
       serviceNeedle: 'interface Context { deepseekAccount: DeepSeekAccount }',

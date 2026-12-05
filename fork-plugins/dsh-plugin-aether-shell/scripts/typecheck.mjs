@@ -43,7 +43,7 @@ function relocate(original) {
 
 const roots = [
   'vendor/cordis', 'vendor/schemastery', 'vendor/loader', 'vendor/include',
-  'packages/core/tools', 'packages/llm/llm', 'packages/util/values', 'packages/util/timeout',
+  'packages/core/tools', 'packages/core/tool-registry-native', 'packages/llm/llm', 'packages/util/values', 'packages/util/timeout',
   'packages/subprocess/subprocess', 'packages/subprocess/subprocess-local',
   'packages/sandbox/sandbox', 'packages/sandbox/sandbox-policy', 'packages/sandbox/sandbox-windows-acl', 'packages/sandbox/sandbox-local',
   'packages/core/session', 'packages/session/session-projection', 'packages/core/system-prompt', 'packages/shell/shell-env',

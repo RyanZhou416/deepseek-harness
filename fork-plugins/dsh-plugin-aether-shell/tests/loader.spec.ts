@@ -28,7 +28,7 @@ import * as sessionProjection from '@deepseek-ai/dsh-session-projection'
 import * as sandboxPolicy from '@deepseek-ai/dsh-sandbox-policy'
 import * as subprocessLocal from '@deepseek-ai/dsh-subprocess-local'
 import * as systemPrompt from '@deepseek-ai/dsh-system-prompt'
-import * as nativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as nativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import * as tools from '@deepseek-ai/dsh-tools'
 import * as aetherShell from '../src/index.ts'
 import * as passthroughSandbox from './fixtures/loader/passthrough-sandbox.ts'
@@ -42,7 +42,7 @@ const COMMITTED_CONFIG = new URL('./fixtures/loader/cordis.yml', import.meta.url
 const MODULES = new Map<string, unknown>([
   ['@deepseek-ai/dsh-system-prompt', systemPrompt],
   ['@deepseek-ai/dsh-tools', tools],
-  ['@deepseek-ai/dsh-tool-executor-native', nativeToolExecutor],
+  ['@deepseek-ai/dsh-tool-registry-native', nativeToolRegistry],
   ['@deepseek-ai/dsh-session-projection', sessionProjection],
   ['@deepseek-ai/dsh-sandbox-policy', sandboxPolicy],
   ['@deepseek-ai/dsh-sandbox-local', passthroughSandbox],
@@ -125,7 +125,7 @@ async function boot(): Promise<Context> {
   // otherwise read as "no tools registered" instead of "the file is broken".
   const unloaded = [...booted.loader.entries()].filter(entry => entry.fiber === undefined && !entry.disabled)
   expect(unloaded.map(entry => entry.options.name)).toEqual([])
-  await waitFor(() => booted.get('tools')?.schemas().length === 4, 'the loaded aether-shell tools')
+  await waitFor(() => booted.get('tools')?.getAll().length === 4, 'the loaded aether-shell tools')
   ctx = booted
   return booted
 }
@@ -133,7 +133,7 @@ async function boot(): Promise<Context> {
 describe('aether-shell through a real Loader composition', () => {
   it('activates the function plugin and registers all four tools', async () => {
     const booted = await boot()
-    const names = booted.tools.schemas().map(schema => schema.name).sort()
+    const names = booted.tools.getAll().map(schema => schema.name).sort()
     expect(names).toEqual(['aether_call', 'aether_discover', 'aether_eval', 'aether_pipeline'])
     // The plugin is the source module itself, not a rebuilt or duplicated copy.
     expect(MODULES.get('@ryanzhou416/dsh-plugin-aether-shell')).toBe(aetherShell)
@@ -175,12 +175,12 @@ describe('aether-shell through a real Loader composition', () => {
 
   it('removes every tool when the loaded plugin fiber disposes', async () => {
     const booted = await boot()
-    expect(booted.tools.schemas()).toHaveLength(4)
+    expect(booted.tools.getAll()).toHaveLength(4)
     const entry = [...booted.loader.entries()]
       .find(candidate => candidate.options.name === '@ryanzhou416/dsh-plugin-aether-shell')
     expect(entry).toBeDefined()
     await entry?.fiber?.dispose()
     // The registry survives the plugin's unload; its contributions do not.
-    expect(booted.tools.schemas()).toHaveLength(0)
+    expect(booted.tools.getAll()).toHaveLength(0)
   })
 })

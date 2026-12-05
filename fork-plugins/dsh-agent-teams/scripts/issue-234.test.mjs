@@ -38,13 +38,15 @@ const requireTools = createRequire(import.meta.resolve('@deepseek-ai/dsh-tools')
 const requireDsh = createRequire(import.meta.resolve('@deepseek-ai/dsh/package.json'))
 const requireBase = createRequire(requireDsh.resolve('@deepseek-ai/dsh-base/package.json'))
 // 0.2.2 separates execution from registration: `ToolRuntime` no longer takes a
-// `mode`, and the deployment executor is a mounted plugin for its scope.
-const splitExecutors = (() => {
-  try { requireBase.resolve('@deepseek-ai/dsh-tool-executor-native'); return true } catch { return false }
+// `mode`, and the deployment executor/registry is a mounted plugin for its scope.
+const nativeExecutorPath = (() => {
+  for (const name of ['@deepseek-ai/dsh-tool-registry-native', '@deepseek-ai/dsh-tool-executor-native']) {
+    try { return requireBase.resolve(name) } catch {}
+  }
+  return undefined
 })()
-const NativeToolExecutor = splitExecutors
-  ? await import(pathToFileURL(requireBase.resolve('@deepseek-ai/dsh-tool-executor-native')).href)
-  : undefined
+const splitExecutors = nativeExecutorPath !== undefined
+const NativeToolExecutor = nativeExecutorPath ? await import(pathToFileURL(nativeExecutorPath).href) : undefined
 const { createScope } = await import(pathToFileURL(requireTools.resolve('@deepseek-ai/dsh-scope')).href)
 
 const PROFILE = 'issue-234-team'

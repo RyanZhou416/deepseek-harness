@@ -21,7 +21,7 @@ async function setup(): Promise<Harness> {
 describe.skipIf(executable === undefined)('source-built typed-data interpreter', () => {
   it('executes the concise source example shown to the model', async () => {
     const harness = await setup()
-    const definition = harness.ctx.tools.schemas().find(tool => tool.name === 'aether_eval')
+    const definition = harness.ctx.tools.getAll().find(tool => tool.name === 'aether_eval')
     const properties = definition?.parameters['properties']
     if (!isJsonObject(properties) || !isJsonObject(properties.code) || typeof properties.code.description !== 'string') {
       throw new Error('Missing model-facing source example')

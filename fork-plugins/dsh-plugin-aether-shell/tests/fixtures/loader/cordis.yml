@@ -18,8 +18,8 @@
 
 # Tool execution lives in an executor plugin: without one the registry refuses
 # every model batch with TOOL_EXECUTOR_UNAVAILABLE.
-- id: tool-executor
-  name: '@deepseek-ai/dsh-tool-executor-native'
+- id: tool-registry
+  name: '@deepseek-ai/dsh-tool-registry-native'
 
 - id: session-projections
   name: '@deepseek-ai/dsh-session-projection'

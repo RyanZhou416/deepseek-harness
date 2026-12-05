@@ -145,7 +145,7 @@ test('a failed status poll and a failed action stay in separate slots', () => {
 // ---------------------------------------------------------------------------
 
 /** Install the jsdom globals the components and React reach for. */
-function installDom(JSDOMClass: typeof JSDOM): () => void {
+function installDom(JSDOMClass: typeof JSDOM): () => Promise<void> {
   const { window } = new JSDOMClass('<!doctype html><html><body></body></html>', { url: 'http://localhost/' })
   // jsdom implements no animation frames outside its visual mode, and that mode runs a 16 ms
   // interval of its own. A timeout-backed frame answers the Host's anchored-position scheduling
@@ -164,7 +164,10 @@ function installDom(JSDOMClass: typeof JSDOM): () => void {
     previous.set(name, Object.getOwnPropertyDescriptor(globalThis, name))
     Object.defineProperty(globalThis, name, { value, configurable: true, writable: true })
   }
-  return () => {
+  return async () => {
+    // React 19 schedules passive effect flushes on setImmediate and reads window.event there.
+    await new Promise<void>(resolve => setImmediate(resolve))
+    await new Promise<void>(resolve => setImmediate(resolve))
     for (const [name, descriptor] of previous) {
       if (descriptor === undefined) Reflect.deleteProperty(globalThis, name)
       else Object.defineProperty(globalThis, name, descriptor)
@@ -270,6 +273,6 @@ test('the badge states a dead sign-in and stays silent about a cooling window', 
     assert.equal(cooling.text().includes(en.accountStateReauth), false)
     cooling.stop()
   } finally {
-    restoreDom()
+    await restoreDom()
   }
 })

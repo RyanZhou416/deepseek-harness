@@ -22,7 +22,7 @@ export type { RelayKey } from './locales.ts'
 export type { RelaySectionInjected, RelaySectionProps, RelayTranslate } from './RelaySection.tsx'
 export type { RelayRpcCaller } from './relay-rpc.ts'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     /** Relay settings page copy. */
     'settings.relay': RelayKey

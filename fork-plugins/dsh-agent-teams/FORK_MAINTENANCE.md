@@ -6,15 +6,20 @@ This subtree carries the DeepSeek Harness fork build of `dsh-agent-teams`. It re
 
 - Upstream repository: `https://github.com/NanmiCoder/dsh-agent-teams.git`
 - Upstream tag: `v0.1.31`
-- Fork package version: `0.1.31-dsh023a2.1`
+- Fork package version: `0.1.31-dsh023a3.1`
 - Subtree path: `fork-plugins/dsh-agent-teams`
-- Release channel: npm `dsh023a2` (prerelease; never `latest`)
+- Release channel: npm `dsh023a3` (prerelease; never `latest`)
 - Distribution artifact: none — the real Web profile links the staging copy at `.build/fork-plugins/agent-teams` that `scripts/fork-plugins-build.ts` builds from this source in an isolated work copy; the committed `lib/` is a Git artifact, not a build input.
-- Changes since the previous fork tag (`v0.1.24` → `v0.1.31`): upstream moved member delivery onto the 0.2.2-rc.2+ tree manager and flat activation spec, added the parked-attempt guidance notice, inline member prompts in plans, blank-subject rejection, output-limit settlement, off-loop workspace audits, scoped/revalidated activity polls, ranged session-history reads, and replaced its enumerated host peers with a minimum-host requirement. See `release-notes/v0.1.25.md` … `v0.1.31.md` and this fork's `release-notes/v0.1.31-dsh023a2.1.md`.
+- Changes since the previous fork tag (`v0.1.24` → `v0.1.31`): upstream moved member delivery onto the 0.2.2-rc.2+ tree manager and flat activation spec, added the parked-attempt guidance notice, inline member prompts in plans, blank-subject rejection, output-limit settlement, off-loop workspace audits, scoped/revalidated activity polls, ranged session-history reads, and replaced its enumerated host peers with a minimum-host requirement. See `release-notes/v0.1.25.md` … `v0.1.31.md`, `release-notes/v0.1.31-dsh023a2.1.md`, and `release-notes/v0.1.31-dsh023a3.1.md`.
 
 ## Host baseline
 
-The development cohort, every declared DSH peer range, and the 303 `pnpm-workspace.yaml` overrides are pinned to Harness `0.2.3-alpha.2`; Cordis is `4.2.0-alpha.1` and Schemastery `3.20.0-alpha.1`, the vendored versions of that checkout. The fork keeps `compatibility.json` with `0.2.2-rc.1` as the recommended host and `0.2.3-alpha.2` as a preview target, and keeps the enumerated peer/`engines.dsh` declaration for exactly those targets. Upstream `v0.1.31` instead declares `"*"` peers and a `>=<oldest host>` engine derived from its own matrix; that model is not adopted here because the fork's matrix has no 0.2.3-alpha.2 entry and the fork requires an exact, audited host set. `0.2.2-rc.5`, `0.2.2-rc.2` and `0.2.1-rc.3` from the upstream matrix are not added as fork targets: they are not installed by this fork's CI. `engines.node` is unchanged.
+The development cohort, every declared DSH peer range, and the `pnpm-workspace.yaml` overrides are pinned to Harness `0.2.3-alpha.3`; Cordis is `4.2.0-alpha.2`, Schemastery `3.20.0-alpha.2`, and React `19.3.1` (`react` peer widened to `^18.2.0 || ^19.0.0`), matching the vendored versions of that checkout. The fork keeps `compatibility.json` with `0.2.2-rc.1` as the recommended host and `0.2.3-alpha.3` / `0.2.3-alpha.2` as preview targets, and keeps the enumerated peer/`engines.dsh` declaration for exactly those targets. Upstream `v0.1.31` instead declares `"*"` peers and a `>=<oldest host>` engine derived from its own matrix; that model is not adopted here because the fork's matrix requires an exact, audited host set. `0.2.2-rc.5`, `0.2.2-rc.2` and `0.2.1-rc.3` from the upstream matrix are not added as fork targets: they are not installed by this fork's CI. `engines.node` is unchanged.
+
+## What changed for 0.2.3-alpha.3
+
+- **Renamed tool registries.** `0.2.3-alpha.3` renamed `@deepseek-ai/dsh-tool-executor-native` and `@deepseek-ai/dsh-tool-executor-ptc` to `@deepseek-ai/dsh-tool-registry-native` and `@deepseek-ai/dsh-tool-registry-ptc`. `scripts/capabilities.test.mjs`, `scripts/issue-234.test.mjs`, and `scripts/fixtures/harness-runtime-protocol.mjs` resolve the `tool-registry-*` packages first and fall back to the legacy `tool-executor-*` names on older hosts.
+- **React 19 and UI module resolution.** Development dependencies move to React `19.3.1` and the `react` peer widens to `^18.2.0 || ^19.0.0`. Client imports stay on the bare `@deepseek-ai/dsh-client-ui-primitives` and `@deepseek-ai/dsh-client-ui-slots` specifiers, which both legacy hosts and `0.2.3-alpha.3` resolve through the browser module table and `exports["."].types`.
 
 ## What changed for 0.2.3-alpha.2
 
@@ -35,7 +40,7 @@ Upstream 0.2.3-alpha.2 deleted `packages/subagent/subagent/src/internal.ts`, whi
 - `readUnreadMailbox()` keeps its pending-only 256-entry / 8 MiB bounded LRU with file-replacement detection, and its lease is recomputed per call.
 - Task-first scheduling (a ready task before unread mail), `spawnError` visibility, retired-member rejection, stale-attempt rejection, attempt-generator restoration for a dispatch that never reached a member, and fresh-spawn replacement of a released activation.
 - `atomicWriteText` fsyncs the temp file before rename and on the Windows direct-overwrite fallback; unreadable teams are skipped during workspace scans and reported once as `DSH_AGENT_TEAMS_UNREADABLE_TEAM`.
-- 14 captain tools and 4 member tools, member-level persona/tool restrictions on old hosts, and the private `dsh023a2` release channel.
+- 14 captain tools and 4 member tools, member-level persona/tool restrictions on old hosts, and the private `dsh023a3` release channel.
 
 ## Retired fork behaviors
 

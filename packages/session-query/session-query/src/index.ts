@@ -109,6 +109,7 @@ export interface SessionQueryWindowRequest extends SessionWindowRequest {
   readonly projections?: boolean
 }
 
+/** Stored window read paired with an optional lagging projection checkpoint baseline. */
 export interface SessionWindowRead {
   /** Validated contiguous durable window from the active persistence backend. */
   window: SessionWindow

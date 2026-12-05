@@ -18,7 +18,7 @@ export default defineConfig({
       { find: /^@deepseek-ai\/schemastery$/, replacement: fileURLToPath(new URL('../../vendor/schemastery/src/index.ts', import.meta.url)) },
       { find: /^@deepseek-ai\/dsh-client-connection$/, replacement: fileURLToPath(new URL('../../packages/client/connection/src/index.ts', import.meta.url)) },
       { find: /^@deepseek-ai\/dsh-host-webserver$/, replacement: fileURLToPath(new URL('../../packages/host/webserver/src/index.ts', import.meta.url)) },
-      { find: /^@deepseek-ai\/dsh-client-ui-primitives$/, replacement: fileURLToPath(new URL('../../packages/client/ui-primitives/src/index.ts', import.meta.url)) },
+      { find: /^@deepseek-ai\/dsh-client-ui-primitives\/client$/, replacement: fileURLToPath(new URL('../../packages/client/ui-primitives/src/client/index.ts', import.meta.url)) },
       { find: /^react$/, replacement: fileURLToPath(new URL('../../node_modules/.pnpm/node_modules/react/index.js', import.meta.url)) },
       { find: /^react\/jsx-runtime$/, replacement: fileURLToPath(new URL('../../node_modules/.pnpm/node_modules/react/jsx-runtime.js', import.meta.url)) },
       { find: /^react\/jsx-dev-runtime$/, replacement: fileURLToPath(new URL('../../node_modules/.pnpm/node_modules/react/jsx-dev-runtime.js', import.meta.url)) },
@@ -57,7 +57,7 @@ export default defineConfig({
           setupFiles: ['tests/client/setup.ts'],
           server: {
             deps: {
-              inline: ['@deepseek-ai/dsh-client-ui-primitives'],
+              inline: ['@deepseek-ai/dsh-client-ui-primitives/client'],
             },
           },
         },

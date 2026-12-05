@@ -70,7 +70,7 @@ function hookOver<T>(source: ObservableSnapshot<T>) {
  * @param JSDOMClass - the jsdom constructor.
  * @returns the restoration of every global this call installed.
  */
-function installDom(JSDOMClass: typeof JSDOM): () => void {
+function installDom(JSDOMClass: typeof JSDOM): () => Promise<void> {
   const { window } = new JSDOMClass('<!doctype html><html><body></body></html>', { url: 'http://localhost/' })
   const names = [
     'window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'Event', 'MouseEvent',
@@ -84,7 +84,10 @@ function installDom(JSDOMClass: typeof JSDOM): () => void {
     previous.set(name, Object.getOwnPropertyDescriptor(globalThis, name))
     Object.defineProperty(globalThis, name, { value, configurable: true, writable: true })
   }
-  return () => {
+  return async () => {
+    // React 19 schedules passive effect flushes on setImmediate and reads window.event there.
+    await new Promise<void>(resolve => setImmediate(resolve))
+    await new Promise<void>(resolve => setImmediate(resolve))
     for (const [name, descriptor] of previous) {
       if (descriptor === undefined) Reflect.deleteProperty(globalThis, name)
       else Object.defineProperty(globalThis, name, descriptor)
@@ -186,8 +189,7 @@ function seatElement(face: Face, model: PushedSource): { element: ReactElement; 
 
 /** Settle React's own microtask work and the row's promise chain. */
 async function settle(): Promise<void> {
-  await new Promise(resolve => setImmediate(resolve))
-  await new Promise(resolve => setImmediate(resolve))
+  for (let i = 0; i < 4; i += 1) await new Promise(resolve => setImmediate(resolve))
 }
 
 /** The mounted row's cell, by the marker its owner face requires. */
@@ -235,7 +237,7 @@ test('the cell is one of the menu root rows and hands its pane to the seat', asy
     assert.deepEqual(options(), [])
     stop()
   } finally {
-    restoreDom()
+    await restoreDom()
   }
 })
 
@@ -269,7 +271,7 @@ test('a failed write keeps the pane open with the failure reachable', async () =
     assert.ok(cell()?.getAttribute('aria-label')?.includes('Fast'), 'the stored tier reaches the cell')
     stop()
   } finally {
-    restoreDom()
+    await restoreDom()
   }
 })
 
@@ -294,7 +296,7 @@ test('a write that settles after the pane was left closes nothing', async () => 
     assert.ok(cell()?.getAttribute('aria-label')?.includes('Fast'))
     stop()
   } finally {
-    restoreDom()
+    await restoreDom()
   }
 })
 
@@ -324,7 +326,7 @@ test('a pending write keeps its rows focusable so the card is not blurred away',
     assert.equal(document.querySelector('[role="alert"]')?.textContent, 'Could not switch the speed tier. Try again.')
     stop()
   } finally {
-    restoreDom()
+    await restoreDom()
   }
 })
 
@@ -346,7 +348,7 @@ test('a write that settles after its row unmounted closes nothing', async () => 
     await settle()
     assert.equal(seat.closes, 0)
   } finally {
-    restoreDom()
+    await restoreDom()
   }
 })
 
@@ -372,7 +374,7 @@ test('a write that settles after the model moved on closes nothing', async () =>
     assert.equal(seat.activeRow, ROW_KEY, 'the pane stays where the user left it')
     stop()
   } finally {
-    restoreDom()
+    await restoreDom()
   }
 })
 
@@ -392,7 +394,7 @@ test('contributes nothing while the seat shows another row\'s pane', async () =>
     assert.ok(cell(), 'the root cell comes back with the seat\'s own panes')
     stop()
   } finally {
-    restoreDom()
+    await restoreDom()
   }
 })
 
@@ -423,7 +425,7 @@ test('a pending write cannot re-open its pane', async () => {
     assert.equal(seat.closes, 0, 'the settle closes only the pane it was made in')
     stop()
   } finally {
-    restoreDom()
+    await restoreDom()
   }
 })
 
@@ -448,6 +450,6 @@ test('a row that hides itself while its pane is shown leaves the pane', async ()
     assert.equal(cell(), null, 'the hidden row renders nothing')
     stop()
   } finally {
-    restoreDom()
+    await restoreDom()
   }
 })

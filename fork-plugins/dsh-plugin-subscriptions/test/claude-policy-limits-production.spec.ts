@@ -293,7 +293,7 @@ async function mount(options: {
   const ToolRuntime = (await import('@deepseek-ai/dsh-tools')).default
   // The registry delegates batches to a selected executor, so this composition loads the
   // native one a real Host mounts.
-  const NativeToolExecutor = await import('@deepseek-ai/dsh-tool-executor-native')
+  const NativeToolExecutor = await import('@deepseek-ai/dsh-tool-registry-native')
   const { default: SessionStore, SessionId } = await import('@deepseek-ai/dsh-session')
   const SessionRequestRecordProvider = (await import('@deepseek-ai/dsh-llm-request-record')).default
   const { createFakeConnection } = await import('./fake-connection.js')

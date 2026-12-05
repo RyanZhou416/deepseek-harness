@@ -74,7 +74,7 @@ describe('aether_session action arguments', () => {
 
   it('registers one session tool and refuses the retired names', async () => {
     const { mounted, owner } = await setup()
-    expect(mounted.ctx.tools.schemas().map(tool => tool.name)).toEqual(['aether_session'])
+    expect(mounted.ctx.tools.getAll().map(tool => tool.name)).toEqual(['aether_session'])
     for (const action of ['open', 'eval', 'read', 'list', 'close']) {
       expect((await mounted.call(`aether_session_${action}`, {}, { agent: owner })).isError).toBe(true)
     }

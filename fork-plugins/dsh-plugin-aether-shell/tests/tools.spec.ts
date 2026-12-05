@@ -41,7 +41,7 @@ function outcomeOf(result: Awaited<ReturnType<Harness['call']>>): Record<string,
 describe('aether-shell registration', () => {
   it('registers exactly the four foreground tools and no shell service', async () => {
     const mounted = await setup()
-    const names = mounted.ctx.tools.schemas().map(schema => schema.name).sort()
+    const names = mounted.ctx.tools.getAll().map(schema => schema.name).sort()
     expect(names).toEqual(['aether_call', 'aether_discover', 'aether_eval', 'aether_pipeline'])
     // The plugin speaks the interpreter directly; it never registers a shell
     // executor, so the standing pwsh surface is unchanged.
@@ -51,7 +51,7 @@ describe('aether-shell registration', () => {
   it('advertises the model-facing argument contract', async () => {
     const mounted = await setup()
     const schemaOf = (name: string) => {
-      const schema = mounted.ctx.tools.schemas().find(candidate => candidate.name === name)
+      const schema = mounted.ctx.tools.getAll().find(candidate => candidate.name === name)
       if (schema === undefined) throw new Error(`${name} is not registered`)
       return schema.parameters as { required?: string[]; properties: Record<string, { type?: string }> }
     }
@@ -72,7 +72,7 @@ describe('aether-shell registration', () => {
     const typed = await createHarness({ config: { structuredDataMode: 'typed-v1' } })
     try {
       const descriptionOf = (mounted: Harness, name: string) =>
-        mounted.ctx.tools.schemas().find(schema => schema.name === name)?.description ?? ''
+        mounted.ctx.tools.getAll().find(schema => schema.name === name)?.description ?? ''
       expect(descriptionOf(legacy, 'aether_call')).toContain('legacy mode rejects strings containing `${`')
       expect(descriptionOf(legacy, 'aether_call')).not.toContain('typed argument channel')
       expect(descriptionOf(typed, 'aether_call')).toContain('typed argument channel')
@@ -82,7 +82,7 @@ describe('aether-shell registration', () => {
       // The seed's null rule differs by channel, and the parameter is what the
       // model reads before it decides to send one.
       const seedOf = (mounted: Harness) =>
-        (mounted.ctx.tools.schemas().find(schema => schema.name === 'aether_pipeline')
+        (mounted.ctx.tools.getAll().find(schema => schema.name === 'aether_pipeline')
           ?.parameters as { properties: Record<string, { description?: string }> }).properties['input']?.description ?? ''
       expect(seedOf(legacy)).toContain('Explicit null is rejected')
       expect(seedOf(typed)).toContain('Explicit null delivers None')

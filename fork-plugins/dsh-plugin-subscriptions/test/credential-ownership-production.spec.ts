@@ -1126,7 +1126,7 @@ test('the unproven-coordination line and the conversion copy come from both dict
 // ---------------------------------------------------------------------------
 
 /** Install the jsdom globals React and the components reach for. */
-function installDom(JSDOMClass: typeof JSDOM): () => void {
+function installDom(JSDOMClass: typeof JSDOM): () => Promise<void> {
   const { window: jsdomWindow } = new JSDOMClass('<!doctype html><html><body></body></html>', { url: 'http://localhost/' })
   const names = [
     'window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'Event', 'MouseEvent',
@@ -1140,7 +1140,10 @@ function installDom(JSDOMClass: typeof JSDOM): () => void {
     previous.set(name, Object.getOwnPropertyDescriptor(globalThis, name))
     Object.defineProperty(globalThis, name, { value, configurable: true, writable: true })
   }
-  return () => {
+  return async () => {
+    // React 19 schedules passive effect flushes on setImmediate and reads window.event there.
+    await new Promise<void>(resolve => setImmediate(resolve))
+    await new Promise<void>(resolve => setImmediate(resolve))
     for (const [name, descriptor] of previous) {
       if (descriptor === undefined) Reflect.deleteProperty(globalThis, name)
       else Object.defineProperty(globalThis, name, descriptor)
@@ -1266,7 +1269,7 @@ test('the ownership switch confirms before it spends the shared grant, and a can
       window.confirm = originalConfirm
     }
   } finally {
-    dom()
+    await dom()
   }
 })
 

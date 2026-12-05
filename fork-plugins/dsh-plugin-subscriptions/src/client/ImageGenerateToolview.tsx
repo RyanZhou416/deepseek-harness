@@ -16,14 +16,14 @@
  */
 import type { ConnectionHandle } from '@deepseek-ai/dsh-api-remotes/client'
 import type { ToolCallBlock } from '@deepseek-ai/dsh-client-ui-conversation/client'
-import { IconSparkleRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import { IconSparkleRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { ImageGallery } from './ImageGallery.js'
 import type { ImageAttachmentRef, ImageLoader, MessageImageLabels } from './ImageGallery.js'
 import { callSubscriptionsAuth } from './subscriptions-rpc.js'
 import { derivePrompt, fallbackTranslate, resultText, toolviewStyles } from './format.js'
 import type { SubscriptionsTranslate, ToolCallOwnerProps } from './format.js'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface SlotMap {
     /** Mirror of ui-tool's keyed atomic Tool view declaration (see the module header). */
     'tool.call.toolview': { kind: 'keyed'; scope: 'session'; owner: ToolCallOwnerProps }

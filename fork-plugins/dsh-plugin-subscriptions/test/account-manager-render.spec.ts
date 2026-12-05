@@ -64,7 +64,7 @@ function scripted(waiver: boolean): {
 }
 
 /** Install the jsdom globals the components and React reach for. */
-function installDom(JSDOMClass: typeof JSDOM): () => void {
+function installDom(JSDOMClass: typeof JSDOM): () => Promise<void> {
   const { window } = new JSDOMClass('<!doctype html><html><body></body></html>', { url: 'http://localhost/' })
   // jsdom implements no modal dialog; the dialog's own open/close behavior is the
   // browser's, and this fixture only needs the element the component reaches for.
@@ -83,7 +83,10 @@ function installDom(JSDOMClass: typeof JSDOM): () => void {
     previous.set(name, Object.getOwnPropertyDescriptor(globalThis, name))
     Object.defineProperty(globalThis, name, { value, configurable: true, writable: true })
   }
-  return () => {
+  return async () => {
+    // React 19 schedules passive effect flushes on setImmediate and reads window.event there.
+    await new Promise<void>(resolve => setImmediate(resolve))
+    await new Promise<void>(resolve => setImmediate(resolve))
     for (const [name, descriptor] of previous) {
       if (descriptor === undefined) Reflect.deleteProperty(globalThis, name)
       else Object.defineProperty(globalThis, name, descriptor)
@@ -153,7 +156,7 @@ test('the Claude account card offers the usage-floor waiver and saves it', async
       stop()
     }
   } finally {
-    restore()
+    await restore()
   }
 })
 
@@ -171,7 +174,7 @@ test('a catalog that stored the waiver renders the switch checked', async () => 
       stop()
     }
   } finally {
-    restore()
+    await restore()
   }
 })
 
@@ -195,6 +198,6 @@ test('another provider card carries no usage-floor waiver', async () => {
       stop()
     }
   } finally {
-    restore()
+    await restore()
   }
 })

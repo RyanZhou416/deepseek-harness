@@ -182,7 +182,7 @@ function captureIntervals(): Captured {
  * @param JSDOMClass - the jsdom constructor.
  * @returns the restoration of every global this call installed.
  */
-function installDom(JSDOMClass: typeof JSDOM): () => void {
+function installDom(JSDOMClass: typeof JSDOM): () => Promise<void> {
   const { window } = new JSDOMClass('<!doctype html><html><body></body></html>', { url: 'http://localhost/' })
   // jsdom implements no animation frames outside its visual mode, and that mode runs a 16 ms
   // interval of its own — a timer this spec's accounting would attribute to the surface under
@@ -202,7 +202,10 @@ function installDom(JSDOMClass: typeof JSDOM): () => void {
     previous.set(name, Object.getOwnPropertyDescriptor(globalThis, name))
     Object.defineProperty(globalThis, name, { value, configurable: true, writable: true })
   }
-  return () => {
+  return async () => {
+    // React 19 schedules passive effect flushes on setImmediate and reads window.event there.
+    await new Promise<void>(resolve => setImmediate(resolve))
+    await new Promise<void>(resolve => setImmediate(resolve))
     for (const [name, descriptor] of previous) {
       if (descriptor === undefined) Reflect.deleteProperty(globalThis, name)
       else Object.defineProperty(globalThis, name, descriptor)
@@ -317,7 +320,7 @@ test('the badge reads the local snapshot on mount and registers no timer while c
     stop()
   } finally {
     timers.restore()
-    restoreDom()
+    await restoreDom()
   }
 })
 
@@ -355,7 +358,7 @@ test('a model push re-reads the new provider once, and the panel countdown stays
     assert.equal(timers.live(), 0, 'unmount clears the countdown')
   } finally {
     timers.restore()
-    restoreDom()
+    await restoreDom()
   }
 })
 
@@ -386,7 +389,7 @@ test('opening the panel refreshes the current provider only, and never forces', 
     assert.deepEqual(new Set(payloads.filter(payload => payload.refresh === undefined).map(payload => payload.provider)), new Set(['codex', 'claude']))
     stop()
   } finally {
-    restoreDom()
+    await restoreDom()
   }
 })
 
@@ -444,6 +447,6 @@ test('a settled choice outranks a slow read, and every speed read names the mode
       'the settled choice survives the read it superseded')
     stop()
   } finally {
-    restoreDom()
+    await restoreDom()
   }
 })

@@ -128,7 +128,7 @@ async function mount(options: { policyDenies?: () => boolean } = {}): Promise<Co
   const ToolRuntime = (await import('@deepseek-ai/dsh-tools')).default
   // The registry delegates batches to a selected executor, so this composition loads the
   // native one a real Host mounts.
-  const NativeToolExecutor = await import('@deepseek-ai/dsh-tool-executor-native')
+  const NativeToolExecutor = await import('@deepseek-ai/dsh-tool-registry-native')
   const plugin = await import('../src/index.js')
   const ctx = new Context()
   // The registry's only service dependency; the schema wiring is never invoked here.

@@ -8,6 +8,8 @@ import { pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { SystemPrompt, renderPrompt } from '@deepseek-ai/dsh-system-prompt'
+
+const ToolStep = await import('@deepseek-ai/dsh-tools/pipeline').then(m => m.ToolStep, () => undefined)
 import { installTeamCapabilities, TEAM_MEMBER_PROMPT } from '../lib/capabilities.js'
 import { TEAM_TOOL_NAMES, MEMBER_TOOL_NAMES } from '../lib/tool-names.js'
 import { usageSectionText } from '../lib/index.js'
@@ -21,16 +23,18 @@ const requireBase = createRequire(requireDsh.resolve('@deepseek-ai/dsh-base/pack
 const { ToolResultPruner } = await import(pathToFileURL(requireBase.resolve('@deepseek-ai/dsh-compaction-tool-result-pruner')).href)
 // 0.2.2 separates execution from registration: `ToolRuntime` no longer takes a
 // `mode`, and the deployment default plus each presentation choice is a mounted
-// executor for its scope.
-const splitExecutors = (() => {
-  try { requireBase.resolve('@deepseek-ai/dsh-tool-executor-native'); return true } catch { return false }
-})()
-const NativeToolExecutor = splitExecutors
-  ? await import(pathToFileURL(requireBase.resolve('@deepseek-ai/dsh-tool-executor-native')).href)
-  : undefined
-const PtcToolExecutor = splitExecutors
-  ? await import(pathToFileURL(requireBase.resolve('@deepseek-ai/dsh-tool-executor-ptc')).href)
-  : undefined
+// executor/registry for its scope (0.2.3-alpha.3 renamed executor -> registry).
+const resolveOptionalBase = (...names) => {
+  for (const name of names) {
+    try { return requireBase.resolve(name) } catch {}
+  }
+  return undefined
+}
+const nativeExecutorPath = resolveOptionalBase('@deepseek-ai/dsh-tool-registry-native', '@deepseek-ai/dsh-tool-executor-native')
+const ptcExecutorPath = resolveOptionalBase('@deepseek-ai/dsh-tool-registry-ptc', '@deepseek-ai/dsh-tool-executor-ptc')
+const splitExecutors = nativeExecutorPath !== undefined
+const NativeToolExecutor = nativeExecutorPath ? await import(pathToFileURL(nativeExecutorPath).href) : undefined
+const PtcToolExecutor = ptcExecutorPath ? await import(pathToFileURL(ptcExecutorPath).href) : undefined
 async function mountCodeRuntime(host, workspace) {
   const fibers = []
   const load = async (name, config) => {
@@ -119,7 +123,11 @@ test('stable tool presentation uses real scoped registry and prompt assembly', a
   const plugin = { inject: ['tools', 'systemPrompt', 'agents'], apply(ctx) { installTeamCapabilities(ctx, options) } }
   let fiber = host.plugin(plugin)
   await fiber.await()
-  const assemble = agent => host.systemPrompt.assemble({ agent, scope: agent })
+  const assemble = agent => host.systemPrompt.assemble({
+    agent,
+    scope: agent,
+    ...(ToolStep ? { toolStep: ToolStep.capture(host.tools, agent) } : {}),
+  })
   const names = async agent => (await assemble(agent)).tools.map(tool => tool.name)
   // 0.2.2 dispatches complete call batches through the scope's executor; older
   // hosts expose one call per `tools.execute`.

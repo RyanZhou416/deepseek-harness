@@ -15,7 +15,9 @@ async function schemas(mode: StructuredDataMode) {
   mounted.push(harness)
   await harness.ctx.plugin(AgentRegistry)
   await harness.ctx.plugin(LocalJobRegistry)
-  return harness.ctx.tools.schemas().filter(tool => tool.name.startsWith('aether_'))
+  return harness.ctx.tools.getAll()
+    .filter(tool => tool.name.startsWith('aether_'))
+    .map(({ name, description, parameters }) => ({ name, description, parameters }))
 }
 
 /** Count every model-facing description, including nested parameter descriptions. */

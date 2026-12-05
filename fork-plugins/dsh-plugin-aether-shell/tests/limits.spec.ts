@@ -104,7 +104,7 @@ describe('aether-shell cancellation', () => {
 describe('aether-shell foreground-only surface', () => {
   it('advertises no background mode on any tool', async () => {
     const mounted = await setup()
-    for (const schema of mounted.ctx.tools.schemas()) {
+    for (const schema of mounted.ctx.tools.getAll()) {
       const properties = (schema.parameters as { properties: Record<string, unknown> }).properties
       expect(properties['run_in_background']).toBeUndefined()
       expect(properties['background']).toBeUndefined()
@@ -124,6 +124,6 @@ describe('aether-shell oversized results without a live agent', () => {
     // Retention needs the live-agent registry to prove an owner, so this
     // composition advertises no retrieval tool: the value is refused outright
     // rather than replaced by an id nothing could resolve.
-    expect(mounted.ctx.tools.schemas().map(schema => schema.name)).not.toContain('aether_result_page')
+    expect(mounted.ctx.tools.getAll().map(schema => schema.name)).not.toContain('aether_result_page')
   })
 })

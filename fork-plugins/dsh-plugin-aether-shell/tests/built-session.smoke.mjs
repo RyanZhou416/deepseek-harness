@@ -26,7 +26,7 @@ try {
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(LocalJobRegistry)
   await ctx.plugin(AetherShell)
-  const tools = ctx.tools.schemas().filter(tool => tool.name.startsWith('aether_'))
+  const tools = ctx.tools.getAll().filter(tool => tool.name.startsWith('aether_'))
   assert.deepEqual(tools.map(tool => tool.name).sort(), [
     'aether_call', 'aether_discover', 'aether_eval', 'aether_job_start', 'aether_pipeline', 'aether_result_page', 'aether_session',
   ])

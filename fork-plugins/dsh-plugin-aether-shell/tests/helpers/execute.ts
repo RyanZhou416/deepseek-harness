@@ -12,7 +12,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolCallId } from '@deepseek-ai/dsh-llm'
-import type { ResolvedToolSet, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
+import type { ToolExecutionResult, ToolStep } from '@deepseek-ai/dsh-tools'
 
 /** One model call the suites execute through the selected executor. */
 export interface ModelToolCall {
@@ -27,7 +27,7 @@ export interface ModelToolCall {
   /** Calling Agent that supplies scope and execution context. */
   readonly agent?: Agent
   /** Step admission; omitted admits only unconditional registrations. */
-  readonly toolSet?: ResolvedToolSet
+  readonly toolStep?: ToolStep
 }
 
 /**
@@ -45,7 +45,7 @@ export async function executeToolCall(ctx: Context, call: ModelToolCall): Promis
     calls: [{ type: 'tool-call', id: call.callId, name: call.name, arguments: encoded }],
     signal: call.signal,
     ...call.agent === undefined ? {} : { agent: call.agent },
-    ...call.toolSet === undefined ? {} : { toolSet: call.toolSet },
+    ...call.toolStep === undefined ? {} : { toolStep: call.toolStep },
   })
   const settled = batch.results[0]
   if (settled === undefined) throw new Error('the selected tool executor omitted the model call result')

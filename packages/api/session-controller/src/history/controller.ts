@@ -25,7 +25,6 @@ import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { SessionProjectionMap } from '@deepseek-ai/dsh-session-projection/types'
 
 
-/** Session snapshots do not share lifetime with passive subscriptions. */
 /** Session identity and projection work for one controller read. */
 interface ObservationRequest {
   readonly sessionId: SessionId
@@ -35,15 +34,12 @@ interface ObservationRequest {
   readonly projectionKeys?: readonly Extract<keyof SessionProjectionMap, string>[]
 }
 
+/** Session snapshots do not share lifetime with passive subscriptions. */
 export class HistoryController {
 
   /** Reconnect state for this controller's assistant subscriptions. */
   readonly streamsListener: SessionAssistantStreamsListener
 
-  /**
-   * @param ctx - Host context carrying Session reads and projections.
-   * @param maxPageBytes - serialized UTF-8 byte budget for one page's records; `0` disables the cap and keeps the message limits alone.
-   */
   private readonly foldSlots: FoldSlots
 
   /**
