@@ -2459,6 +2459,7 @@ export class ClaudeAdapter extends PoolBackedAdapter {
           // refusal it names is recorded exactly as a thrown one is.
           if (chunk.reason.kind === 'error') {
             const failed = chunk.reason.failure
+            this.options.onRawError?.(`claude in-band failure: model ${options.model} purpose ${options.purpose ?? 'conversation'} session ${options.sessionId ?? 'unknown'}\n${JSON.stringify(failed)}`)
             const decision = claudeFinishDecision(failed, profile, delivered)
             recordBlock(decision)
             ended = claudeFailureError(decision, failed.message, {

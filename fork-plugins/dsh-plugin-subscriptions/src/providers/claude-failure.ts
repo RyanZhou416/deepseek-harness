@@ -475,6 +475,9 @@ export function classifyClaudeHttpFailure(input: ClaudeHttpFailureInput): Claude
     ...serverCode === undefined ? {} : { serverCode }
   }
   if (namesVersionRefusal(envelope)) return decisionFor(CLIENT_VERSION_UNSUPPORTED_CODE, shared)
+  // Overloaded capacity is transient by the provider's own type table. A head that also
+  // carries a stop-retry signal must not turn it into a final account block.
+  if (status === 529 || envelope.codes.includes('overloaded_error')) return decisionFor('SERVER', shared)
   // A refusal the provider stated is final outranks the status it arrived with: a 403 that
   // names billing or says not to retry is not an expired login.
   if (isEnforcementRefusal(response, body, reset, now)) return decisionFor(ENFORCEMENT_CODE, shared)
@@ -581,6 +584,11 @@ export function classifyClaudeSseFailure(input: ClaudeSseFailureInput): ClaudeFa
   const rule = anthropicErrorEventRule(serverCode, message)
   if (rule?.code === CONTEXT_WINDOW_EXCEEDED_CODE) return decisionFor(CONTEXT_WINDOW_EXCEEDED_CODE, shared)
   if (rule?.code === 'AUTH') return decisionFor('AUTH', shared)
+  // The same capacity rule in band: `overloaded_error` is SERVER/transient in the provider's
+  // table, and a refusal probe from the response head must not make it a final block.
+  if (rule?.code === 'SERVER' && (serverCode === 'overloaded_error' || /overloaded/i.test(message ?? ''))) {
+    return decisionFor('SERVER', shared)
+  }
   // The probe answers whether the response a 200 carried was itself a refusal, consulted where
   // refusing is a live possibility: a known type that the provider also uses for retryable
   // conditions.

@@ -376,3 +376,25 @@ test('a block whose write fails still stops this process and reports itself unpe
     await rm(directory, { recursive: true, force: true })
   }
 })
+test('overloaded capacity stays retryable on a refusal-bearing response', () => {
+  const inBand = classifyClaudeSseFailure({
+    error: { type: 'overloaded_error', message: 'Overloaded' },
+    profile: CLAUDE_PROTOCOL_PROFILE,
+    isRefusal: () => true,
+  })
+  assert.equal(inBand.reason, 'SERVER')
+  assert.equal(inBand.retryDisposition, 'allow')
+  assert.equal(inBand.scope, 'operation')
+
+  const body = JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } })
+  const http = classifyClaudeHttpFailure({
+    response: new Response(body, { status: 529, headers: { 'x-should-retry': 'false' } }),
+    body,
+    reset: undefined,
+    now: Date.now(),
+    rateLimited: false,
+    profile: CLAUDE_PROTOCOL_PROFILE,
+  })
+  assert.equal(http.reason, 'SERVER')
+  assert.equal(http.retryDisposition, 'allow')
+})

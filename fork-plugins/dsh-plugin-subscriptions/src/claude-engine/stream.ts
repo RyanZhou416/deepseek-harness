@@ -647,6 +647,10 @@ async function classifyHttpFailure(
   const text = read.text
   const version = matchesClaudeVersionRejection(text)
   if (version) return { failure: httpFailure('CLIENT_VERSION_UNSUPPORTED', head.status, 'forbid', 'provider-profile'), readComplete: read.complete }
+  // Overloaded capacity is transient even when the head also carries a stop-retry signal.
+  if (head.status === 529 || /overloaded_error|Overloaded/.test(text)) {
+    return { failure: httpFailure('SERVER', head.status, 'allow', 'operation'), readComplete: read.complete }
+  }
   const stopRetry = head.headers['x-should-retry']?.trim().toLowerCase() === 'false'
   const rejected = head.headers['anthropic-ratelimit-unified-status']?.trim().toLowerCase() === 'rejected'
   if (stopRetry || rejected) return { failure: httpFailure('ENFORCEMENT', head.status, 'forbid', 'account'), readComplete: read.complete }

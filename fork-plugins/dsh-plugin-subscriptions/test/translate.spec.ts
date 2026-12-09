@@ -1088,7 +1088,7 @@ test('every error type that can carry a stated-final refusal is routed through t
   // The provider sends a refusal without a status on the same types it uses for
   // retryable failures, so each of those types asks the response's own signals
   // before the retryable default stands.
-  for (const type of ['rate_limit_error', 'overloaded_error', 'api_error']) {
+  for (const type of ['rate_limit_error', 'api_error']) {
     const refused = new AnthropicStreamTranslator(undefined, () => true)
     assert.throws(
       () => refused.push({ type: 'error', error: { type, message: 'the provider declined' } }),
@@ -1103,6 +1103,15 @@ test('every error type that can carry a stated-final refusal is routed through t
       `${type} keeps its retryable classification when the response states no refusal`,
     )
   }
+  // Overloaded capacity is transient in the provider's own type table, so a
+  // refusal probe must not turn it into a final block: the head can carry a
+  // stop-retry signal on a 529 that is still only busy.
+  const overloaded = new AnthropicStreamTranslator(undefined, () => true)
+  assert.throws(
+    () => overloaded.push({ type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } }),
+    (error: unknown) => error instanceof LlmError && error.code === 'SERVER',
+    'overloaded_error stays transient even when the probe reports a refusal',
+  )
   // Billing wording names a refusal on its own, so it admits a type the retryable
   // set does not list.
   const billed = new AnthropicStreamTranslator(undefined, () => true)
