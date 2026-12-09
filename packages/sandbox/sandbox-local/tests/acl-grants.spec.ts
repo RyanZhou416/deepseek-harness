@@ -118,6 +118,18 @@ describe('windows-acl write grants (LocalSandboxProvider)', () => {
     } finally { await fiber.dispose(); cleanup() }
   })
 
+  it('fails closed without creating a grant while Windows ACL grants are disabled', async () => {
+    const { sandbox, fiber } = await setup()
+    try {
+      const ws = workspaceRoot()
+      scratch.push(ws)
+      await expect(sandbox.confine(['true'], {
+        mode: 'workspace-write', workspaceRoot: ws, sessionId: brandString<SessionId>('disabled'),
+      })).rejects.toMatchObject({ code: 'SANDBOX_UNAVAILABLE' })
+      expect(mockState.grants).toEqual([])
+    } finally { await fiber.dispose(); cleanup() }
+  })
+
   it('workspace-write materializes one standing workspace grant and one private temp capability, then reuses both', async () => {
     try {
       const { sandbox, fiber } = await setup()

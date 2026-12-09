@@ -132,6 +132,7 @@ Windows 档为每个工作区保留一个确定性写入 SID 和常驻 ACE，同
 
 - **Windows 额外根目录**——额外目录授权仅适用于 Harness 的 `write` 与 `edit` 工具。PowerShell、终端、PTC 及其他受沙箱限制的进程在 `workspace-write` 下保留工作区与私有临时目录访问权限。额外授权不修改其 ACL，也不阻塞其执行；参见[决策](../../../.agents/notes/implemented/architecture/2026-10-29-windows-file-tool-directory-grants.zh.md)。
 - **Windows ACL 只能实现部分强制执行**——NTFS 硬链接会使工作区路径与外部路径指向同一个文件对象，读取仍不受限，且被其他 AppContainer 工具以包 SID 标记过的目录树对 Low 完整性子进程不可读。提供方报告 `enforcement: 'partial'`，而不会把该边界夸大为完整强制执行。
+- **本 fork 禁用 Windows ACL 授权**——`WINDOWS_ACL_GRANTS_ENABLED` 为 `false`，因此 `workspace-write` 会以 `SANDBOX_UNAVAILABLE` 失败关闭，而不再物化常驻工作区授权：该授权由 Low 完整性强制标签与父目录删除拒绝 ACE 组成，其可继承 ACE 会让内核为每个对象写一次安全描述符并在整棵树上传播。`read-only` 与 `danger-full-access` 不受影响，且不会再写入任何授权。
 - **Landlock 可能只实现部分强制执行**——较旧且受支持的内核 ABI 只能限制自身公开的访问类别，因此报告 `enforcement: 'partial'`，不会夸大为完整强制执行。
 - **Seatbelt 依赖已弃用的 `sandbox-exec`**——macOS 仍会提供它，但若 Apple 移除该私有策略引擎，该提供方无法替换或探测。
 - **runner 选择在提供方生命周期内缓存**——安装、移除或修复 runner 后，必须重载插件才能改变选择。
