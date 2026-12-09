@@ -42,6 +42,25 @@ import { assertNever } from '@deepseek-ai/dsh-util-values'
 import { bwrapProfileArgs, landlockProfileArgs, seatbeltProfileArgs } from './profiles.ts'
 
 /**
+ * Whether the Windows ACL rung may materialize workspace grants.
+ *
+ * Every grant writes a standing Low-integrity mandatory label and an
+ * ambient-delete deny into the workspace root in one
+ * `SetNamedSecurityInfoW` call. Because those ACEs are inheritable, the kernel
+ * then propagates them across the whole subtree synchronously on the calling
+ * thread: on a workspace of this size that is one security-descriptor write
+ * per object (hundreds of thousands), minutes of sustained CPU per write, and
+ * a host event loop that cannot answer during it. A deployment that never
+ * chooses a confined mode gains nothing from that cost, so this checkout sets
+ * the flag false. Confined requests then fail closed with
+ * `SANDBOX_UNAVAILABLE` instead of silently running unconfined.
+ *
+ * Deliberately annotated `boolean`: a literal would narrow to `true`/`false`
+ * and make the guarded code below statically unreachable.
+ */
+const WINDOWS_ACL_GRANTS_ENABLED: boolean = false
+
+/**
  * Classify one failed Windows ACL preparation step; the platform failure, or an
  * `AggregateError` of it and its cleanup failures, becomes the `cause`.
  * @param step - the preparation step, as the message names it.
@@ -395,6 +414,14 @@ export class LocalSandboxProvider extends SandboxProvider {
         '--temp', tmpdir(),
         '--mode', policy.mode,
       ]
+    }
+    if (!WINDOWS_ACL_GRANTS_ENABLED) {
+      throw new SandboxUnavailableError(
+        policy.mode,
+        'this checkout disables Windows ACL workspace grants: the grant would write a standing '
+        + `Low-integrity label and an ambient-delete deny into ${policy.workspaceRoot} and propagate `
+        + 'them across the subtree',
+      )
     }
     const temp = this.materializeAclGrant(sessionId, policy.workspaceRoot)
     return [
