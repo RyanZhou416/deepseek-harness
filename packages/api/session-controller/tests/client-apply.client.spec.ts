@@ -327,4 +327,19 @@ describe('Session Controller Client apply', () => {
     await vi.waitFor(() => { expect(baselines(accept)).toBe(2) })
     expect(client.connection.generation.getSnapshot()).toMatchObject({ id: 2 })
   })
+
+  it('reopens the control stream automatically after a terminal failure without waiting for reconnect', async ({ mock, start }) => {
+    const accept = vi.spyOn(ClientSessions.prototype, 'handleControlFrame')
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+    await start()
+    await vi.waitFor(() => { expect(baselines(accept)).toBe(1) })
+
+    // Trigger a terminal protocol failure by pushing a duplicate opening baseline.
+    mock.streams.push(CONTROL, BASELINE)
+    await vi.waitFor(() => { expect(logged).toHaveBeenCalled() })
+
+    // The scheduled 1 s retry timer opens a fresh stream and delivers a new baseline.
+    await vi.waitFor(() => { expect(baselines(accept)).toBe(2) }, { timeout: 3_000 })
+    expect(mock.log.streams(CONTROL)).toHaveLength(2)
+  })
 })

@@ -1239,3 +1239,62 @@ describe('viewCheckpoint memoization', () => {
     expect(viewSpy).toHaveBeenCalledTimes(2)
   })
 })
+
+describe('onEventChanged filter and pagedKey', () => {
+  it('skips wire view and schema validation during drive when every event listener filters out the key, and filters multi-key batches', async () => {
+    const { ctx, session } = await harness()
+    const viewSpy = vi.fn((state: { marks: string[] }) => ({ marks: [...state.marks] }))
+    await ctx.sessionProjections.register({
+      ...marksUnit(),
+      wire: {
+        viewSchema: marksUnit().wire.viewSchema,
+        view: viewSpy,
+        hintView: (v: { marks: string[] }) => ({ marks: v.marks.slice(-1) }),
+      },
+    })
+    await ctx.sessionProjections.register({
+      key: 'test/stable-view',
+      stateSchema: marksViewSchema.nullable(),
+      init: () => null,
+      apply: (state, event) => (event.type === 'test/mark' ? event.data : state),
+      wire: {
+        viewSchema: marksViewSchema,
+        view: state => state ?? { marks: [] },
+      },
+      stateVersion: 1,
+    })
+
+    expect(ctx.sessionProjections.pagedKey('test/marks')).toBe(true)
+    expect(ctx.sessionProjections.pagedKey('test/stable-view')).toBe(false)
+    expect(ctx.sessionProjections.pagedKey('test/absent')).toBe(false)
+
+    const onlyStable: string[] = []
+    ctx.sessionProjections.onEventChanged((_session, changes) => {
+      for (const c of changes) onlyStable.push(c.key)
+    }, {
+      filter: (_session, key) => key === 'test/stable-view',
+    })
+
+    // First event changes both marks and stable-view; marks is filtered out so its viewSpy never runs during drive.
+    mark(session, ['a'])
+    mark(session, ['b'])
+    expect(viewSpy).not.toHaveBeenCalled()
+    expect(onlyStable).toEqual(['test/stable-view', 'test/stable-view'])
+
+    // Explicit snapshot reads produce detached views.
+    const first = ctx.sessionProjections.snapshot(session)
+    const second = ctx.sessionProjections.snapshot(session)
+    expect(first.values['test/marks']).toEqual({ marks: ['b'] })
+    expect(second.values['test/marks']).toEqual({ marks: ['b'] })
+    expect(second.values['test/marks']).not.toBe(first.values['test/marks'])
+    expect(viewSpy).toHaveBeenCalledTimes(2)
+
+    // Registering a listener that filters out every changed key never triggers the callback.
+    const neverCalled = vi.fn()
+    ctx.sessionProjections.onEventChanged(neverCalled, {
+      filter: () => false,
+    })
+    mark(session, ['c'])
+    expect(neverCalled).not.toHaveBeenCalled()
+  })
+})

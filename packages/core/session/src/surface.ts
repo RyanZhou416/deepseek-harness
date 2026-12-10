@@ -153,6 +153,86 @@ export function deriveEventMessage(
   }
 }
 
+/** Build the validated surface node set for a resume cut, or return a diagnostic when any node exceeds the cut. */
+function buildResumeNodeSet(
+  throughSeq: SessionSeq,
+  nodes: readonly SessionSeq[],
+): Set<SessionSeq> | string {
+  const nodeSet = new Set<SessionSeq>()
+  for (const node of nodes) {
+    if (node > throughSeq) return `the resume surface node ${Number(node)} is beyond the cut ${Number(throughSeq)}`
+    nodeSet.add(node)
+  }
+  return nodeSet
+}
+
+/** Collect referenced surface events and shadowed replacement sources from one contiguous slice. */
+function indexResumeChunk(
+  chunk: readonly SessionEvent[],
+  nodeSet: ReadonlySet<SessionSeq>,
+  bySeq: Map<SessionSeq, SessionEvent>,
+  shadowed: Set<SessionSeq>,
+): void {
+  for (const event of chunk) {
+    if (nodeSet.has(event.seq)) bySeq.set(event.seq, event)
+    if (event.surfaceOp !== undefined && event.surfaceOp !== 'append' && Array.isArray(event.sourceEventSeqs)) {
+      for (const source of event.sourceEventSeqs) shadowed.add(source)
+    }
+  }
+}
+
+/** Find the first unshadowed surface event at or before `throughSeq` that is missing from `nodeSet`. */
+function findMissingSurfaceEvent(
+  chunk: readonly SessionEvent[],
+  throughSeq: SessionSeq,
+  nodeSet: ReadonlySet<SessionSeq>,
+  shadowed: ReadonlySet<SessionSeq>,
+): string | undefined {
+  for (const event of chunk) {
+    if (event.seq > throughSeq) break
+    if (event.surfaceOp === undefined || !SURFACE_EVENT_TYPES.has(event.type)) continue
+    if (!nodeSet.has(event.seq) && !shadowed.has(event.seq)) {
+      return `the surface event ${Number(event.seq)} (${event.type}) is missing from the resume nodes`
+    }
+  }
+  return undefined
+}
+
+/** Verify every in-window resume node and every pinned surface event against the indexed window. */
+function validateResumeNodesAndPinned(
+  firstSeq: SessionSeq,
+  nodes: readonly SessionSeq[],
+  nodeSet: ReadonlySet<SessionSeq>,
+  bySeq: ReadonlyMap<SessionSeq, SessionEvent>,
+  pinnedEvents?: readonly SessionEvent[],
+): string | undefined {
+  for (const node of nodes) {
+    if (node < firstSeq) continue
+    const event = bySeq.get(node)
+    if (event === undefined) return `the resume surface node ${Number(node)} has no event in the window`
+    if (event.surfaceOp === undefined || !SURFACE_EVENT_TYPES.has(event.type)) {
+      return `the resume surface node ${Number(node)} (${event.type}) is not a surface event`
+    }
+  }
+  if (pinnedEvents !== undefined) {
+    const seenPinned = new Set<SessionSeq>()
+    for (const pinned of pinnedEvents) {
+      if (pinned.type !== 'system/message' || !Object.hasOwn(pinned, 'surfaceOp')) {
+        return `the pinned surface event ${Number(pinned.seq)} must be a system/message surface event`
+      }
+      if (seenPinned.has(pinned.seq)) return `the pinned surface event ${Number(pinned.seq)} is duplicated`
+      seenPinned.add(pinned.seq)
+      if (!nodeSet.has(pinned.seq)) return `the pinned surface event ${Number(pinned.seq)} is not in the resume nodes`
+      if (pinned.seq < firstSeq) continue
+      const event = bySeq.get(pinned.seq)
+      if (event === undefined || !isDeepEqualJson(pinned, event)) {
+        return `the pinned surface event ${Number(pinned.seq)} disagrees with the window`
+      }
+    }
+  }
+  return undefined
+}
+
 /**
  * Explain why a stored resume state does not describe a stored window, or undefined when it does.
  *
@@ -179,51 +259,65 @@ export function windowResumeMismatch(
   const last = events.at(-1)
   if (first === undefined || last === undefined) return 'the window holds no events'
   if (throughSeq > last.seq) return `the resume cut ${Number(throughSeq)} is beyond the window end ${Number(last.seq)}`
-  const nodeSet = new Set<SessionSeq>()
-  for (const node of nodes) {
-    if (node > throughSeq) return `the resume surface node ${Number(node)} is beyond the cut ${Number(throughSeq)}`
-    nodeSet.add(node)
-  }
+  const nodeSet = buildResumeNodeSet(throughSeq, nodes)
+  if (typeof nodeSet === 'string') return nodeSet
   const bySeq = new Map<SessionSeq, SessionEvent>()
   const shadowed = new Set<SessionSeq>()
-  for (const event of events) {
-    bySeq.set(event.seq, event)
-    if (event.surfaceOp !== undefined && event.surfaceOp !== 'append' && Array.isArray(event.sourceEventSeqs)) {
-      for (const source of event.sourceEventSeqs) shadowed.add(source)
-    }
+  indexResumeChunk(events, nodeSet, bySeq, shadowed)
+  const missing = findMissingSurfaceEvent(events, throughSeq, nodeSet, shadowed)
+  if (missing !== undefined) return missing
+  return validateResumeNodesAndPinned(first.seq, nodes, nodeSet, bySeq, pinnedEvents)
+}
+
+/**
+ * Chunked asynchronous counterpart of {@link windowResumeMismatch} for auditing very large
+ * resident ranges without blocking the event loop in one synchronous scan.
+ * @param throughSeq - last event the resume state covers.
+ * @param nodes - current surface event sequences the state carries.
+ * @param startSeq - first sequence to inspect.
+ * @param readChunk - returns a contiguous slice `[from, to)` of stored events.
+ * @param yieldTurn - yields to the event loop between chunks.
+ * @param pinnedEvents - optional pre-window pinned surface events carried by the resume state.
+ * @param chunkSize - maximum events scanned between yields.
+ * @returns a fixed diagnostic when the state contradicts the log, or undefined when it does not.
+ */
+export async function windowResumeMismatchAsync(
+  throughSeq: SessionSeq,
+  nodes: readonly SessionSeq[],
+  startSeq: number,
+  readChunk: (from: number, to: number) => readonly SessionEvent[],
+  yieldTurn: () => Promise<void>,
+  pinnedEvents?: readonly SessionEvent[],
+  chunkSize = 8_192,
+): Promise<string | undefined> {
+  const endExclusive = Number(throughSeq) + 1
+  if (startSeq >= endExclusive) return 'the window holds no events'
+  const nodeSet = buildResumeNodeSet(throughSeq, nodes)
+  if (typeof nodeSet === 'string') return nodeSet
+  const bySeq = new Map<SessionSeq, SessionEvent>()
+  const shadowed = new Set<SessionSeq>()
+  let firstSeq: SessionSeq | undefined
+  let lastSeq: SessionSeq | undefined
+  for (let offset = startSeq; offset < endExclusive; offset += chunkSize) {
+    const chunk = readChunk(offset, Math.min(offset + chunkSize, endExclusive))
+    const first = chunk[0]
+    const last = chunk.at(-1)
+    if (first === undefined || last === undefined) break
+    firstSeq ??= first.seq
+    lastSeq = last.seq
+    indexResumeChunk(chunk, nodeSet, bySeq, shadowed)
+    if (offset + chunkSize < endExclusive) await yieldTurn()
   }
-  for (const event of events) {
-    if (event.seq > throughSeq) break
-    if (event.surfaceOp === undefined || !SURFACE_EVENT_TYPES.has(event.type)) continue
-    if (!nodeSet.has(event.seq) && !shadowed.has(event.seq)) {
-      return `the surface event ${Number(event.seq)} (${event.type}) is missing from the resume nodes`
-    }
+  if (firstSeq === undefined || lastSeq === undefined) return 'the window holds no events'
+  if (throughSeq > lastSeq) return `the resume cut ${Number(throughSeq)} is beyond the window end ${Number(lastSeq)}`
+  for (let offset = startSeq; offset < endExclusive; offset += chunkSize) {
+    const chunk = readChunk(offset, Math.min(offset + chunkSize, endExclusive))
+    if (chunk.length === 0) break
+    const missing = findMissingSurfaceEvent(chunk, throughSeq, nodeSet, shadowed)
+    if (missing !== undefined) return missing
+    if (offset + chunkSize < endExclusive) await yieldTurn()
   }
-  for (const node of nodes) {
-    if (node < first.seq) continue
-    const event = bySeq.get(node)
-    if (event === undefined) return `the resume surface node ${Number(node)} has no event in the window`
-    if (event.surfaceOp === undefined || !SURFACE_EVENT_TYPES.has(event.type)) {
-      return `the resume surface node ${Number(node)} (${event.type}) is not a surface event`
-    }
-  }
-  if (pinnedEvents !== undefined) {
-    const seenPinned = new Set<SessionSeq>()
-    for (const pinned of pinnedEvents) {
-      if (pinned.type !== 'system/message' || !Object.hasOwn(pinned, 'surfaceOp')) {
-        return `the pinned surface event ${Number(pinned.seq)} must be a system/message surface event`
-      }
-      if (seenPinned.has(pinned.seq)) return `the pinned surface event ${Number(pinned.seq)} is duplicated`
-      seenPinned.add(pinned.seq)
-      if (!nodeSet.has(pinned.seq)) return `the pinned surface event ${Number(pinned.seq)} is not in the resume nodes`
-      if (pinned.seq < first.seq) continue
-      const event = bySeq.get(pinned.seq)
-      if (event === undefined || !isDeepEqualJson(pinned, event)) {
-        return `the pinned surface event ${Number(pinned.seq)} disagrees with the window`
-      }
-    }
-  }
-  return undefined
+  return validateResumeNodesAndPinned(firstSeq, nodes, nodeSet, bySeq, pinnedEvents)
 }
 
 /** Whether a payload field is a JSON object rather than an array or scalar. */

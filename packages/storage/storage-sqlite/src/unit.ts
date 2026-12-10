@@ -105,10 +105,10 @@ export class SqliteKvUnit implements KvUnit {
     }
   }
 
-  putRecord(table: string, key: string, value: unknown): Promise<void> {
+  putRecord(table: string, key: string, value: unknown, serialized?: string): Promise<void> {
     return this.settle(() => {
       const statement = this.statementsFor(table).upsert
-      const text = JSON.stringify(value)
+      const text = serialized ?? JSON.stringify(value)
       this.write(() => statement.run(key, text).changes)
     })
   }

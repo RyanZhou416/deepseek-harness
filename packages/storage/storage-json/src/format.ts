@@ -11,6 +11,7 @@
 
 import { StorageError } from '@deepseek-ai/dsh-storage'
 import type { KvUnitDescriptor } from '@deepseek-ai/dsh-storage'
+import { isParsedJsonLossless, markLosslessJsonTree } from '@deepseek-ai/dsh-util-values'
 
 /** In-memory authoritative state of one unit; the file is its projection. `global` is `null` until first written. */
 export interface UnitState {
@@ -97,9 +98,13 @@ export function parse(text: string, descriptor: KvUnitDescriptor): UnitState {
  * @param version - Unit format version, stamped into the header.
  * @param value - The record value (or the global singleton value).
  * @param compact - When true, omit indentation whitespace.
+ * @param serializedValue - Optional canonical `JSON.stringify(value)` already computed by the caller.
  * @returns serialized JSON document with a trailing newline.
  */
-export function serializeRecord(version: number, value: unknown, compact = false): string {
+export function serializeRecord(version: number, value: unknown, compact = false, serializedValue?: string): string {
+  if (compact && serializedValue !== undefined) {
+    return `{"version":${String(version)},"record":${serializedValue}}\n`
+  }
   return `${compact ? JSON.stringify({ version, record: value }) : JSON.stringify({ version, record: value }, null, 2)}\n`
 }
 
@@ -126,5 +131,8 @@ export function parseRecord(text: string, versions: readonly number[]): unknown 
   if (typeof document !== 'object' || document === null) return undefined
   const { version: stamped, record } = document as Record<string, unknown>
   if (typeof stamped !== 'number' || !versions.includes(stamped)) return undefined
+  if (typeof record === 'object' && record !== null && isParsedJsonLossless(record)) {
+    markLosslessJsonTree(record)
+  }
   return record
 }

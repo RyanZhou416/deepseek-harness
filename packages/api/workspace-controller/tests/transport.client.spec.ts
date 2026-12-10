@@ -144,6 +144,22 @@ describe('Workspace Controller Client apply', () => {
     expect(carrierFailure).toHaveBeenCalledOnce()
     expect(streamFailure).toHaveBeenCalledOnce()
   })
+
+  pluginTest('reopens the follow stream after a terminal failure and recovers on the next baseline', async ({ mock, start }) => {
+    const client = await pluginClient(mock, start, followGenerations([
+      carrierLoss('first failure'),
+      carrierLoss('second failure'),
+      openStream([baseline('recovered')]),
+    ]))
+    await vi.waitFor(() => {
+      expect(client.ctx.workspaces.list.getSnapshot()).toMatchObject({
+        phase: 'ready',
+        state: 'idle',
+        items: [{ workspaceId: 'recovered' }],
+      })
+    }, { timeout: 5_000 })
+    expect(streamStates(client.mock)).toEqual(['failed', 'failed', 'open'])
+  })
 })
 
 describe('Workspace state stream', () => {

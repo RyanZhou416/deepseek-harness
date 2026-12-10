@@ -186,37 +186,61 @@ export class ClientJobs extends Service implements IJobs {
 
   private startRows(sessionId: SessionId): StreamEntry {
     const name = `job rows ${String(sessionId)}`
-    const stream = this.remote.$stream<JobListFrame>({
-      name,
-      open: signal => this.remote.job.list({ sessionId }, signal),
-      // The roster has no natural end while it is watched: an end after the
-      // first frame is a carrier interruption (a Host reload closes the
-      // generation) and the next generation's whole set loses nothing. An end
-      // before the first frame is terminal.
-      ended: accepted => accepted
-        ? new RemoteStreamCarrierError(`${name} ended before release`)
-        : new Error(`${name} ended before its first frame`),
-    })
+    let activeStream: { dispose: () => Promise<void> } | undefined
+    let restartTimer: ReturnType<typeof setTimeout> | undefined
+    let restartDelay = 1_000
+    const clearRestart = (): void => {
+      if (restartTimer !== undefined) {
+        clearTimeout(restartTimer)
+        restartTimer = undefined
+      }
+    }
     const entry: StreamEntry = {
       refs: 1,
       stopped: false,
-      dispose: () => stream.dispose(),
+      dispose: async () => {
+        clearRestart()
+        await activeStream?.dispose()
+      },
     }
-    void (async () => {
-      try {
-        for await (const item of stream) {
-          this.model.rowsReplaced(sessionId, item.value.jobs)
-          item.accept()
+    const connect = (): void => {
+      restartTimer = undefined
+      const stream = this.remote.$stream<JobListFrame>({
+        name,
+        open: signal => this.remote.job.list({ sessionId }, signal),
+        // The roster has no natural end while it is watched: an end after the
+        // first frame is a carrier interruption (a Host reload closes the
+        // generation) and the next generation's whole set loses nothing. An end
+        // before the first frame is terminal.
+        ended: accepted => accepted
+          ? new RemoteStreamCarrierError(`${name} ended before release`)
+          : new Error(`${name} ended before its first frame`),
+      })
+      activeStream = stream
+      void (async () => {
+        try {
+          for await (const item of stream) {
+            restartDelay = 1_000
+            this.model.rowsReplaced(sessionId, item.value.jobs)
+            item.accept()
+          }
+        } catch {
+          // A terminal stream failure leaves nothing current to show; the model
+          // drops the roster rather than keeping a stale set on screen, then
+          // reconnects with backoff while the session is still watched.
+          if (!entry.stopped) {
+            this.model.rowsDropped(sessionId)
+            const delay = restartDelay
+            restartDelay = Math.min(restartDelay * 2, 30_000)
+            clearRestart()
+            restartTimer = setTimeout(connect, delay)
+          }
+        } finally {
+          void stream.dispose()
         }
-      } catch {
-        // A terminal stream failure leaves nothing current to show; the model
-        // drops the roster rather than keeping a stale set on screen.
-        if (!entry.stopped) this.model.rowsDropped(sessionId)
-      } finally {
-        entry.stopped = true
-        void entry.dispose()
-      }
-    })()
+      })()
+    }
+    connect()
     return entry
   }
 

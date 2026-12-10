@@ -129,9 +129,36 @@ export async function mountAccess(
   } satisfies RootStandardSourceContribution)
   const unmount = await ctx.remote.$mount(contribution)
   const follow = ctx.inject(['remote.remoteAccess'], (remoteCtx) => {
-    const control = createAccessStream(remoteCtx.remote, state, remoteCtx.logger)
-    control.start()
-    remoteCtx.effect(() => async () => { await control.dispose() }, 'remote-access.client.follow')
+    let control: RemoteSnapshotStream<Baseline, IncrementFrame> | undefined
+    let restartTimer: ReturnType<typeof setTimeout> | undefined
+    let restartDelay = 1_000
+    const clearRestart = (): void => {
+      if (restartTimer !== undefined) {
+        clearTimeout(restartTimer)
+        restartTimer = undefined
+      }
+    }
+    const connect = (): void => {
+      restartTimer = undefined
+      const next = createAccessStream(remoteCtx.remote, state, remoteCtx.logger, {
+        onBaseline: () => { restartDelay = 1_000 },
+        onFailed: () => {
+          const delay = restartDelay
+          restartDelay = Math.min(restartDelay * 2, 30_000)
+          clearRestart()
+          restartTimer = setTimeout(connect, delay)
+        },
+      })
+      const previous = control
+      control = next
+      void previous?.dispose()
+      next.start()
+    }
+    connect()
+    remoteCtx.effect(() => async () => {
+      clearRestart()
+      await control?.dispose()
+    }, 'remote-access.client.follow')
   })
   return async () => {
     await follow.dispose()
@@ -148,6 +175,7 @@ function createAccessStream(
   remote: ClientRemote,
   state: ClientAccessState,
   logger: Context['logger'],
+  hooks: { readonly onBaseline: () => void; readonly onFailed: () => void },
 ): RemoteSnapshotStream<Baseline, IncrementFrame> {
   const stream = remote.$stream<RemoteAccessFrame>({
     name: 'Remote access stream',
@@ -159,13 +187,17 @@ function createAccessStream(
   return new RemoteSnapshotStream<Baseline, IncrementFrame>(stream, {
     name: 'Remote access stream',
     isSnapshot: (frame): frame is Baseline => frame.type === 'baseline',
-    replace: (frame) => { state.replace(frame) },
+    replace: (frame) => {
+      hooks.onBaseline()
+      state.replace(frame)
+    },
     update: (frame) => { state.update(frame) },
     failed: (error) => {
       // Only a non-owner's answers turn false after a terminal failure, so only its report names the recovery.
       if (state.owner) logger.error('access snapshot stream failed; owner access answers are unaffected', error)
       else logger.error('access snapshot stream failed; reload the page to reconnect', error)
       state.unavailable()
+      hooks.onFailed()
     },
   })
 }

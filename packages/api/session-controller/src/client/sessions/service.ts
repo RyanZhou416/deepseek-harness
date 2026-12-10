@@ -40,6 +40,10 @@ export interface SessionSummary {
   formatStatus?: SessionListEntry['formatStatus']
   /** Host running state for `ids` members; a display fallback for other rows. */
   running: boolean
+  /** Host-authoritative count of running subagent descendants (local at any depth + external workers). */
+  runningSubagents?: number
+  /** Host-authoritative count of running or stopping background jobs owned by this Session or its descendants. */
+  runningJobs?: number
   /** Local ownership counts; Host metadata refreshes cannot overwrite them. */
   readonly retainedBy: SessionRetainInfo['retainedBy']
   /**
@@ -701,6 +705,8 @@ export class ClientSessions implements ISessions {
         id: entry.sessionId,
         displayTitle: displayTitleOf(entry.title, entry.cwd, entry.sessionId),
         running: entry.running,
+        ...(entry.runningSubagents !== undefined ? { runningSubagents: entry.runningSubagents } : {}),
+        ...(entry.runningJobs !== undefined ? { runningJobs: entry.runningJobs } : {}),
         retainedBy,
         blank: entry.blank,
         updatedAt: entry.updatedAt,

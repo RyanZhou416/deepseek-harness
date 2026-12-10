@@ -33,12 +33,26 @@ export interface SessionCatalogEntry {
 interface CatalogFile {
   readonly version: number
   readonly sessions: Record<string, SessionCatalogEntry>
+  /** Compact list of subagent directory segments; avoids retaining full headers for tens of thousands of subagents. */
+  readonly subagentSegments?: readonly string[]
 }
 
 /** A log's current identity as returned by `stat(path, { bigint: true })`. */
 export interface SessionLogIdentity {
   readonly size: bigint
   readonly mtimeMs: bigint
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isCatalogEntry(raw: unknown): raw is SessionCatalogEntry {
+  if (!isRecord(raw)) return false
+  if (!isRecord(raw.header) || typeof raw.header.id !== 'string') return false
+  return typeof raw.sizeBytes === 'number'
+    && typeof raw.mtimeMs === 'number'
+    && (raw.formatStatus === 'current' || raw.formatStatus === 'migration-required')
 }
 
 function sameEntry(left: SessionCatalogEntry | undefined, right: SessionCatalogEntry): boolean {
@@ -58,6 +72,7 @@ function sameEntry(left: SessionCatalogEntry | undefined, right: SessionCatalogE
  */
 export class SessionCatalog {
   private entries = new Map<string, SessionCatalogEntry>()
+  private readonly subagentSegmentSet = new Set<string>()
   private loaded = false
   private dirty = false
   private flushChain: Promise<void> = Promise.resolve()
@@ -76,17 +91,25 @@ export class SessionCatalog {
     if (this.loaded) return
     this.loaded = true
     try {
-      const parsed = JSON.parse(await readFile(join(this.root, SESSION_CATALOG_FILE), 'utf8')) as Partial<CatalogFile>
-      if (parsed.version !== SESSION_CATALOG_VERSION || typeof parsed.sessions !== 'object' || parsed.sessions === null) {
+      const parsed: unknown = JSON.parse(await readFile(join(this.root, SESSION_CATALOG_FILE), 'utf8'))
+      if (!isRecord(parsed) || parsed.version !== SESSION_CATALOG_VERSION || !isRecord(parsed.sessions)) {
         this.dirty = true
         return
       }
       for (const [segment, entry] of Object.entries(parsed.sessions)) {
-        if (typeof entry?.header?.id !== 'string'
-          || typeof entry.sizeBytes !== 'number'
-          || typeof entry.mtimeMs !== 'number'
-          || (entry.formatStatus !== 'current' && entry.formatStatus !== 'migration-required')) continue
+        if (!isCatalogEntry(entry)) continue
+        if (entry.header.origin === 'subagent') {
+          this.subagentSegmentSet.add(segment)
+          // Compact legacy v1 entries that stored full subagent headers inside `sessions`.
+          this.dirty = true
+          continue
+        }
         this.entries.set(segment, entry)
+      }
+      if (Array.isArray(parsed.subagentSegments)) {
+        for (const segment of parsed.subagentSegments) {
+          if (typeof segment === 'string' && !this.entries.has(segment)) this.subagentSegmentSet.add(segment)
+        }
       }
     } catch (error: unknown) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
@@ -110,12 +133,29 @@ export class SessionCatalog {
   }
 
   /**
+   * Read the cached catalog entry for an ordinary segment without verifying its log identity.
+   * @param segment - encoded Session directory name.
+   * @returns the cached ordinary entry, or undefined when absent or subagent-only.
+   */
+  entryFor(segment: string): SessionCatalogEntry | undefined {
+    return this.entries.get(segment)
+  }
+
+  /**
    * Record or refresh one entry.
    * @param segment - encoded Session directory name.
    * @param entry - the header and log identity just observed.
    */
   remember(segment: string, entry: SessionCatalogEntry): void {
-    if (sameEntry(this.entries.get(segment), entry)) return
+    if (entry.header.origin === 'subagent') {
+      const removedOrdinary = this.entries.delete(segment)
+      if (!removedOrdinary && this.subagentSegmentSet.has(segment)) return
+      this.subagentSegmentSet.add(segment)
+      this.dirty = true
+      return
+    }
+    const removedSubagent = this.subagentSegmentSet.delete(segment)
+    if (!removedSubagent && sameEntry(this.entries.get(segment), entry)) return
     this.entries.set(segment, entry)
     this.dirty = true
   }
@@ -136,6 +176,9 @@ export class SessionCatalog {
    *   means the caller must record it through {@link remember}.
    */
   refreshIdentity(segment: string, entry: SessionCatalogEntry): boolean {
+    if (entry.header.origin === 'subagent') {
+      return !this.entries.has(segment) && this.subagentSegmentSet.has(segment)
+    }
     const current = this.entries.get(segment)
     if (current === undefined) return false
     if (current.formatStatus !== entry.formatStatus
@@ -165,6 +208,11 @@ export class SessionCatalog {
       this.entries.delete(segment)
       removed = true
     }
+    for (const segment of this.subagentSegmentSet) {
+      if (segments.has(segment)) continue
+      this.subagentSegmentSet.delete(segment)
+      removed = true
+    }
     if (removed) this.dirty = true
   }
 
@@ -172,10 +220,8 @@ export class SessionCatalog {
    * Encoded directory segments whose cached Session header has subagent origin.
    * @returns the segments a listing may skip before any file read.
    */
-  subagentSegments(): Iterable<string> {
-    return [...this.entries]
-      .filter(([, entry]) => entry.header.origin === 'subagent')
-      .map(([segment]) => segment)
+  subagentSegments(): ReadonlySet<string> {
+    return this.subagentSegmentSet
   }
 
   /** Publish pending changes, coalescing concurrent flushes onto one write. */
@@ -185,7 +231,11 @@ export class SessionCatalog {
     this.flushChain = this.flushChain.then(async () => {
       const sessions: Record<string, SessionCatalogEntry> = {}
       for (const [segment, entry] of this.entries) sessions[segment] = entry
-      const content: CatalogFile = { version: SESSION_CATALOG_VERSION, sessions }
+      const content: CatalogFile = {
+        version: SESSION_CATALOG_VERSION,
+        sessions,
+        ...(this.subagentSegmentSet.size === 0 ? {} : { subagentSegments: [...this.subagentSegmentSet] }),
+      }
       const target = join(this.root, SESSION_CATALOG_FILE)
       const temp = `${target}.tmp-${process.pid}`
       try {
@@ -193,6 +243,7 @@ export class SessionCatalog {
         await rename(temp, target)
       } catch (error: unknown) {
         this.dirty = true
+        /* v8 ignore next -- best-effort cleanup of temp file; rm with force only rejects on host permission faults */
         await rm(temp, { force: true }).catch(() => undefined)
         this.warn(`session catalog write failed at ${target}: ${String(error)}`)
       }

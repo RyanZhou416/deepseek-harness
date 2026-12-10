@@ -26,6 +26,7 @@ import type {
   SessionListMetadata, SessionProjectionHints, SessionSearchItem,
   SessionSearchValue, SessionSummary,
 } from './types.ts'
+import type { SessionActiveWorkTracker } from './active-work.ts'
 
 const SEARCH_PROVIDER_CALL_LIMIT = 100
 const SESSION_SEARCH_QUERY_MAX_CHARS = 500
@@ -94,6 +95,7 @@ export class ApiSessionList {
     private readonly workSliceMs: number,
     private readonly excludedProjectionKeys: ReadonlySet<string> = new Set(),
     private readonly cacheReadConcurrency = 16,
+    private readonly activeWork?: SessionActiveWorkTracker,
   ) {}
 
   /**
@@ -116,10 +118,12 @@ export class ApiSessionList {
   }
 
   /**
-   * Successful title folds keyed by Session, guarded by the artifact size that
-   * produced them. A grown or replaced log no longer matches and is refolded.
+   * Cold title observations keyed by Session, guarded by the artifact size that
+   * produced them. Both found titles and confirmed-untitled logs are memoized so
+   * unchanged untitled artifacts do not re-decompress on every listing; a grown
+   * or replaced log changes size and is refolded.
    */
-  private readonly coldTitles = new Map<SessionId, { readonly sizeBytes: number; readonly hint: SessionProjectionHints }>()
+  private readonly coldTitles = new Map<SessionId, { readonly sizeBytes: number; readonly hint: SessionProjectionHints | undefined }>()
 
   /**
    * Build one current attached-Session summary.
@@ -135,12 +139,15 @@ export class ApiSessionList {
   summaryFor(session: Session): SessionSummary {
     const metadata = this.ctx.sessionQuery.getListMetadata(session)
     const projections = this.projectionsFor(session.header, session)
+    const work = this.activeWork?.forSession(session.id)
     return {
       sessionId: session.id,
       updatedAt: updatedAt(session.header, metadata),
       agentAvailable: this.ctx.agents.get(session.id)?.session === session,
       formatStatus: 'current',
       running: this.ctx.agents.get(session.id)?.status === 'running',
+      ...(work !== undefined && work.runningSubagents > 0 ? { runningSubagents: work.runningSubagents } : {}),
+      ...(work !== undefined && work.runningJobs > 0 ? { runningJobs: work.runningJobs } : {}),
       blank: metadata.blank,
       ...listFields(session.header),
       ...(projections === undefined ? {} : { projections }),
@@ -296,7 +303,7 @@ export class ApiSessionList {
       if (sizeBytes === undefined) continue
       const memo = this.coldTitles.get(record.header.id)
       if (memo !== undefined && memo.sizeBytes === sizeBytes) {
-        hints.set(record.header.id, memo.hint)
+        if (memo.hint !== undefined) hints.set(record.header.id, memo.hint)
         continue
       }
       // An artifact that changed since the fold keeps no reusable title.
@@ -317,7 +324,10 @@ export class ApiSessionList {
     for (const observation of observations) {
       if (observation.status === 'rejected') continue
       const title = observation.value.title
-      if (title === undefined) continue
+      if (title === undefined) {
+        this.rememberColdTitle(observation.sessionId, sizes.get(observation.sessionId), undefined)
+        continue
+      }
       const hint = {
         kind: 'cached' as const,
         asOfSeq: title.eventSeq,
@@ -330,15 +340,15 @@ export class ApiSessionList {
   }
 
   /**
-   * Retain one successful title fold for the artifact size that produced it.
+   * Retain one cold title fold outcome for the artifact size that produced it.
    * @param sessionId - Session the title was folded for.
-   * @param sizeBytes - artifact size that produced the hint, when known.
-   * @param hint - the title-only cached hint.
+   * @param sizeBytes - artifact size that produced the observation, when known.
+   * @param hint - the title-only cached hint, or `undefined` when the log carried no title.
    */
   private rememberColdTitle(
     sessionId: SessionId,
     sizeBytes: number | undefined,
-    hint: SessionProjectionHints,
+    hint: SessionProjectionHints | undefined,
   ): void {
     if (sizeBytes === undefined) return
     this.coldTitles.delete(sessionId)
@@ -357,12 +367,15 @@ export class ApiSessionList {
    */
   private summarizeCold({ header, formatStatus }: SessionRecord, projections: SessionProjectionHints | undefined): SessionSummary {
     const metadata = projections?.values.sessionListMetadata
+    const work = this.activeWork?.forSession(header.id)
     return {
       sessionId: header.id,
       updatedAt: updatedAt(header, metadata),
       agentAvailable: false,
       ...(formatStatus === undefined ? {} : { formatStatus }),
       running: false,
+      ...(work !== undefined && work.runningSubagents > 0 ? { runningSubagents: work.runningSubagents } : {}),
+      ...(work !== undefined && work.runningJobs > 0 ? { runningJobs: work.runningJobs } : {}),
       // A large, metadata-less, or inaccessible cache miss remains unknown and visible.
       blank: metadata?.blank ?? false,
       ...listFields(header),
@@ -564,7 +577,12 @@ export class ApiSessionList {
   private async coldProjections(header: SessionHeader): Promise<SessionProjectionHints | undefined> {
     const cache = this.ctx.get('sessionProjectionCache')
     try {
-      const block = await cache?.cachedSnapshotAsync?.(header, this.listedKeys(), this.excludedProjectionKeys)
+      const block = await cache?.cachedSnapshotAsync?.(
+        header,
+        this.listedKeys(),
+        this.excludedProjectionKeys,
+        { hint: true },
+      )
       return hintsOf('cached', block
         ?? (this.excludedProjectionKeys.has('title') ? undefined : cache?.cachedPredecessorTitle(header)), this.hintValues)
     } catch (error) {

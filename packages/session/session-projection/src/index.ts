@@ -178,6 +178,21 @@ export type ProjectionEventChangeListener = (
   seq: SessionSeq,
 ) => void
 
+/** Optional filter scoping which `(session, key)` pairs an {@link SessionProjectionRegistry.onEventChanged} listener observes. */
+export interface ProjectionEventChangeOptions {
+  /** Return `true` when this listener wants changes for `(session, key)`. Omitting receives every client-visible key. */
+  readonly filter?: (session: Session, key: Extract<keyof SessionProjectionMap, string>) => boolean
+}
+
+/** Per-unit reuse entry supplied by an internal cache owner that retains immutable cloned checkpoint values. */
+export interface CheckpointReuseEntry {
+  readonly state: unknown
+  readonly ver: number
+  readonly seq: SessionSeqCursor
+  readonly val: unknown
+  /** True once `val` has passed lossless-JSON validation for this immutable entry. */
+  jsonValidated: boolean
+}
 /**
  * One read's client-visible key selection: an explicit key list, or a derived
  * set such as {@link SessionProjectionRegistry.summaryKeys}. A set is used as
@@ -364,7 +379,10 @@ export class SessionProjectionRegistry extends Service {
   /** Stable live key set; dropped whenever the key table changes. */
   private liveKeySet: ReadonlySet<Extract<keyof SessionProjectionMap, string>> | undefined
   private readonly listeners = new Set<ProjectionChangeListener>()
-  private readonly eventListeners = new Set<ProjectionEventChangeListener>()
+  private readonly eventListeners = new Set<{
+    readonly listener: ProjectionEventChangeListener
+    readonly filter?: (session: Session, key: Extract<keyof SessionProjectionMap, string>) => boolean
+  }>()
   /** Keys whose deprecated registry-level read has already been reported. */
   private readonly deprecatedStateOfKeys = new Set<string>()
 
@@ -585,13 +603,16 @@ export class SessionProjectionRegistry extends Service {
    * an {@link onChanged} listener throws during that drive, the listener still
    * receives the changes made before the throw.
    * @param listener - called once per committed event that changed at least one client-visible unit's raw view by `Object.is`.
+   * @param options - optional `(session, key)` filter; when every registered listener excludes a key,
+   *   `drive()` skips view computation and schema validation for it.
    * @returns the exact disposer that unsubscribes.
    */
-  onEventChanged(listener: ProjectionEventChangeListener): () => void {
+  onEventChanged(listener: ProjectionEventChangeListener, options?: ProjectionEventChangeOptions): () => void {
+    const entry = options?.filter === undefined ? { listener } : { listener, filter: options.filter }
     const dispose = this.ctx.effect(() => {
-      this.eventListeners.add(listener)
+      this.eventListeners.add(entry)
       return () => {
-        this.eventListeners.delete(listener)
+        this.eventListeners.delete(entry)
       }
     }, 'sessionProjections.onEventChanged()')
     return () => void dispose()
@@ -713,6 +734,19 @@ export class SessionProjectionRegistry extends Service {
   }
 
   /**
+   * Current `stateVersion` of a live registered projection unit, or `undefined`
+   * when the key is not registered or has been released.
+   * @param key - projection key to query.
+   * @returns the live unit's non-negative state version, or `undefined`.
+   */
+  stateVersion(key: string): number | undefined {
+    const registration = this.registrations.get(key)
+    return registration === undefined || registration.refs === 0
+      ? undefined
+      : registration.def.stateVersion
+  }
+
+  /**
    * Narrow every value of one pushed block through {@link hintValue}.
    * @param values - schema-validated view values about to enter a push.
    * @returns the narrowed block, or the same reference when no selected unit declares a hint.
@@ -791,9 +825,11 @@ export class SessionProjectionRegistry extends Service {
    * latest state; a Session that has no cell of it gets no row. {@link restore}
    * folds only live units, so its refreshed rows omit released units.
    * @param session - the session whose unit states are checkpointed.
+   * @param reuse - optional per-key cache owned by an immutable checkpoint consumer; unchanged unit states
+   *   reuse their prior cloned value without re-cloning.
    * @returns one row per registered key, plus one per released key with a cell for this Session.
    */
-  checkpoint(session: Session): ProjectionCheckpoint {
+  checkpoint(session: Session, reuse?: Map<string, CheckpointReuseEntry>): ProjectionCheckpoint {
     const rows: ProjectionCheckpoint = {}
     for (const [key, extension] of this.extensions) {
       let value: unknown
@@ -826,10 +862,27 @@ export class SessionProjectionRegistry extends Service {
         ? registration.cells.get(session)
         : this.cellFor(registration, session)
       if (cell === undefined) continue
-      rows[registration.def.key] = {
-        ver: registration.def.stateVersion,
+      const key = registration.def.key
+      const ver = registration.def.stateVersion
+      const prior = reuse?.get(key)
+      // Wire-visible units already require immutable state transitions (`Object.is` gates `drive()`),
+      // so an unchanged reference guarantees an unchanged clone. Host-only units may be mutated in place
+      // during `apply()`, so they only reuse when no new event passed through `apply()` since the prior cut.
+      const canReuse = prior !== undefined
+        && prior.ver === ver
+        && Object.is(prior.state, cell.state)
+        && (registration.def.wire !== undefined || prior.seq === cell.observedSeq)
+      let val: unknown
+      if (canReuse) {
+        val = prior.val
+      } else {
+        val = structuredClone(cell.state)
+        reuse?.set(key, { state: cell.state, ver, seq: cell.observedSeq, val, jsonValidated: false })
+      }
+      rows[key] = {
+        ver,
         seq: cell.observedSeq,
-        val: structuredClone(cell.state),
+        val,
       }
     }
     return rows
@@ -1156,7 +1209,6 @@ export class SessionProjectionRegistry extends Service {
    * the changes collected before the throw, and the error then propagates.
    */
   private drive(session: Session, event: SessionEvent): void {
-    const observed = this.listeners.size > 0 || this.eventListeners.size > 0
     const changes: { key: Extract<keyof SessionProjectionMap, string>; val: unknown }[] = []
     try {
       for (const registration of this.registrations.values()) {
@@ -1191,10 +1243,11 @@ export class SessionProjectionRegistry extends Service {
         if (changed && wire !== undefined) {
           const views = cell.views
           views[0] = views[1]
+          const key = registration.def.key as Extract<keyof SessionProjectionMap, string>
+          const observed = this.isObserved(session, key)
           if (observed) {
             views[1] = wire.view(next)
             if (!Object.is(views[0], views[1])) {
-              const key = registration.def.key as Extract<keyof SessionProjectionMap, string>
               const value = wire.viewSchema.parse(views[1])
               changes.push({ key, val: value })
               for (const listener of this.listeners) {
@@ -1210,11 +1263,26 @@ export class SessionProjectionRegistry extends Service {
       }
     } finally {
       if (changes.length > 0) {
-        for (const listener of this.eventListeners) {
-          listener(session, changes, event.seq)
+        for (const entry of this.eventListeners) {
+          const { filter } = entry
+          if (filter === undefined) {
+            entry.listener(session, changes, event.seq)
+          } else {
+            const matched = changes.filter(change => filter(session, change.key))
+            if (matched.length > 0) entry.listener(session, matched, event.seq)
+          }
         }
       }
     }
+  }
+
+  /** Whether any live change listener observes `(session, key)`. */
+  private isObserved(session: Session, key: Extract<keyof SessionProjectionMap, string>): boolean {
+    if (this.listeners.size > 0) return true
+    for (const entry of this.eventListeners) {
+      if (entry.filter === undefined || entry.filter(session, key)) return true
+    }
+    return false
   }
 
   /** Return one schema-validated wire value. */

@@ -42,22 +42,50 @@ function followPluginEvents(ctx: Context, sinks: PluginEventSinks): () => Promis
   // than through a declared injection.
   const namespace = ctx.get('remote.pluginEvents') as PluginEventsNamespace | undefined
   if (namespace === undefined) throw new Error('client-hmr: the mounted pluginEvents namespace is not registered')
-  const stream = ctx.remote.$stream<PluginsEventFrame>({
-    name: 'Plugin events',
-    // The Gateway stream reopens through a Host reload that withdraws the endpoint with the socket still open.
-    open: signal => namespace.follow(signal),
-    // A Host-side end (the service restarting) reconnects rather than ending the logical stream.
-    ended: (): RemoteStreamCarrierFailure => Object.assign(new Error('Plugin events stream ended'), { code: CARRIER_LOST }),
-  })
-  const control = new RemoteSnapshotStream<PluginsEventBaseline, PluginsEventIncrement>(stream, {
-    name: 'Plugin events',
-    isSnapshot: (frame): frame is PluginsEventBaseline => frame.type === 'baseline',
-    replace: sinks.baseline,
-    update: sinks.increment,
-    failed: sinks.failed,
-  })
-  control.start()
-  return () => control.dispose()
+  let control: RemoteSnapshotStream<PluginsEventBaseline, PluginsEventIncrement> | undefined
+  let restartTimer: ReturnType<typeof setTimeout> | undefined
+  let restartDelay = 1_000
+  const clearRestart = (): void => {
+    if (restartTimer !== undefined) {
+      clearTimeout(restartTimer)
+      restartTimer = undefined
+    }
+  }
+  const connect = (): void => {
+    restartTimer = undefined
+    const stream = ctx.remote.$stream<PluginsEventFrame>({
+      name: 'Plugin events',
+      // The Gateway stream reopens through a Host reload that withdraws the endpoint with the socket still open.
+      open: signal => namespace.follow(signal),
+      // A Host-side end (the service restarting) reconnects rather than ending the logical stream.
+      ended: (): RemoteStreamCarrierFailure => Object.assign(new Error('Plugin events stream ended'), { code: CARRIER_LOST }),
+    })
+    const next = new RemoteSnapshotStream<PluginsEventBaseline, PluginsEventIncrement>(stream, {
+      name: 'Plugin events',
+      isSnapshot: (frame): frame is PluginsEventBaseline => frame.type === 'baseline',
+      replace: (frame) => {
+        restartDelay = 1_000
+        sinks.baseline(frame)
+      },
+      update: sinks.increment,
+      failed: (error) => {
+        sinks.failed(error)
+        const delay = restartDelay
+        restartDelay = Math.min(restartDelay * 2, 30_000)
+        clearRestart()
+        restartTimer = setTimeout(connect, delay)
+      },
+    })
+    const previous = control
+    control = next
+    void previous?.dispose()
+    next.start()
+  }
+  connect()
+  return async () => {
+    clearRestart()
+    await control?.dispose()
+  }
 }
 
 /**

@@ -11,11 +11,14 @@
  */
 
 import { z } from 'zod'
-import { isJsonValue } from '@deepseek-ai/dsh-util-values'
+import { consumeLosslessJsonTree, isJsonValue } from '@deepseek-ai/dsh-util-values'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionId, SessionSeqCursor } from '@deepseek-ai/dsh-session'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
+
+const checkpointSeq = z.number().int().gte(-1).transform((value): SessionSeqCursor =>
+  value === -1 ? -1 : SessionSeq(value))
 
 /**
  * One persisted checkpoint row (the RFC's `(sessionId, key, ver, seq, val)`
@@ -28,8 +31,7 @@ import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
  */
 export const checkpointRow = z.object({
   ver: z.number().int().nonnegative(),
-  seq: z.number().int().gte(-1).transform((value): SessionSeqCursor =>
-    value === -1 ? -1 : SessionSeq(value)),
+  seq: checkpointSeq,
   val: z.custom<JsonValue>(isJsonValue, { message: 'checkpoint state must be losslessly JSON-serializable' }),
 })
 
@@ -60,19 +62,42 @@ export const checkpointIdentity = z.object({
 /** The identity fields a record is bound to, inferred from {@link checkpointIdentity}. */
 export type CheckpointIdentity = z.infer<typeof checkpointIdentity>
 
+const parsedCheckpointRow = z.object({
+  ver: z.number().int().nonnegative(),
+  seq: checkpointSeq,
+  val: z.custom<JsonValue>(() => true),
+})
+
+const rawCheckpointRecord = z.object({
+  identity: checkpointIdentity,
+  rows: z.record(z.string(), checkpointRow),
+})
+
+const parsedCheckpointRecord = z.object({
+  identity: checkpointIdentity,
+  rows: z.record(z.string(), parsedCheckpointRow),
+})
+
+/** One stored per-session checkpoint record, inferred from {@link checkpointRecord}. */
+export type CheckpointRecord = z.infer<typeof rawCheckpointRecord>
+
 /**
  * One session's stored record: the log identity it was folded from plus its
  * checkpoint rows keyed by projection key. The whole record is replaced on
  * every write (whole-value discipline — the registry checkpoint is always
  * the complete per-session cut).
  */
-export const checkpointRecord = z.object({
-  identity: checkpointIdentity,
-  rows: z.record(z.string(), checkpointRow),
+export const checkpointRecord: z.ZodType<CheckpointRecord> = z.unknown().transform((value, ctx) => {
+  const schema = consumeLosslessJsonTree(value) ? parsedCheckpointRecord : rawCheckpointRecord
+  const result = schema.safeParse(value)
+  if (!result.success) {
+    for (const issue of result.error.issues) {
+      ctx.addIssue({ code: 'custom', path: issue.path, message: issue.message })
+    }
+    return z.NEVER
+  }
+  return result.data
 })
-
-/** One stored per-session checkpoint record, inferred from {@link checkpointRecord}. */
-export type CheckpointRecord = z.infer<typeof checkpointRecord>
 
 /**
  * The session-projcache domain spec. The `per-record` layout scopes version
@@ -105,4 +130,38 @@ export const projectionCacheDomainSpec = defineDomain({
   layout: 'per-record',
   compact: true,
   tables: { sessions: domainTable<SessionId, CheckpointRecord>(checkpointRecord) },
+})
+
+const viewedHintRow = z.object({
+  ver: z.number().int().nonnegative(),
+  seq: checkpointSeq,
+  val: z.custom<JsonValue>(() => true),
+})
+
+const viewedHintRecord = z.object({
+  identity: checkpointIdentity,
+  versions: z.record(z.string(), z.number().int().gte(-1)),
+  rows: z.record(z.string(), viewedHintRow),
+})
+
+/** One session's compact viewed and hint-narrowed listing summary persisted in {@link projectionCacheHintsDomainSpec}. */
+export type ViewedHintRecord = z.infer<typeof viewedHintRecord>
+
+/**
+ * Single-document derived listing-hints index (`session_projcache_hints`).
+ * Holds viewed, hint-narrowed summary projections for cold ordinary sessions so
+ * startup and repeated listings read one compact document instead of hundreds of
+ * megabytes of full fold checkpoints. Purely derived and fail-soft: any mismatch
+ * or absence falls back to the authoritative per-record checkpoint table.
+ */
+export const projectionCacheHintsDomainSpec = defineDomain({
+  name: 'session_projcache_hints',
+  version: 1,
+  layout: 'single',
+  compact: true,
+  global: {
+    schema: z.record(z.string(), viewedHintRecord),
+    initial: {},
+  },
+  tables: {},
 })

@@ -70,18 +70,19 @@ export interface TableRecords {
   readonly size: number
 
   /**
-   * Serialized bytes charged for one value before it is written. Eager stores
-   * keep no budget and report 0.
+   * Serialized bytes and optional canonical JSON text produced while charging one value.
+   * Bounded stores compute `JSON.stringify(value)` once and hand the text to the backend
+   * so durability writes do not stringify the same record a second time.
    * @param value - The record value about to be written.
-   * @returns its charge in bytes.
+   * @returns byte charge and optional serialized JSON string.
    */
-  bytesOf(value: unknown): number
+  measure(value: unknown): { readonly bytes: number; readonly serialized?: string }
 
   /**
    * Apply one durably written record.
    * @param key - Record key.
    * @param value - The record now on the medium.
-   * @param bytes - The charge reported by {@link bytesOf}.
+   * @param bytes - The charge reported by {@link measure}.
    */
   set(key: string, value: unknown, bytes: number): void
 
@@ -141,8 +142,8 @@ export class EagerTableRecords implements TableRecords {
   }
 
   /** No resident budget: nothing is charged and nothing is ever released. */
-  bytesOf(): number {
-    return 0
+  measure(): { readonly bytes: number; readonly serialized?: string } {
+    return { bytes: 0 }
   }
 
   set(key: string, value: unknown): void {
@@ -212,12 +213,12 @@ export class ResidentTableRecords implements TableRecords {
     return this.known.size
   }
 
-  bytesOf(value: unknown): number {
-    const text = JSON.stringify(value)
+  measure(value: unknown): { readonly bytes: number; readonly serialized?: string } {
+    const text = JSON.stringify(value) as string | undefined
     // The charge is computed inside the write slot, before durability: a value
     // that is not JSON rejects the write with memory and medium untouched.
     if (text === undefined) throw new TypeError('record value is not JSON-serializable')
-    return Buffer.byteLength(text, 'utf8')
+    return { bytes: Buffer.byteLength(text, 'utf8'), serialized: text }
   }
 
   set(key: string, value: unknown, bytes: number): void {

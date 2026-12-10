@@ -385,8 +385,8 @@ class KvTableImpl<K extends string, V> implements KvTable<K, V> {
       // The resident charge is taken inside the write slot and before
       // durability, so a value the store cannot charge rejects the write with
       // memory and medium untouched.
-      const bytes = this.records.bytesOf(value)
-      await this.host.unit.putRecord(this.tableName, key, value)
+      const { bytes, serialized } = this.records.measure(value)
+      await this.host.unit.putRecord(this.tableName, key, value, serialized)
       this.records.set(key, value, bytes)
       this.emitPut(key, value)
     })
@@ -428,8 +428,8 @@ class KvTableImpl<K extends string, V> implements KvTable<K, V> {
       const current = this.records.get(key)
       if (current === undefined) throw this.missingKey(key)
       const next = fn(current as V)
-      const bytes = this.records.bytesOf(next)
-      await this.host.unit.putRecord(this.tableName, key, next)
+      const { bytes, serialized } = this.records.measure(next)
+      await this.host.unit.putRecord(this.tableName, key, next, serialized)
       this.records.set(key, next, bytes)
       this.emitPut(key, next)
       return next

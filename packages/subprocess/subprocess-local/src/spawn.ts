@@ -80,6 +80,13 @@ export interface LocalSubprocessHandle extends SubprocessHandle {
 }
 
 /**
+ * Upper bound on inherited-pipe draining after explicit termination or abort.
+ * Normal exits keep full `spec.graceMs`, while a killed process should not stall
+ * settlement for seconds behind a surviving descendant holding stdout/stderr open.
+ */
+const TERMINATED_PIPE_DRAIN_MS = 100
+
+/**
  * Liveness-poll cadence for tree-exit waits. The timer stays ref'd: an
  * awaited teardown must keep the event loop alive until the tree really
  * exits, or the parent can exit while claiming quiescence and orphan the
@@ -327,6 +334,7 @@ export function bindManagedProcess(
   let rangeExitObserved = false
   let rangeExitObservation: Promise<void> | undefined
   let settled = false
+  let shortenPipeDrain: (() => void) | undefined
 
   const scheduleOwnerCleanup = (): boolean => {
     if (launch.owner.cleanup === undefined) return false
@@ -365,6 +373,7 @@ export function bindManagedProcess(
   const terminateWithReason = (cancellationReason: unknown): void => {
     if (rangeExitObserved || terminationStarted) return
     terminationStarted = true
+    shortenPipeDrain?.()
     // Keep the shared observation rejection available to waitForExit() without
     // leaking an unhandled rejection when a caller only invokes terminate().
     void observeRangeExit().catch(() => {})
@@ -419,12 +428,21 @@ export function bindManagedProcess(
         settle(outcome)
         return
       }
-      pipeDrainTimer = setTimeout(() => { settle(outcome) }, spec.graceMs)
+      const scheduleDrain = (): void => {
+        if (pipeDrainTimer !== undefined) clearTimeout(pipeDrainTimer)
+        const delay = terminationStarted
+          ? Math.min(spec.graceMs, TERMINATED_PIPE_DRAIN_MS)
+          : spec.graceMs
+        pipeDrainTimer = setTimeout(() => { settle(outcome) }, delay)
+      }
+      shortenPipeDrain = scheduleDrain
+      scheduleDrain()
       void outputStreamsClosed.then(() => { settle(outcome) })
     }, fail)
     function cleanup(): void {
       // graceTimer deliberately NOT cleared: forced termination must still
       // reach range survivors after the spawned command settles.
+      shortenPipeDrain = undefined
       if (pipeDrainTimer !== undefined) clearTimeout(pipeDrainTimer)
     }
   })

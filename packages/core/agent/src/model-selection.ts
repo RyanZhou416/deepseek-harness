@@ -87,6 +87,7 @@ export const modelSelectionProjectionDefinition: Required<ProjectionDefinition<'
   wire: {
     viewSchema: z.object({ lastUsed: selectionSchema, next: selectionSchema }),
     view: state => ({ lastUsed: state.lastUsed, next: state.pending ?? state.lastUsed }),
+    summary: false,
   },
 }
 

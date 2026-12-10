@@ -64,7 +64,7 @@ describe('Inbox projection intake', () => {
       const result = ok({ items: [{
         sessionId: SID, updatedAt: 1, running: false, blank: false, agentAvailable: false,
         // The Session is attached: the Host's live registry served the block.
-        projections: { kind: 'sequenced' as const, asOfSeq: 21, values: { inbox: empty } },
+        projections: { kind: 'sequenced' as const, asOfSeq: 21, values: { inbox: empty } as never },
       }] })
       let refreshed: Promise<void> | undefined
 
@@ -79,7 +79,7 @@ describe('Inbox projection intake', () => {
         manager.handleControlFrame({
           type: 'baseline',
           value: { projections: { [SID]: {
-            asOfSeq: 20, values: key === 'included' ? { inbox: stale } : {},
+            asOfSeq: 20, values: key === 'included' ? { inbox: stale as never } : {},
           } } },
         })
 
@@ -109,9 +109,9 @@ describe('Inbox projection intake', () => {
       const baseline = { type: 'baseline', value: { projections: {} } } as const
       const result = ok({ items: [
         { sessionId: SID, updatedAt: 1, running: false, blank: false, agentAvailable: false,
-          projections: { kind: 'cached' as const, asOfSeq: 1, values: { inbox: empty } } },
+          projections: { kind: 'cached' as const, asOfSeq: 1, values: { inbox: empty } as never } },
         { sessionId: hiddenSessionId, updatedAt: 1, running: false, blank: false, agentAvailable: false,
-          projections: { kind: 'cached' as const, asOfSeq: 1, values: { inbox: restored } } },
+          projections: { kind: 'cached' as const, asOfSeq: 1, values: { inbox: restored } as never } },
       ] })
       let refreshed: Promise<void> | undefined
 

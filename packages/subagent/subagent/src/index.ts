@@ -503,6 +503,15 @@ export class SubagentRuntime extends TypertRemoteService {
   }
 
   /**
+   * Count currently active external (non-local-Agent) subagent runs by ancestor Session.
+   * Returns an empty map when the manager is not initialized.
+   * @returns ancestor Session id to active external subagent count.
+   */
+  runningExternalByAncestor(): ReadonlyMap<SessionId, number> {
+    return this.manager?.runningExternalByAncestor() ?? new Map()
+  }
+
+  /**
    * Recursively list reachable parent catalogs in stable pre-order, preserving
    * each catalog's event order. Each row carries its catalog parent and depth;
    * external children are leaves; one-shot and unknown-mode children remain

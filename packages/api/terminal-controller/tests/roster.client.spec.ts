@@ -146,3 +146,18 @@ it('accepts a release that arrives after disposal', async () => {
   release()
   expect(h.remote.watch).toHaveBeenCalledOnce()
 })
+
+it('automatically reopens a terminally failed roster stream after backoff while watched', async () => {
+  const h = fixture()
+  const watcher = vi.fn()
+  const release = h.rosters.watch(sessionId, watcher)
+  await expect.poll(() => h.sources.length).toBe(1)
+  h.sources[0]?.error(new Error('Host method unavailable'))
+  await expect.poll(() => h.failed.mock.calls.length).toBe(1)
+
+  await expect.poll(() => h.sources.length, { timeout: 2_500 }).toBe(2)
+  h.sources[1]?.enqueue([info])
+  await expect.poll(() => watcher.mock.calls.length).toBe(1)
+  expect(watcher).toHaveBeenCalledWith([info])
+  release()
+})

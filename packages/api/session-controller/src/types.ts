@@ -9,7 +9,11 @@ import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { LlmAttemptId, MessageId } from '@deepseek-ai/dsh-llm/types'
 import type { LlmModelBadge, TextBlock } from '@deepseek-ai/dsh-llm'
 import type { SessionId, SessionOrigin, SessionSeq, SessionSeqCursor } from '@deepseek-ai/dsh-session/types'
-import type { SessionProjectionMap, SessionProjectionSummaryExcluded, SessionProjectionSummaryValues } from '@deepseek-ai/dsh-session-projection/types'
+import type {
+  SessionProjectionMap,
+  SessionProjectionSummaryExcluded,
+  SessionProjectionSummaryValues,
+} from '@deepseek-ai/dsh-session-projection/types'
 import type { Principal } from '@deepseek-ai/dsh-typert-protocol'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
@@ -18,8 +22,8 @@ export type { SessionListMetadata } from '@deepseek-ai/dsh-session-query/types'
 
 declare module '@deepseek-ai/dsh-session-projection/types' {
   interface SessionProjectionMap {
-    /** Eligible latest failed turn/end for an empty prompt, or null. */
-    conversationContinuation: SessionSeq | null
+    /** Eligible latest failed turn/end for an empty prompt, or null. Excluded from Session summaries. */
+    conversationContinuation: SessionProjectionSummaryExcluded<SessionSeq> | null
     /**
      * Image-intake limits enforced by the Session prompt endpoint. Boot
      * constant, excluded from Session summary payloads: every Session shares
@@ -151,6 +155,10 @@ export interface SessionSummary {
   readonly sessionId: SessionId
   readonly updatedAt: number
   readonly running: boolean
+  /** Host-authoritative count of running subagent descendants (local at any depth + external workers); omitted when 0. */
+  readonly runningSubagents?: number
+  /** Host-authoritative count of running or stopping background jobs owned by this Session or its descendants; omitted when 0. */
+  readonly runningJobs?: number
   readonly blank: boolean
   readonly parentSessionId?: SessionId
   readonly origin?: SessionOrigin
@@ -637,6 +645,14 @@ export type SessionFollowFrame =
   | { readonly type: 'assistant-stream'; readonly frame: SessionAssistantStreamFrame }
   | SessionProjectionChange
 
+/** Host-authoritative active background work counts for one Session. */
+export interface SessionActiveWork {
+  /** Currently running subagent descendants (local at any depth + external/process workers). */
+  readonly runningSubagents: number
+  /** Currently running or stopping background jobs owned by this Session or its descendants. */
+  readonly runningJobs: number
+}
+
 /**
  * Complete live control baseline emitted once per control stream generation.
  * Each block carries the Session summary keys of one live Session at its cut;
@@ -645,6 +661,8 @@ export type SessionFollowFrame =
  */
 export interface SessionControlBaseline {
   readonly projections: Readonly<Record<SessionId, SessionProjectionBaseline>>
+  /** Active background work counts per Session with non-zero running subagents or jobs. */
+  readonly activeWork?: Readonly<Record<SessionId, SessionActiveWork>>
 }
 
 /**
@@ -668,6 +686,7 @@ export interface SessionProjectionUpdate {
 export type SessionControlFrame =
   | { readonly type: 'baseline'; readonly value: SessionControlBaseline }
   | ({ readonly type: 'projection' } & SessionProjectionUpdate)
+  | { readonly type: 'active-work'; readonly sessionId: SessionId; readonly runningSubagents: number; readonly runningJobs: number }
 
 /** One pending live-Agent inbox item, preserving placement and content order. */
 export interface SessionQueuedItem {

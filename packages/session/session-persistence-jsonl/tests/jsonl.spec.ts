@@ -3243,8 +3243,9 @@ describe('JsonlSessionPersistence listing concurrency', () => {
 
   it('shares one metadata scan between concurrent listings with the same exclusions', async () => {
     await seed('/work', ['shared-a', 'shared-b'])
-    const original: (skip?: ReadonlySet<string>, excludeSubagentSessions?: boolean) => Promise<unknown>
-      = Reflect.get(listingCtx.sessionPersistence, 'scanArtifacts')
+    const raw: unknown = Reflect.get(listingCtx.sessionPersistence, 'scanArtifacts')
+    expect(typeof raw).toBe('function')
+    const original = raw as (skip?: ReadonlySet<string>, excludeSubagentSessions?: boolean) => Promise<unknown>
     const scan = vi.fn(original)
     Reflect.set(listingCtx.sessionPersistence, 'scanArtifacts', scan)
 
@@ -3412,8 +3413,10 @@ describe('JsonlSessionPersistence listing concurrency', () => {
 
     const catalog = JSON.parse(await readFile(join(listingRoot, '.session-catalog.json'), 'utf8')) as {
       sessions: Record<string, { header: SessionHeader }>
+      subagentSegments?: string[]
     }
-    expect(catalog.sessions[encodeSegment('catalog-child')]?.header.origin).toBe('subagent')
+    expect(catalog.subagentSegments).toContain(encodeSegment('catalog-child'))
+    expect(catalog.sessions[encodeSegment('catalog-child')]).toBeUndefined()
 
     // A fresh backend drops the in-process caches, so only the catalog can let
     // the child directory be skipped before its contents are read.

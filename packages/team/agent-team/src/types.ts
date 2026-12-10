@@ -3,6 +3,7 @@
 import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { SessionProjectionSummaryExcluded } from '@deepseek-ai/dsh-session-projection/types'
 
 /** Identifies the implicit team rooted at one top-level Session. */
 export type TeamId = Branded<'TeamId'>
@@ -103,8 +104,8 @@ export interface TeamProjection {
 
 declare module '@deepseek-ai/dsh-session-projection/types' {
   interface SessionProjectionMap {
-    /** Saved selection and non-deleted task board of the Team rooted at the projected Session. */
-    agentTeam: TeamProjection
+    /** Saved selection and non-deleted task board of the Team rooted at the projected Session. Excluded from Session summaries. */
+    agentTeam: SessionProjectionSummaryExcluded<TeamProjection>
   }
 }
 

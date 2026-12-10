@@ -84,4 +84,19 @@ describe('Job Controller Client apply', () => {
       .resolves.toEqual({ ok: true, value: { outcome: 'requested' } })
     expect(killCalls).toEqual([{ sessionId: 'session-1', jobId: 'bash-1' }])
   })
+
+  it('reopens the watched rows stream automatically after a terminal failure', async () => {
+    const { ctx, rowsCalls } = await mount()
+    const stop = ctx.jobs.watchRows('session-retry' as SessionId)
+    await flush()
+    expect(rowsCalls).toHaveLength(1)
+
+    // The fake generator ended before its first frame (terminal failure); backoff reopens after 1 s.
+    await new Promise(resolve => setTimeout(resolve, 1_150))
+    expect(rowsCalls.length).toBeGreaterThanOrEqual(2)
+
+    stop()
+    await flush()
+    expect(ctx.jobs.state.getSnapshot()).toEqual({ rows: {}, observed: {} })
+  })
 })

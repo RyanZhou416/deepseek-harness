@@ -353,10 +353,10 @@ export class PerRecordJsonUnit implements KvUnit {
   }
 
   /** Durably replace one record: its own document, atomically. */
-  async putRecord(table: string, key: string, value: unknown): Promise<void> {
+  async putRecord(table: string, key: string, value: unknown, serialized?: string): Promise<void> {
     this.assertOpen()
     assertSafeKey(this.descriptor.name, key)
-    await this.tracked(this.writeDocument(join(this.tableDir(table), `${key}.json`), value))
+    await this.tracked(this.writeDocument(join(this.tableDir(table), `${key}.json`), value, serialized))
   }
 
   /** Durably delete one record. Idempotent: a missing key is a no-op. */
@@ -487,8 +487,8 @@ export class PerRecordJsonUnit implements KvUnit {
   }
 
   /** Durably replace one document, creating its parent directory. */
-  private async writeDocument(path: string, value: unknown): Promise<void> {
-    const text = serializeRecord(this.descriptor.version, value, this.descriptor.compact)
+  private async writeDocument(path: string, value: unknown, serialized?: string): Promise<void> {
+    const text = serializeRecord(this.descriptor.version, value, this.descriptor.compact, serialized)
     await mkdir(dirname(path), { recursive: true, mode: 0o700 })
     await writeAtomic(path, text)
   }

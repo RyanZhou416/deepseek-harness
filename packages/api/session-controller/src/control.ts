@@ -11,12 +11,14 @@ import type {
 } from '@deepseek-ai/dsh-session'
 import type { SessionProjectionMap } from '@deepseek-ai/dsh-session-projection/types'
 import type {
+  SessionActiveWork,
   SessionControlBaseline,
   SessionControlFrame,
   SessionProjectionBaseline,
   SessionProjectionUpdate,
   SessionProjectionValues,
 } from './types.ts'
+import type { SessionActiveWorkTracker } from './active-work.ts'
 
 /** Owns the Host-wide Session control stream. */
 export class SessionControlController {
@@ -27,10 +29,14 @@ export class SessionControlController {
   /**
    * @param ctx - Host context carrying live Agent and projection services.
    * @param excludedKeys - deployment-selected keys that Session summaries omit (`listProjectionExcludeKeys`).
+   * @param activeWork - optional tracker publishing per-Session running subagent and background job counts.
    */
-  constructor(private readonly ctx: Context, private readonly excludedKeys: ReadonlySet<string> = new Set()) {
+  constructor(
+    private readonly ctx: Context,
+    private readonly excludedKeys: ReadonlySet<string> = new Set(),
+    private readonly activeWork?: SessionActiveWorkTracker,
+  ) {
     ctx.sessionProjections.onEventChanged((session, changes, seq) => {
-      if (this.streams.size === 0) return
       const keys = this.summaryKeys()
       const summary = changes.filter(change => keys.has(change.key))
       if (summary.length === 0) return
@@ -43,7 +49,20 @@ export class SessionControlController {
         // other Client payload.
         changes: summary.map(change => ({ key: change.key, val: ctx.sessionProjections.hintValue(change.key, change.val) })) as SessionProjectionUpdate['changes'],
       })
+    }, {
+      filter: (_session, key) => this.streams.size > 0 && this.summaryKeys().has(key),
     })
+    if (activeWork !== undefined) {
+      const disposeWork = activeWork.onChange((sessionId, work: SessionActiveWork) => {
+        this.broadcast({
+          type: 'active-work',
+          sessionId,
+          runningSubagents: work.runningSubagents,
+          runningJobs: work.runningJobs,
+        })
+      })
+      ctx.effect(() => disposeWork, 'session-controller.control.active-work')
+    }
     ctx.effect(() => () => {
       for (const stream of this.streams) stream.end()
       this.streams.clear()
@@ -70,8 +89,10 @@ export class SessionControlController {
 
   private baseline(): SessionControlBaseline {
     const sessions = this.ctx.sessions.list()
+    const activeWork = this.activeWork?.snapshot()
     return {
       projections: this.projectionBaseline(sessions),
+      ...(activeWork !== undefined && Object.keys(activeWork).length > 0 ? { activeWork } : {}),
     }
   }
 

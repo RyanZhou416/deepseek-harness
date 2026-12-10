@@ -19,7 +19,9 @@
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { isJsonValue, snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
+import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { parseSessionResumeState, Session, SessionLogOffset, SessionSeq, windowResumeMismatch } from '@deepseek-ai/dsh-session'
+import { windowResumeMismatchAsync } from '@deepseek-ai/dsh-session/surface'
 import type {
   SessionEvent,
   SessionHeader,
@@ -27,14 +29,15 @@ import type {
   SessionResumeState,
 } from '@deepseek-ai/dsh-session'
 import type {
+  CheckpointReuseEntry,
   ProjectionCheckpoint,
   ProjectionKeySelection,
   ProjectionSnapshot,
   SessionProjectionMap,
 } from '@deepseek-ai/dsh-session-projection'
-import type { KvTable } from '@deepseek-ai/dsh-storage-domain'
-import { projectionCacheDomainSpec } from './spec.ts'
-import type { CheckpointIdentity, CheckpointRecord } from './spec.ts'
+import type { Domain, KvTable } from '@deepseek-ai/dsh-storage-domain'
+import { projectionCacheDomainSpec, projectionCacheHintsDomainSpec } from './spec.ts'
+import type { CheckpointIdentity, CheckpointRecord, ViewedHintRecord } from './spec.ts'
 
 /**
  * The identity a Session header alone witnesses: the format generation the
@@ -94,6 +97,38 @@ const RESUME_ROW = '$resume'
 const EXTENSION_ROW_PREFIX = '$ext:'
 /** Version of the {@link RESUME_ROW} record. */
 const RESUME_ROW_VERSION = 1
+
+/** Default maximum events audited synchronously in one turn before chunked yielding prevents main-thread stalls. */
+const DEFAULT_AUDIT_CHUNK_SIZE = 8_192
+/** Per-session serialized byte ceiling for retaining compact listing-hint rows in memory. */
+const LISTING_HINT_MAX_RECORD_BYTES = 32 * 1024
+/** Hard ceiling on total compact listing-hint bytes kept in memory across cold sessions. */
+const LISTING_HINT_MAX_TOTAL_BYTES = 16 * 1024 * 1024
+/** Coalescing delay before persisting updated viewed listing hints in one atomic document write. */
+const VIEWED_HINT_FLUSH_DELAY_MS = 1_000
+
+/** Compact subset of a cold session's checkpoint retained for repeated key-filtered listings. */
+interface ListingHintEntry {
+  readonly record: CheckpointRecord
+  readonly coveredKeys: ReadonlySet<string>
+  readonly bytes: number
+}
+
+/** Compact viewed and hint-narrowed summary entry retained in memory and mirrored to the hints index. */
+interface ViewedHintEntry {
+  readonly record: ViewedHintRecord
+  readonly bytes: number
+}
+
+/** Optional behavior flags for {@link SessionProjectionCache.cachedSnapshotAsync}. */
+export interface CachedSnapshotAsyncOptions {
+  /**
+   * When true, narrow values through each unit's declared `wire.hintView` and serve from the
+   * compact viewed listing-hints index (persisted across restarts) without re-reading large fold
+   * checkpoints. Callers requiring complete un-narrowed paged arrays must leave this unset.
+   */
+  readonly hint?: boolean
+}
 
 /** A window restore that one stored record supports. */
 export interface WindowResumePlan {
@@ -160,6 +195,12 @@ export interface Config {
    * {@link DEFAULT_COMPACTION_START_DELAY_MS}.
    */
   compactionStartDelayMs?: number
+  /**
+   * Maximum log events audited synchronously during one checkpoint write before
+   * switching to chunked asynchronous auditing with event-loop yields. Defaults
+   * to {@link DEFAULT_AUDIT_CHUNK_SIZE}.
+   */
+  auditChunkSize?: number
 }
 
 export const Config: z<Config> = z.object({
@@ -168,6 +209,7 @@ export const Config: z<Config> = z.object({
   maxRetainedBytes: z.natural().min(1).default(DEFAULT_MAX_RETAINED_BYTES),
   compactionBatchSize: z.natural().min(1).default(DEFAULT_COMPACTION_BATCH_SIZE),
   compactionStartDelayMs: z.natural().default(DEFAULT_COMPACTION_START_DELAY_MS),
+  auditChunkSize: z.natural().min(1).default(DEFAULT_AUDIT_CHUNK_SIZE),
 })
 
 /** Per-session write-behind bookkeeping (live sessions only; dropped at retire). */
@@ -194,6 +236,7 @@ export class SessionProjectionCache extends Service {
   static Config: z<Config> = Config
 
   private table?: KvTable<SessionId, CheckpointRecord>
+  private hintsDomain: Domain<typeof projectionCacheHintsDomainSpec> | undefined
   private readonly dirty = new Map<Session, DirtyState>()
   /** Keys the cache wrote while a retention pass runs; the pass must not replace them. */
   private readonly writtenDuringCompaction = new Set<SessionId>()
@@ -205,6 +248,22 @@ export class SessionProjectionCache extends Service {
   private readonly auditedResume = new WeakMap<Session, number>()
   /** Sessions whose failed audit was already reported; the cache stays stale until one passes. */
   private readonly reportedAudit = new WeakSet<Session>()
+  /** Per-session immutable cloned checkpoint rows reused across writes when unit state references are unchanged. */
+  private readonly checkpointReuse = new WeakMap<Session, Map<string, CheckpointReuseEntry>>()
+  /** Active fail-soft flush per session, used to coalesce overlapping background writes instead of stacking them. */
+  private readonly softFlushes = new WeakMap<Session, { pendingTrigger?: string }>()
+  /** Compact LRU of cold-session listing-hint rows so repeated listings avoid re-reading large fold checkpoints. */
+  private readonly listingHints = new Map<SessionId, ListingHintEntry>()
+  private listingHintBytes = 0
+  /** Compact LRU of viewed and hint-narrowed summary entries, mirrored fail-soft to `session_projcache_hints`. */
+  private readonly viewedHints = new Map<SessionId, ViewedHintEntry>()
+  private viewedHintBytes = 0
+  private listingHintBudgetBytes = 0
+  private hintsDirty = false
+  private hintsFlushTimer: ReturnType<typeof setTimeout> | undefined
+  private hintsFlushing = false
+  /** Monotonic write/compaction counter preventing stale in-flight peeks from populating listingHints. */
+  private writeGeneration = 0
 
   constructor(ctx: Context, public config: Config) {
     super(ctx, 'sessionProjectionCache')
@@ -220,11 +279,32 @@ export class SessionProjectionCache extends Service {
   protected async [Service.init](): Promise<void> {
     /* v8 ignore next -- Config resolves maxRetainedBytes to its default before construction */
     const maxResidentBytes = this.config.maxRetainedBytes ?? DEFAULT_MAX_RETAINED_BYTES
+    this.listingHintBudgetBytes = Math.min(Math.floor(maxResidentBytes / 16), LISTING_HINT_MAX_TOTAL_BYTES)
     const domain = await this.ctx.storageDomain.open(projectionCacheDomainSpec, {
       lazyReads: true,
       maxResidentBytes,
     })
-    this.ctx.effect(() => () => domain.close(), 'sessionProjectionCache.domainClose')
+    let hintsDomain: Domain<typeof projectionCacheHintsDomainSpec> | undefined
+    try {
+      hintsDomain = await this.ctx.storageDomain.open(projectionCacheHintsDomainSpec)
+      this.hintsDomain = hintsDomain
+      this.seedViewedHints(hintsDomain.global.get())
+    } catch (error: unknown) {
+      /* v8 ignore next 2 -- fail-soft derived hints index open fault */
+      this.ctx.logger.warn(`session projection cache: listing-hints index unavailable (using in-memory hints only): ${String(error)}`)
+    }
+    this.ctx.effect(() => async () => {
+      if (this.hintsFlushTimer !== undefined) {
+        clearTimeout(this.hintsFlushTimer)
+        this.hintsFlushTimer = undefined
+      }
+      await this.flushViewedHints()
+      const hints = this.hintsDomain
+      this.hintsDomain = undefined
+      this.clearListingHints()
+      if (hints !== undefined) await hints.close()
+      await domain.close()
+    }, 'sessionProjectionCache.domainClose')
     this.table = domain.table('sessions')
     this.installWritePath()
     this.scheduleRetentionPass()
@@ -239,7 +319,7 @@ export class SessionProjectionCache extends Service {
     /* v8 ignore next -- Config resolves compactionStartDelayMs to its default before construction */
     const delay = this.config.compactionStartDelayMs ?? DEFAULT_COMPACTION_START_DELAY_MS
     const timer = setTimeout(() => { void this.compactRetainedBytes() }, delay)
-    timer.unref?.()
+    timer.unref()
     this.ctx.effect(() => () => { clearTimeout(timer) }, 'sessionProjectionCache.retentionTimer')
   }
 
@@ -303,6 +383,7 @@ export class SessionProjectionCache extends Service {
    * @param meta - the session's header (identity witness; no log read).
    * @param keys - optional projection keys required by the caller.
    * @param excludeKeys - keys omitted before state validation or viewing.
+   * @param options - optional read behavior flags (such as hint narrowing via the compact listing-hints index).
    * @returns the viewed block, or `undefined` when no usable row exists for
    *   this lifecycle at the current Session format.
    */
@@ -310,12 +391,217 @@ export class SessionProjectionCache extends Service {
     meta: SessionHeader,
     keys?: ProjectionKeySelection,
     excludeKeys?: ReadonlySet<string>,
+    options?: CachedSnapshotAsyncOptions,
   ): Promise<ProjectionSnapshot | undefined> {
     const expected = lifecycleIdentityOf(meta)
+    const requested = keys !== undefined && this.listingHintBudgetBytes > 0
+      ? selectRequestedKeys(keys, excludeKeys)
+      : undefined
+    if (options?.hint === true && requested !== undefined && requested.length > 0) {
+      return this.cachedHintedSnapshotAsync(meta.id, expected, keys, excludeKeys, requested)
+    }
+    if (requested !== undefined && requested.length > 0) {
+      const hit = this.listingHints.get(meta.id)
+      if (hit !== undefined && coversAllKeys(hit.coveredKeys, requested)) {
+        this.listingHints.delete(meta.id)
+        this.listingHints.set(meta.id, hit)
+        if (!currentLifecycleMatches(hit.record.identity, expected)) return undefined
+        return this.viewRecord(hit.record, keys, excludeKeys)
+      }
+    }
+    const generation = this.writeGeneration
     const table = this.requireTable()
     const record = table.peek === undefined ? table.get(meta.id) : await table.peek(meta.id)
-    if (record === undefined || !currentLifecycleMatches(record.identity, expected)) return undefined
-    return this.viewRecord(record, keys, excludeKeys)
+    if (record === undefined) {
+      if (this.writeGeneration === generation) {
+        this.deleteListingHint(meta.id)
+        this.deleteViewedHint(meta.id)
+      }
+      return undefined
+    }
+    if (requested !== undefined && requested.length > 0 && this.writeGeneration === generation) {
+      this.rememberListingHint(meta.id, record, requested)
+    }
+    if (!currentLifecycleMatches(record.identity, expected)) return undefined
+    const snapshot = this.viewRecord(record, keys, excludeKeys)
+    if (options?.hint === true && snapshot !== undefined) {
+      return { asOfSeq: snapshot.asOfSeq, values: this.ctx.sessionProjections.hintValues(snapshot.values) }
+    }
+    return snapshot
+  }
+
+  /** Serve a hint-narrowed listing snapshot from the compact viewed-hints index, falling back to one disk peek on miss. */
+  private async cachedHintedSnapshotAsync(
+    id: SessionId,
+    expected: LifecycleIdentity,
+    keys: ProjectionKeySelection | undefined,
+    excludeKeys: ReadonlySet<string> | undefined,
+    requested: readonly string[],
+  ): Promise<ProjectionSnapshot | undefined> {
+    const hit = this.viewedHints.get(id)
+    if (hit !== undefined && viewedHintCovers(hit.record, requested, this.ctx.sessionProjections)) {
+      this.viewedHints.delete(id)
+      this.viewedHints.set(id, hit)
+      if (!currentLifecycleMatches(hit.record.identity, expected)) return undefined
+      return snapshotFromViewedHint(hit.record, requested)
+    }
+    const generation = this.writeGeneration
+    const table = this.requireTable()
+    const record = table.peek === undefined ? table.get(id) : await table.peek(id)
+    if (record === undefined) {
+      if (this.writeGeneration === generation) {
+        this.deleteListingHint(id)
+        this.deleteViewedHint(id)
+      }
+      return undefined
+    }
+    if (!currentLifecycleMatches(record.identity, expected)) return undefined
+    const viewed = this.viewRecord(record, keys, excludeKeys)
+    const hinted = viewed === undefined
+      ? undefined
+      : { asOfSeq: viewed.asOfSeq, values: this.ctx.sessionProjections.hintValues(viewed.values) }
+    if (this.writeGeneration === generation) {
+      this.rememberViewedHint(id, record.identity, record.rows, requested, hinted)
+    }
+    return hinted
+  }
+
+  /** Seed the bounded in-memory viewed-hints LRU from the persisted hints document at init. */
+  private seedViewedHints(persisted: Readonly<Record<string, ViewedHintRecord>>): void {
+    if (this.listingHintBudgetBytes <= 0) return
+    for (const [id, record] of Object.entries(persisted)) {
+      const bytes = jsonBytes(record)
+      if (bytes > LISTING_HINT_MAX_RECORD_BYTES || bytes > this.listingHintBudgetBytes) continue
+      this.viewedHints.set(id as SessionId, { record, bytes })
+      this.viewedHintBytes += bytes
+    }
+    this.evictViewedHints()
+  }
+
+  /** Retain one viewed and hint-narrowed cold-session summary under the listing-hint budget and schedule a flush. */
+  private rememberViewedHint(
+    id: SessionId,
+    identity: CheckpointIdentity,
+    rawRows: CheckpointRecord['rows'],
+    requested: readonly string[],
+    hinted: ProjectionSnapshot | undefined,
+  ): void {
+    const versions: Record<string, number> = {}
+    const rows: ViewedHintRecord['rows'] = {}
+    for (const key of requested) {
+      versions[key] = this.ctx.sessionProjections.stateVersion(key) ?? -1
+      if (hinted !== undefined && Object.hasOwn(hinted.values, key)) {
+        const raw = rawRows[key]
+        /* v8 ignore next -- viewRecord only emits keys present in rawRows */
+        if (raw === undefined) continue
+        rows[key] = {
+          ver: raw.ver,
+          seq: raw.seq,
+          val: (hinted.values as Record<string, JsonValue>)[key] as JsonValue,
+        }
+      }
+    }
+    const record: ViewedHintRecord = { identity, versions, rows }
+    const bytes = jsonBytes(record)
+    if (bytes > LISTING_HINT_MAX_RECORD_BYTES || bytes > this.listingHintBudgetBytes) return
+    this.removeViewedHintLocal(id)
+    this.viewedHints.set(id, { record, bytes })
+    this.viewedHintBytes += bytes
+    this.evictViewedHints()
+    this.markHintsDirty()
+  }
+
+  private evictViewedHints(): void {
+    while (this.viewedHintBytes > this.listingHintBudgetBytes) {
+      const oldest = this.viewedHints.entries().next()
+      /* v8 ignore next -- bytes > budget implies at least one entry exists */
+      if (oldest.done) break
+      this.viewedHints.delete(oldest.value[0])
+      this.viewedHintBytes -= oldest.value[1].bytes
+    }
+  }
+
+  private removeViewedHintLocal(id: SessionId): boolean {
+    const existing = this.viewedHints.get(id)
+    if (existing === undefined) return false
+    this.viewedHints.delete(id)
+    this.viewedHintBytes -= existing.bytes
+    return true
+  }
+
+  private deleteViewedHint(id: SessionId): void {
+    if (this.removeViewedHintLocal(id)) this.markHintsDirty()
+  }
+
+  private markHintsDirty(): void {
+    if (this.hintsDomain === undefined) return
+    this.hintsDirty = true
+    if (this.hintsFlushTimer !== undefined || this.hintsFlushing) return
+    this.hintsFlushTimer = setTimeout(() => {
+      this.hintsFlushTimer = undefined
+      void this.flushViewedHints()
+    }, VIEWED_HINT_FLUSH_DELAY_MS)
+    this.hintsFlushTimer.unref()
+  }
+
+  private async flushViewedHints(): Promise<void> {
+    const hintsDomain = this.hintsDomain
+    if (this.hintsFlushing || !this.hintsDirty || hintsDomain === undefined) return
+    this.hintsFlushing = true
+    try {
+      while (this.hintsDirty) {
+        this.hintsDirty = false
+        const payload: Record<string, ViewedHintRecord> = {}
+        for (const [id, entry] of this.viewedHints) payload[id] = entry.record
+        await hintsDomain.global.set(payload)
+      }
+    } catch (error: unknown) {
+      /* v8 ignore next 2 -- fail-soft durable hint flush fault */
+      this.ctx.logger.warn(`session projection cache: listing-hints flush failed (will rebuild on next cold listing): ${String(error)}`)
+    } finally {
+      this.hintsFlushing = false
+    }
+  }
+
+  /** Retain only the small requested hint rows for one cold session under the listing-hint byte budget. */
+  private rememberListingHint(id: SessionId, record: CheckpointRecord, requested: readonly string[]): void {
+    const rows: CheckpointRecord['rows'] = {}
+    for (const key of requested) {
+      const row = record.rows[key]
+      if (row !== undefined) rows[key] = row
+    }
+    const bytes = jsonBytes(rows)
+    if (bytes > LISTING_HINT_MAX_RECORD_BYTES || bytes > this.listingHintBudgetBytes) return
+    this.deleteListingHint(id)
+    const entry: ListingHintEntry = {
+      record: { identity: record.identity, rows },
+      coveredKeys: new Set(requested),
+      bytes,
+    }
+    this.listingHints.set(id, entry)
+    this.listingHintBytes += bytes
+    while (this.listingHintBytes > this.listingHintBudgetBytes) {
+      const oldest = this.listingHints.entries().next()
+      /* v8 ignore next -- bytes > budget implies at least one entry exists */
+      if (oldest.done) break
+      this.listingHints.delete(oldest.value[0])
+      this.listingHintBytes -= oldest.value[1].bytes
+    }
+  }
+
+  private deleteListingHint(id: SessionId): void {
+    const existing = this.listingHints.get(id)
+    if (existing === undefined) return
+    this.listingHints.delete(id)
+    this.listingHintBytes -= existing.bytes
+  }
+
+  private clearListingHints(): void {
+    this.listingHints.clear()
+    this.listingHintBytes = 0
+    this.viewedHints.clear()
+    this.viewedHintBytes = 0
+    this.hintsDirty = false
   }
 
   /**
@@ -414,13 +700,20 @@ export class SessionProjectionCache extends Service {
    * @returns resolution after durability and event emission.
    */
   async write(session: Session): Promise<void> {
-    const rows = this.ctx.sessionProjections.checkpoint(session)
+    let reuse = this.checkpointReuse.get(session)
+    if (reuse === undefined) {
+      reuse = new Map<string, CheckpointReuseEntry>()
+      this.checkpointReuse.set(session, reuse)
+    }
+    const rows = this.ctx.sessionProjections.checkpoint(session, reuse)
     // Written at the same cut as the unit rows, so a later resume can load only the trailing window of the log.
-    if (session.seq > 0) {
-      const resume = session.resumeState()
-      const mismatch = this.auditResume(session, resume)
+    const seqAtCut = session.seq
+    const resumeAtCut = seqAtCut > 0 ? session.resumeState() : undefined
+    this.markClean(session)
+    if (resumeAtCut !== undefined) {
+      const mismatch = await this.auditResume(session, resumeAtCut, SessionSeq(seqAtCut - 1))
       if (mismatch === undefined) {
-        rows[RESUME_ROW] = { ver: RESUME_ROW_VERSION, seq: SessionSeq(session.seq - 1), val: resume }
+        rows[RESUME_ROW] = { ver: RESUME_ROW_VERSION, seq: SessionSeq(seqAtCut - 1), val: resumeAtCut }
         this.reportedAudit.delete(session)
       } else if (!this.reportedAudit.has(session)) {
         // The row is what the next resume trusts without reading the log, so an unverified
@@ -429,7 +722,6 @@ export class SessionProjectionCache extends Service {
         this.ctx.logger.warn(`session projection cache: omitting the resume row for "${session.id}": ${mismatch}`)
       }
     }
-    this.markClean(session)
     // Durability barrier: the checkpoint cut was taken above, so flushing
     // AFTER it guarantees every event inside the cut is durably logged
     // before the cache row lands — a crash can leave the cache behind the
@@ -442,7 +734,7 @@ export class SessionProjectionCache extends Service {
       session.id,
       identityOf(session.header, session.inheritedEventCount),
       rows,
-      'owned',
+      { kind: 'owned', reuse },
     )
   }
 
@@ -457,8 +749,7 @@ export class SessionProjectionCache extends Service {
    * @param resume - state exported at this cut.
    * @returns a fixed diagnostic when the state contradicts the log, or undefined when it does not.
    */
-  private auditResume(session: Session, resume: SessionResumeState): string | undefined {
-    const cut = SessionSeq(session.seq - 1)
+  private async auditResume(session: Session, resume: SessionResumeState, cut: SessionSeq): Promise<string | undefined> {
     if (resume.throughSeq !== cut) {
       return `the resume cut ${Number(resume.throughSeq)} does not match the log end ${Number(cut)}`
     }
@@ -466,11 +757,31 @@ export class SessionProjectionCache extends Service {
       return `the surface cut ${Number(resume.surface.throughSeq)} does not match the log end ${Number(cut)}`
     }
     const next = this.auditedResume.get(session) ?? session.firstResidentSeq
-    if (Number(next) > Number(cut)) return undefined
-    // oxlint-disable-next-line typescript/no-deprecated -- existing Session history read; migration deferred.
-    const events = session.snapshotEvents(SessionLogOffset(next), SessionLogOffset(cut + 1))
-    const mismatch = windowResumeMismatch(cut, resume.surface.nodes, events, resume.pinnedEvents)
-    if (mismatch === undefined) this.auditedResume.set(session, Number(cut) + 1)
+    if (next > Number(cut)) return undefined
+    /* v8 ignore next -- Config resolves auditChunkSize to its default before construction */
+    const chunkSize = this.config.auditChunkSize ?? DEFAULT_AUDIT_CHUNK_SIZE
+    const span = Number(cut) - next + 1
+    let mismatch: string | undefined
+    if (span <= chunkSize) {
+      // oxlint-disable-next-line typescript/no-deprecated -- existing Session history read; migration deferred.
+      const events = session.snapshotEvents(SessionLogOffset(next), SessionLogOffset(cut + 1))
+      mismatch = windowResumeMismatch(cut, resume.surface.nodes, events, resume.pinnedEvents)
+    } else {
+      mismatch = await windowResumeMismatchAsync(
+        cut,
+        resume.surface.nodes,
+        next,
+        // oxlint-disable-next-line typescript/no-deprecated -- existing Session history read; migration deferred.
+        (from, to) => session.snapshotEvents(SessionLogOffset(from), SessionLogOffset(to)),
+        yieldToEventLoop,
+        resume.pinnedEvents,
+        chunkSize,
+      )
+    }
+    if (mismatch === undefined) {
+      const previous = this.auditedResume.get(session) ?? 0
+      this.auditedResume.set(session, Math.max(previous, Number(cut) + 1))
+    }
     return mismatch
   }
 
@@ -541,7 +852,7 @@ export class SessionProjectionCache extends Service {
     }
     // Refresh the row so the next cold read seeds from it; fail-soft and
     // fire-and-forget — a failed write-back only costs a longer tail replay.
-    void this.put(meta.id, identity, checkpoint, 'borrowed').catch((error: unknown) => {
+    void this.put(meta.id, identity, checkpoint, { kind: 'borrowed' }).catch((error: unknown) => {
       this.ctx.logger.warn(`session projection cache: cold-read write-back for "${meta.id}" failed (cache stays stale): ${String(error)}`)
     })
     return restored.snapshot
@@ -573,9 +884,8 @@ export class SessionProjectionCache extends Service {
     const table = this.table
     /* v8 ignore next -- Service.init assigns the table before this pass starts */
     if (table === undefined) return
-    const scan = table.scan
     /* v8 ignore next -- the cache opens the domain for lazy reads, whose table always scans */
-    if (scan === undefined) return
+    if (table.scan === undefined) return
     this.compacting = true
     try {
       /* v8 ignore next -- Config resolves compactionBatchSize to its default before construction */
@@ -584,15 +894,20 @@ export class SessionProjectionCache extends Service {
       const budget = this.config.maxRetainedBytes ?? DEFAULT_MAX_RETAINED_BYTES
       const inventory: InventoryEntry[] = []
       let scanned = 0
+      let totalScannedBytes = 0
       try {
-        for await (const [id, record] of scan()) {
+        for await (const [id, record] of table.scan()) {
           const rows = record.rows
+          const bytes = jsonBytes(rows)
+          totalScannedBytes += bytes
+          const light = listHintRows(rows)
+          const alreadyLight = light !== undefined && Object.keys(light).length === Object.keys(rows).length
           inventory.push({
             id,
             seq: newestSeq(rows),
-            bytes: jsonBytes(rows),
-            identity: record.identity,
-            light: listHintRows(rows),
+            bytes,
+            alreadyLight,
+            ...(light !== undefined && !alreadyLight ? { identity: record.identity, light } : {}),
           })
           scanned += 1
           if (scanned % batchSize === 0) await yieldToEventLoop()
@@ -603,7 +918,9 @@ export class SessionProjectionCache extends Service {
         return
         /* v8 ignore stop */
       }
-      inventory.sort((left, right) => right.seq - left.seq || left.id.localeCompare(right.id))
+      if (totalScannedBytes > budget) {
+        inventory.sort((left, right) => right.seq - left.seq || left.id.localeCompare(right.id))
+      }
       let retainedBytes = 0
       let retained = 0
       let lightened = 0
@@ -613,6 +930,29 @@ export class SessionProjectionCache extends Service {
       let reclaimed = 0
       let processed = 0
       let withinBudget = true
+      const deleteBatch: InventoryEntry[] = []
+      const flushDeleteBatch = async (): Promise<boolean> => {
+        if (deleteBatch.length === 0) return true
+        const batch = deleteBatch.splice(0).filter(item => !this.writtenDuringCompaction.has(item.id))
+        /* v8 ignore next -- concurrent write covering every queued delete in one batch is timing-dependent */
+        if (batch.length === 0) return true
+        try {
+          await table.deleteMany(batch.map(item => item.id))
+          this.writeGeneration += 1
+          for (const item of batch) {
+            this.deleteListingHint(item.id)
+            this.deleteViewedHint(item.id)
+            deleted += 1
+            reclaimed += item.bytes
+          }
+          return true
+        } catch (error: unknown) {
+          /* v8 ignore start -- fail-soft maintenance fault; the suite has no fault-injecting medium */
+          this.ctx.logger.warn(`session projection cache: delete batch (${String(batch.length)} records) failed (records kept): ${String(error)}`)
+          return false
+          /* v8 ignore stop */
+        }
+      }
       for (const entry of inventory) {
         // A live Session's checkpoint write replaced this record since the scan:
         // keep the fresh complete checkpoint instead of an older lightweight cut.
@@ -624,41 +964,39 @@ export class SessionProjectionCache extends Service {
         }
         withinBudget = false
         processed += 1
-        if (entry.light === undefined) {
-          try {
-            // `delete` is idempotent; the pass inventoried this record moments
-            // ago, so a missing key would only mean a concurrent delete.
-            await table.delete(entry.id)
-            deleted += 1
-            reclaimed += entry.bytes
-          } catch (error: unknown) {
-            /* v8 ignore start -- fail-soft maintenance fault; the suite has no fault-injecting medium */
-            this.ctx.logger.warn(`session projection cache: delete of "${entry.id}" failed (record kept): ${String(error)}`)
-            return
-            /* v8 ignore stop */
+        if (entry.alreadyLight) {
+          // Written lightweight by an earlier pass: account it without rewriting or re-stringifying.
+          lightened += 1
+          lightBytes += entry.bytes
+        } else if (entry.light === undefined) {
+          deleteBatch.push(entry)
+          if (deleteBatch.length >= batchSize) {
+            /* v8 ignore next -- flushDeleteBatch only returns false on medium fault */
+            if (!(await flushDeleteBatch())) return
           }
         } else {
+          /* v8 ignore next -- flushDeleteBatch only returns false on medium fault */
+          if (!(await flushDeleteBatch())) return
           const keptBytes = jsonBytes(entry.light)
-          if (keptBytes === entry.bytes) {
-            // Written lightweight by an earlier pass: account it without rewriting.
+          try {
+            await table.put(entry.id, { identity: { ...entry.identity as CheckpointIdentity }, rows: entry.light })
+            this.writeGeneration += 1
+            this.deleteListingHint(entry.id)
+            this.deleteViewedHint(entry.id)
             lightened += 1
             lightBytes += keptBytes
-          } else {
-            try {
-              await table.put(entry.id, { identity: { ...entry.identity }, rows: entry.light })
-              lightened += 1
-              lightBytes += keptBytes
-              droppedBytes += entry.bytes - keptBytes
-            } catch (error: unknown) {
-              /* v8 ignore start -- fail-soft maintenance fault; the suite has no fault-injecting medium */
-              this.ctx.logger.warn(`session projection cache: lightweight replace of "${entry.id}" failed (record kept complete): ${String(error)}`)
-              return
-              /* v8 ignore stop */
-            }
+            droppedBytes += entry.bytes - keptBytes
+          } catch (error: unknown) {
+            /* v8 ignore start -- fail-soft maintenance fault; the suite has no fault-injecting medium */
+            this.ctx.logger.warn(`session projection cache: lightweight replace of "${entry.id}" failed (record kept complete): ${String(error)}`)
+            return
+            /* v8 ignore stop */
           }
         }
         if (processed % batchSize === 0) await yieldToEventLoop()
       }
+      /* v8 ignore next -- flushDeleteBatch only returns false on medium fault */
+      if (!(await flushDeleteBatch())) return
       if (retained > 0 || lightened > 0 || deleted > 0) {
         this.ctx.logger.info(
           `session projection cache: retained ${String(retained)} records (${String(retainedBytes)} bytes) within the ${String(budget)}-byte budget; `
@@ -736,10 +1074,30 @@ export class SessionProjectionCache extends Service {
    * the counter) and the mandatory points write unconditionally.
    */
   private async flushSoft(session: Session, trigger: string): Promise<void> {
+    const existing = this.softFlushes.get(session)
+    if (existing !== undefined) {
+      // Coalesce overlapping background writes so rapid triggers capture the newest cut once instead of stacking full writes.
+      existing.pendingTrigger = trigger
+      this.markClean(session)
+      return
+    }
+    const slot: { pendingTrigger?: string } = {}
+    this.softFlushes.set(session, slot)
+    let currentTrigger = trigger
     try {
-      await this.write(session)
-    } catch (error) {
-      this.ctx.logger.warn(`session projection cache: ${trigger} write for "${session.id}" failed (cache stays stale): ${String(error)}`)
+      for (;;) {
+        try {
+          await this.write(session)
+        } catch (error) {
+          this.ctx.logger.warn(`session projection cache: ${currentTrigger} write for "${session.id}" failed (cache stays stale): ${String(error)}`)
+        }
+        const followUp = slot.pendingTrigger
+        if (followUp === undefined) break
+        delete slot.pendingTrigger
+        currentTrigger = followUp
+      }
+    } finally {
+      this.softFlushes.delete(session)
     }
   }
 
@@ -759,10 +1117,10 @@ export class SessionProjectionCache extends Service {
     id: SessionId,
     identity: CheckpointIdentity,
     rows: ProjectionCheckpoint,
-    ownership: 'owned' | 'borrowed',
+    ownership: { readonly kind: 'owned'; readonly reuse: Map<string, CheckpointReuseEntry> } | { readonly kind: 'borrowed' },
   ): Promise<void> {
-    const detached = ownership === 'borrowed' ? snapshotJsonValue(rows) : rows
-    if (detached === undefined || ownership === 'owned' && !isJsonValue(detached)) {
+    const detached = ownership.kind === 'borrowed' ? snapshotJsonValue(rows) : rows
+    if (detached === undefined || (ownership.kind === 'owned' && !validateOwnedCheckpointRows(detached, ownership.reuse))) {
       throw new TypeError('projection checkpoint is not losslessly JSON-serializable (a unit state violates the plain-JSON contract)')
     }
     // Registered at call time, before the write chain runs: the retention pass
@@ -770,6 +1128,9 @@ export class SessionProjectionCache extends Service {
     // write that is already queued can never be overwritten by a stale cut.
     if (this.compacting) this.writtenDuringCompaction.add(id)
     await this.requireTable().put(id, { identity, rows: detached as CheckpointRecord['rows'] })
+    this.writeGeneration += 1
+    this.deleteListingHint(id)
+    this.deleteViewedHint(id)
   }
 
   private requireTable(): KvTable<SessionId, CheckpointRecord> {
@@ -854,10 +1215,12 @@ interface InventoryEntry {
   readonly seq: number
   /** Serialized bytes of the record's rows, the budget's unit. */
   readonly bytes: number
-  /** The record's stored log identity, kept for the lightweight replacement. */
-  readonly identity: CheckpointIdentity
-  /** The listing hint rows the record keeps outside the budget; `undefined` when it has none. */
-  readonly light: CheckpointRecord['rows'] | undefined
+  /** True when every stored row is already a listing hint row (no rewrite needed). */
+  readonly alreadyLight: boolean
+  /** The record's stored log identity, retained only when a lightweight replacement is required. */
+  readonly identity?: CheckpointIdentity
+  /** The listing hint rows the record keeps outside the budget, retained only when a rewrite is required. */
+  readonly light?: CheckpointRecord['rows']
 }
 
 /**
@@ -905,12 +1268,80 @@ function jsonBytes(value: unknown): number {
 }
 
 /**
+ * Validate that every row in an owned checkpoint is losslessly JSON-serializable,
+ * skipping rows whose immutable cloned value already passed validation in `reuse`.
+ */
+function validateOwnedCheckpointRows(
+  rows: ProjectionCheckpoint,
+  reuse: Map<string, CheckpointReuseEntry>,
+): boolean {
+  for (const [key, row] of Object.entries(rows)) {
+    const cached = reuse.get(key)
+    if (cached !== undefined && cached.jsonValidated && Object.is(cached.val, row.val)) continue
+    if (!isJsonValue(row.val)) return false
+    if (cached !== undefined && Object.is(cached.val, row.val)) cached.jsonValidated = true
+  }
+  return true
+}
+
+/**
  * Yield to the event loop between retention-pass chunks so bounding a large
  * history cannot stall request handling in one long synchronous slice.
  * @returns Resolution on the next immediate turn.
  */
 function yieldToEventLoop(): Promise<void> {
   return new Promise<void>((resolve) => { setImmediate(resolve) })
+}
+
+/** Filter a caller's requested key list by its optional exclusion set. */
+function selectRequestedKeys(
+  keys: ProjectionKeySelection,
+  excludeKeys: ReadonlySet<string> | undefined,
+): string[] {
+  const result: string[] = []
+  for (const key of keys) {
+    if (excludeKeys?.has(key)) continue
+    result.push(key)
+  }
+  return result
+}
+
+/** Whether a cached listing-hint entry covers every key the caller requested. */
+function coversAllKeys(covered: ReadonlySet<string>, requested: readonly string[]): boolean {
+  for (const key of requested) {
+    if (!covered.has(key)) return false
+  }
+  return true
+}
+
+/** Whether a persisted viewed-hint record covers every requested key at each unit's live `stateVersion`. */
+function viewedHintCovers(
+  record: ViewedHintRecord,
+  requested: readonly string[],
+  registry: { stateVersion(key: string): number | undefined },
+): boolean {
+  for (const key of requested) {
+    if (!Object.hasOwn(record.versions, key)) return false
+    const liveVersion = registry.stateVersion(key) ?? -1
+    if (record.versions[key] !== liveVersion) return false
+  }
+  return true
+}
+
+/** Reconstruct a {@link ProjectionSnapshot} from a verified viewed-hint record for `requested` keys. */
+function snapshotFromViewedHint(
+  record: ViewedHintRecord,
+  requested: readonly string[],
+): ProjectionSnapshot | undefined {
+  const values: Record<string, unknown> = {}
+  let asOfSeq: ProjectionSnapshot['asOfSeq'] | undefined
+  for (const key of requested) {
+    const row = record.rows[key]
+    if (row === undefined) continue
+    values[key] = row.val
+    if (asOfSeq === undefined || row.seq < asOfSeq) asOfSeq = row.seq
+  }
+  return asOfSeq === undefined ? undefined : { asOfSeq, values }
 }
 
 export default SessionProjectionCache

@@ -56,12 +56,14 @@ export async function* observeJobOutput(
   // and dropped the record, so the projection it announced is the last word
   // and the read after the flush window would only find an unknown id.
   let removed: JobView | undefined
+  const urgency = { immediate: false }
   // Subscribe before the first read so an append between the anchor read and
   // the wait cannot be missed.
   const unsubscribe = registry.events.subscribe({ owners: 'all' }, (event) => {
     const changed = event.type === 'output' ? event.id : event.job.id
     if (changed !== id) return
     if (event.type === 'removed') removed = event.job
+    if (event.type === 'settled' || event.type === 'removed') urgency.immediate = true
     waiter.wake()
   })
   try {
@@ -84,8 +86,10 @@ export async function* observeJobOutput(
         return
       }
       await waiter.wait(signal)
-      // Let a burst accumulate so producer chatter becomes bounded frames.
-      await sleep(options.flushMs, signal)
+      // Let a burst accumulate so producer chatter becomes bounded frames;
+      // settlement and removal bypass the window so terminal status lands immediately.
+      if (!urgency.immediate) await sleep(options.flushMs, signal)
+      urgency.immediate = false
     }
   } finally {
     unsubscribe()

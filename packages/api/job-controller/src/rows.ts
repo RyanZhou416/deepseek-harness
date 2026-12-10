@@ -31,19 +31,25 @@ export async function* streamJobRows(
 ): AsyncIterable<JobListFrame> {
   signal.throwIfAborted()
   const waiter = new OutputWaiter()
+  const urgency = { immediate: false }
   // Subscribe before the first read so a commit between the read and the
   // wait cannot be missed.
   const unsubscribe = registry.events.subscribe({ owners: 'all' }, (event) => {
     if (event.type === 'output') return
     const owner = event.job.owner
-    if (owner === undefined || owner === request.sessionId) waiter.wake()
+    if (owner === undefined || owner === request.sessionId) {
+      // State transitions (start, stop, settle, removal) flush at once so user
+      // controls do not stall behind the progress-coalescing window.
+      if (event.type !== 'progress') urgency.immediate = true
+      waiter.wake()
+    }
   })
   try {
     yield { type: 'rows', jobs: registry.list(request.sessionId) }
     while (true) {
       await waiter.wait(signal)
-      // Let a burst of commits settle into one frame.
-      await sleep(options.flushMs, signal)
+      if (!urgency.immediate) await sleep(options.flushMs, signal)
+      urgency.immediate = false
       if (signal.aborted) return
       yield { type: 'rows', jobs: registry.list(request.sessionId) }
     }

@@ -285,6 +285,11 @@ interface MigrationPreparation {
   waiters: number
 }
 
+/** Membership check for encoded Session directory segments excluded from a listing. */
+interface SegmentFilter {
+  has(segment: string): boolean
+}
+
 /**
  * Identify one listing's exact exclusions, so concurrent callers that skipped
  * the same directories share one metadata scan and a caller that skipped
@@ -484,7 +489,13 @@ export class JsonlSessionPersistence extends SessionPersistence {
    * stat-derived revision is unchanged: adding or removing a Session changes it,
    * so an unchanged revision proves the previous listing is still complete.
    */
-  private readonly projectListings = new Map<string, { revision: PersistenceRevision; dirs: string[] }>()
+  private readonly projectListings = new Map<string, { revision: PersistenceRevision; names: string[] }>()
+  /**
+   * Session directories whose encoding and current-generation filename have already been
+   * verified once in this process. Later listings skip redundant `readdir(dir)` when the
+   * catalog still holds a matching current-generation entry, falling back on ENOENT.
+   */
+  private readonly verifiedCurrentDirs = new Set<string>()
   /** Immutable-header cache reused across processes; rebuilt from log reads when absent or stale. */
   private readonly catalog: SessionCatalog
 
@@ -526,6 +537,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
       this.coldLogMemo.clear()
       this.listedHeaders.clear()
       this.projectListings.clear()
+      this.verifiedCurrentDirs.clear()
       this.scans.clear()
     }, 'session-persistence-jsonl.coldLogMemo')
   }
@@ -935,10 +947,19 @@ export class JsonlSessionPersistence extends SessionPersistence {
     const excludeSubagentSessions = options?.excludeSubagentSessions === true
     const signal = options?.signal
     await this.catalog.load()
-    const skip = new Set<string>()
-    if (excluded !== undefined) for (const id of excluded) skip.add(encodeSegment(id))
-    if (excludeSubagentSessions) for (const segment of this.catalog.subagentSegments()) skip.add(segment)
-    const skipSegments = skip.size === 0 ? undefined : skip
+    const excludedSegments = excluded === undefined || excluded.size === 0
+      ? undefined
+      : new Set([...excluded].map(id => encodeSegment(id)))
+    const subagentSegments = excludeSubagentSessions ? this.catalog.subagentSegments() : undefined
+    const hasSubagents = subagentSegments !== undefined && subagentSegments.size > 0
+    const skipSegments: SegmentFilter | undefined = excludedSegments === undefined && !hasSubagents
+      ? undefined
+      : {
+        has(segment: string): boolean {
+          return (excludedSegments !== undefined && excludedSegments.has(segment))
+            || (subagentSegments !== undefined && subagentSegments.has(segment))
+        },
+      }
     // Snapshot pending entries BEFORE scanning storage: a session whose first
     // append lands mid-scan is then still in this snapshot (its artifact may
     // predate the scan), so create-to-list visibility never has a hole.
@@ -1665,9 +1686,23 @@ export class JsonlSessionPersistence extends SessionPersistence {
    * without a separate whole-root pre-pass. A traversal that skips directories
    * proves only the directories it visits.
    */
-  private async listGenerations(signal?: AbortSignal, skipSegments?: ReadonlySet<string>): Promise<ResolvedJsonlGeneration[]> {
+  private async listGenerations(
+    signal?: AbortSignal,
+    skipSegments?: SegmentFilter,
+    trustVerifiedCurrent = false,
+  ): Promise<ResolvedJsonlGeneration[]> {
+    const currentVersion = sessionFormatCatalog.currentVersion
+    const currentFile = generationLogFilename(currentVersion, this.compression)
     const selected = await this.mapSessionDirectories((dir) => {
       signal?.throwIfAborted()
+      if (trustVerifiedCurrent && this.verifiedCurrentDirs.has(dir)) {
+        const entry = this.catalog.entryFor(basename(dir))
+        if (entry !== undefined && entry.formatStatus === 'current' && entry.header.version === currentVersion) {
+          const currentPath = join(dir, currentFile)
+          return Promise.resolve({ sourcePath: currentPath, sourceVersion: currentVersion, currentPath })
+        }
+        this.verifiedCurrentDirs.delete(dir)
+      }
       return this.resolveGenerationInDirectory(dir, signal)
     }, signal, skipSegments)
     return selected.filter(source => source !== undefined)
@@ -1686,23 +1721,28 @@ export class JsonlSessionPersistence extends SessionPersistence {
   private async mapSessionDirectories<R>(
     task: (dir: string) => Promise<R>,
     signal?: AbortSignal,
-    skipSegments?: ReadonlySet<string>,
+    skipSegments?: SegmentFilter,
   ): Promise<R[]> {
     const limit = this.listLimitFor(skipSegments)
     // The root read counts against the same bound as every other listing read.
     const projectDirs = await limit(() => this.listProjectDirs(signal))
-    const projects = await settleLimited(limit, projectDirs, project => this.listSessionDirs(project, signal))
-    const dirs: string[] = []
+    const projects = await settleLimited(limit, projectDirs, project => this.listSessionDirNames(project, signal))
+    const considered: string[] = []
     let projectFailure: PromiseRejectedResult | undefined
-    for (const outcome of projects) {
+    for (const [index, outcome] of projects.entries()) {
       if (outcome.status === 'rejected') {
         projectFailure = outcome
         break
       }
-      // Appended one by one: spreading a large project as call arguments exceeds the engine's argument limit.
-      for (const dir of outcome.value) dirs.push(dir)
+      const project = projectDirs[index]
+      /* v8 ignore next -- projects has the same length as projectDirs */
+      if (project === undefined) continue
+      // Filter segment names before joining paths so excluded subagent segments pay no path allocation.
+      for (const segment of outcome.value) {
+        if (skipSegments !== undefined && skipSegments.has(segment)) continue
+        considered.push(join(project, segment))
+      }
     }
-    const considered = skipSegments === undefined ? dirs : dirs.filter(dir => !skipSegments.has(basename(dir)))
     const results = settledValues(await settleLimited(limit, considered, task))
     if (projectFailure !== undefined) throw projectFailure.reason
     return results
@@ -1713,7 +1753,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
    * @param skipSegments - Session directories the listing need not read.
    * @returns the limiter that bounds this listing's reads.
    */
-  private listLimitFor(skipSegments: ReadonlySet<string> | undefined): LimitFunction {
+  private listLimitFor(skipSegments: SegmentFilter | undefined): LimitFunction {
     return skipSegments === undefined ? this.listLimit : this.selectiveListLimit
   }
 
@@ -1744,7 +1784,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
    */
   private async listArtifacts(
     signal?: AbortSignal,
-    skipSegments?: ReadonlySet<string>,
+    skipSegments?: SegmentFilter,
     excludeSubagentSessions = false,
     key = scanKeyOf(undefined),
   ): Promise<readonly ScannedArtifact[]> {
@@ -1786,44 +1826,57 @@ export class JsonlSessionPersistence extends SessionPersistence {
 
   /** Select and validate one header per physical Session directory, reusing the durable catalog and in-process cache by exact revision. */
   private async scanArtifacts(
-    skipSegments?: ReadonlySet<string>,
+    skipSegments?: SegmentFilter,
     excludeSubagentSessions = false,
   ): Promise<readonly ScannedArtifact[]> {
     await this.catalog.load()
-    const generations = await this.listGenerations(undefined, skipSegments)
+    const generations = await this.listGenerations(undefined, skipSegments, excludeSubagentSessions)
     const selectedPaths = new Set(generations.map(selected => selected.sourcePath))
     for (const path of this.listedHeaders.keys()) {
       if (!selectedPaths.has(path)) this.listedHeaders.delete(path)
     }
+    const readSelected = async (selected: ResolvedJsonlGeneration) => {
+      const identity = await stat(selected.sourcePath, { bigint: true })
+      const revision = fileRevision(identity)
+      const sizeBytes = Number(identity.size)
+      const segment = basename(dirname(selected.sourcePath))
+      const cataloged = this.catalog.lookup(segment, identity)
+      if (cataloged !== undefined && encodeSegment(cataloged.header.id) === segment) {
+        return { selected, metadata: cataloged, revision, sizeBytes }
+      }
+      const cached = this.listedHeaders.get(selected.sourcePath)
+      const metadata = cached !== undefined && cached.revision === revision
+        ? cached.metadata
+        : await this.readListedHeader(selected, undefined)
+      this.listedHeaders.set(selected.sourcePath, { revision, metadata })
+      if (metadata === undefined) return undefined
+      this.recordCatalogEntry(segment, {
+        header: metadata.header,
+        formatStatus: metadata.formatStatus,
+        sizeBytes,
+        mtimeMs: Number(identity.mtimeMs),
+      })
+      return { selected, metadata, revision, sizeBytes }
+    }
     const headers = await settleLimited(this.listLimitFor(skipSegments), generations, async (selected) => {
       try {
-        const identity = await stat(selected.sourcePath, { bigint: true })
-        const revision = fileRevision(identity)
-        const sizeBytes = Number(identity.size)
-        const segment = basename(dirname(selected.sourcePath))
-        const cataloged = this.catalog.lookup(segment, identity)
-        if (cataloged !== undefined && encodeSegment(cataloged.header.id) === segment) {
-          return { selected, metadata: cataloged, revision, sizeBytes }
-        }
-        const cached = this.listedHeaders.get(selected.sourcePath)
-        const metadata = cached !== undefined && cached.revision === revision
-          ? cached.metadata
-          : await this.readListedHeader(selected, undefined)
-        this.listedHeaders.set(selected.sourcePath, { revision, metadata })
-        if (metadata === undefined) return undefined
-        this.recordCatalogEntry(segment, {
-          header: metadata.header,
-          formatStatus: metadata.formatStatus,
-          sizeBytes,
-          mtimeMs: Number(identity.mtimeMs),
-        })
-        return { selected, metadata, revision, sizeBytes }
+        return await readSelected(selected)
       } catch (error: unknown) {
-        if (isENOENT(error)) {
-          this.listedHeaders.delete(selected.sourcePath)
-          return undefined
+        if (!isENOENT(error)) throw error
+        this.listedHeaders.delete(selected.sourcePath)
+        const dir = dirname(selected.sourcePath)
+        /* v8 ignore next -- race when an unverified log vanishes between listGenerations and stat */
+        if (!this.verifiedCurrentDirs.delete(dir)) return undefined
+        const fallback = await this.resolveGenerationInDirectory(dir)
+        if (fallback === undefined) return undefined
+        try {
+          return await readSelected(fallback)
+        } catch (fallbackError: unknown) {
+          /* v8 ignore next -- only races if the fallback file vanishes between resolve and stat */
+          if (isENOENT(fallbackError)) return undefined
+          /* v8 ignore next -- rethrows non-ENOENT stat/read failures from fallback */
+          throw fallbackError
         }
-        throw error
       }
     })
     const artifacts: ScannedArtifact[] = []
@@ -2256,7 +2309,15 @@ export class JsonlSessionPersistence extends SessionPersistence {
       if (version !== undefined) generations.push({ path: join(dir, entry.name), version })
     }
     const latest = generations.sort((left, right) => right.version - left.version)[0]
-    if (latest === undefined) return undefined
+    if (latest === undefined) {
+      this.verifiedCurrentDirs.delete(dir)
+      return undefined
+    }
+    if (latest.version === sessionFormatCatalog.currentVersion) {
+      this.verifiedCurrentDirs.add(dir)
+    } else {
+      this.verifiedCurrentDirs.delete(dir)
+    }
     return {
       sourcePath: latest.path,
       sourceVersion: latest.version,
@@ -2389,7 +2450,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
    * @param signal - optional cancellation for the stat and readdir.
    * @returns absolute Session directories in readdir order.
    */
-  private async listSessionDirs(project: string, signal?: AbortSignal): Promise<string[]> {
+  private async listSessionDirNames(project: string, signal?: AbortSignal): Promise<readonly string[]> {
     signal?.throwIfAborted()
     let revision: PersistenceRevision | undefined
     try {
@@ -2401,18 +2462,22 @@ export class JsonlSessionPersistence extends SessionPersistence {
     }
     signal?.throwIfAborted()
     const cached = revision === undefined ? undefined : this.projectListings.get(project)
-    if (cached !== undefined && cached.revision === revision) return cached.dirs
+    if (cached !== undefined && cached.revision === revision) return cached.names
     const entries = await readdir(project, { withFileTypes: true })
     signal?.throwIfAborted()
-    const legacy = entries.find(entry =>
-      entry.isFile() && (entry.name.endsWith('.jsonl') || entry.name.endsWith('.jsonl.zstd')))
-    if (legacy !== undefined) throw this.legacyLayout(join(project, legacy.name))
-    const dirs = entries.filter(entry => entry.isDirectory()).map(entry => join(project, entry.name))
+    const names: string[] = []
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        names.push(entry.name)
+      } else if (entry.isFile() && (entry.name.endsWith('.jsonl') || entry.name.endsWith('.jsonl.zstd'))) {
+        throw this.legacyLayout(join(project, entry.name))
+      }
+    }
     if (revision !== undefined) {
       if (this.projectListings.size >= PROJECT_LISTING_CACHE_LIMIT) this.projectListings.clear()
-      this.projectListings.set(project, { revision, dirs })
+      this.projectListings.set(project, { revision, names })
     }
-    return dirs
+    return names
   }
 
   private async rejectLegacyFlatArtifact(

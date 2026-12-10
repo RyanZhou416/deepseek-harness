@@ -161,7 +161,7 @@ export const goalProjectionDefinition = {
   stateSchema: goalProjectionStateSchema,
   init: (): GoalProjectionState => ({ current: null, seenGoalIds: [], failure: null }),
   apply: applyGoalProjection,
-  wire: { viewSchema: goalProjectionSchema, view: state => state.current },
+  wire: { viewSchema: goalProjectionSchema, view: state => state.current, summary: false },
   stateVersion: 6,
 } satisfies ProjectionDefinition<'goal', GoalProjectionState>
 

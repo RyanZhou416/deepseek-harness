@@ -600,6 +600,32 @@ describe('workspace browser rows', () => {
     expect(screen.getByText('1 个子智能体运行中')).toBeTruthy()
   })
 
+  it('shows running background jobs on an idle parent and combines them with running subagents', () => {
+    const node: SessionNode = {
+      id: sid('owner'), title: 'Background work', blank: false, running: false,
+      runningSubagentCount: 1, runningJobCount: 2, completed: false, failed: false, updatedAt: 0, pinned: false, archived: false,
+    }
+    render(<SessionNodeItem node={node} currentId={undefined} now={0} onOpen={vi.fn()} t={t} />)
+    const row = screen.getByRole('treeitem')
+    expect(row.querySelector('[data-state="ongoing"]')).not.toBeNull()
+    expect(screen.getByText('1 个子智能体运行中')).toBeTruthy()
+    expect(screen.getByText('2 个后台任务运行中')).toBeTruthy()
+    expect(screen.queryByText('进行中')).toBeNull()
+
+    // Singular English background task copy.
+    const singular = render(
+      <SessionNodeItem
+        node={{ ...node, runningSubagentCount: 0, runningJobCount: 1 }}
+        currentId={undefined}
+        now={0}
+        onOpen={vi.fn()}
+        t={tEn}
+      />,
+    )
+    expect(singular.getByText('1 background task running')).toBeTruthy()
+    singular.unmount()
+  })
+
   it('shows the green unread dot on an unread search result row', () => {
     render(<SearchResultItem
       result={{

@@ -929,6 +929,24 @@ describe('deriveSearchResults', () => {
     expect(searchResults(list(), [], '  ', noArchive, 'default', noAttention, { items: [], hasMore: true }, 3))
       .toEqual({ items: [], hasMore: false })
   })
+
+  it('projects Host-authoritative runningJobs onto workspace tree rows and search results', () => {
+    const busy = { ...summary('busy-jobs', 10), title: 'Busy job session', displayTitle: 'Busy job session', runningJobs: 2 }
+    const rows = deriveFlat(list(busy), [busy.id], noRows, noAttention)
+    expect(rows[0]?.runningJobCount).toBe(2)
+
+    const found = searchResults(
+      list(busy),
+      [],
+      'Busy job',
+      noArchive,
+      'default',
+      noAttention,
+      { items: [], hasMore: false },
+      10,
+    )
+    expect(found.items[0]?.runningJobCount).toBe(2)
+  })
 })
 
 describe('createWorkspaceViewStore', () => {

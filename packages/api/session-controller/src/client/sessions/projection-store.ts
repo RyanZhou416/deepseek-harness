@@ -101,14 +101,15 @@ interface Channel {
  */
 export class ProjectionValueStore {
   private readonly rows = new Map<string, Row>()
-  private readonly channels = new Map<string, Channel>()
+  /** Allocated lazily on first per-key `faceOf` access so unlisted/unopened list rows pay no Map overhead. */
+  private channels: Map<string, Channel> | undefined
   private valuesCache: Readonly<Partial<SessionProjectionMap>> | undefined
-  /** Coarse any-key channel (no snapshot cache to rebuild: reads hit rows directly). */
-  private readonly anyNotifier = new Notifier(() => {})
+  /** Coarse any-key channel, allocated lazily on first subscriber. */
+  private anyNotifier: Notifier | undefined
   /** Whole-log projection readiness; transitions are driven by the deferred-read owner. */
   private availabilityState: ProjectionAvailability = { state: 'unavailable', reason: 'opening-absent' }
-  /** Availability transitions (microtask-batched); row changes use the any-key channel. */
-  private readonly availabilityNotifier = new Notifier(() => {})
+  /** Availability transitions (microtask-batched), allocated lazily on first subscriber. */
+  private availabilityNotifier: Notifier | undefined
 
   /**
    * Key-addressed bare observable face (the useProjection resolution path).
@@ -161,6 +162,7 @@ export class ProjectionValueStore {
    * @returns the unsubscribe function.
    */
   subscribeAny(listener: () => void): () => void {
+    this.anyNotifier ??= new Notifier(() => {})
     return this.anyNotifier.subscribe(listener)
   }
 
@@ -187,6 +189,7 @@ export class ProjectionValueStore {
    * @returns the unsubscribe function.
    */
   subscribeAvailability(listener: () => void): () => void {
+    this.availabilityNotifier ??= new Notifier(() => {})
     return this.availabilityNotifier.subscribe(listener)
   }
 
@@ -322,18 +325,23 @@ export class ProjectionValueStore {
   private setAvailability(next: ProjectionAvailability): void {
     if (sameAvailability(this.availabilityState, next)) return
     this.availabilityState = next
-    this.availabilityNotifier.markDirty()
-    this.anyNotifier.markDirty()
+    this.availabilityNotifier?.markDirty()
+    this.anyNotifier?.markDirty()
   }
 
   private changed(key: string): void {
     this.valuesCache = undefined
-    this.channels.get(key)?.notifier.markDirty()
-    this.anyNotifier.markDirty()
+    this.channels?.get(key)?.notifier.markDirty()
+    this.anyNotifier?.markDirty()
   }
 
   private channel(key: string): Channel {
-    let channel = this.channels.get(key)
+    let channels = this.channels
+    if (channels === undefined) {
+      channels = new Map<string, Channel>()
+      this.channels = channels
+    }
+    let channel = channels.get(key)
     if (channel === undefined) {
       // The notifier only batches (no snapshot cache to rebuild: faces read rows directly).
       const notifier = new Notifier(() => {})
@@ -344,7 +352,7 @@ export class ProjectionValueStore {
           subscribe: listener => notifier.subscribe(listener),
         },
       }
-      this.channels.set(key, channel)
+      channels.set(key, channel)
     }
     return channel
   }

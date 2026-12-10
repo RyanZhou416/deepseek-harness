@@ -279,4 +279,37 @@ describe('startup listing cost', () => {
     await hidden.close()
     await child.close()
   })
+
+  it('skips redundant session-directory readdir on repeated filtered listings and falls back on removal', async () => {
+    const fixture = await corpus()
+    const ctx = await mount(fixture.root)
+    const options = {
+      excludeSessionIds: new Set([fixture.unreferenced]),
+      excludeSubagentSessions: true,
+    }
+    // First pass verifies directories and records current generation in verifiedCurrentDirs.
+    await ctx.sessionPersistence.listHeaders(options)
+
+    // Second pass skips readdir on the verified current session directory, stat'ing its log directly.
+    startTally()
+    const headers = await ctx.sessionPersistence.listHeaders(options)
+    tally.enabled = false
+    expect(headers.map(row => row.header.id).sort()).toEqual([fixture.archived, fixture.current].sort())
+    expect(tally.readdir).not.toContain(sessionDir(fixture.root, undefined, fixture.current))
+    expect(tally.stat).toContain(fixture.currentPath)
+
+    // Removing a verified current log with no fallback generation omits the row cleanly.
+    await rm(fixture.currentPath)
+    const afterEmptyDelete = await ctx.sessionPersistence.listHeaders(options)
+    expect(afterEmptyDelete.map(row => row.header.id)).toEqual([fixture.archived])
+
+    // Re-seed current, re-verify, then replace with an older generation to exercise fallback recovery.
+    await writeArtifact(fixture.root, fixture.current, SESSION_FORMAT_VERSION,
+      toHeaderLine({ version: SESSION_FORMAT_VERSION, id: fixture.current, createdAt: 2, isSeeded: false }))
+    await ctx.sessionPersistence.listHeaders(options)
+    await rm(fixture.currentPath)
+    await writeArtifact(fixture.root, fixture.current, 3, historicalHeader(fixture.current, 2))
+    const afterDowngrade = await ctx.sessionPersistence.listHeaders(options)
+    expect(afterDowngrade.find(row => row.header.id === fixture.current)?.formatStatus).toBe('migration-required')
+  })
 })

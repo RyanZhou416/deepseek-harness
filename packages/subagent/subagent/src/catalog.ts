@@ -80,27 +80,27 @@ const nameSchema = z.string().refine(isAgentName, 'invalid agent name')
 const namedContinuableCatalogSchema = continuableCatalogSchema.extend({ version: z.literal(3), name: nameSchema })
 const namedExternalCatalogSchema = externalCatalogSchema.extend({ version: z.literal(3), name: nameSchema })
 const eventDataSchema = z.union([
-  oneShotCatalogSchema,
-  externalCatalogSchema,
-  continuableCatalogSchema,
-  unknownCatalogSchema,
   namedContinuableCatalogSchema,
   namedExternalCatalogSchema,
+  continuableCatalogSchema,
+  externalCatalogSchema,
+  oneShotCatalogSchema,
+  unknownCatalogSchema,
 ]) as z.ZodType<SubagentCatalogEvent>
-const viewSchema = z.array(z.union([
-  oneShotCatalogSchema.omit({ version: true, childId: true, childCreatedAt: true }).extend({
+const viewSchema = z.array(z.discriminatedUnion('mode', [
+  continuableCatalogSchema.omit({ version: true, childId: true, childCreatedAt: true }).extend({
     id: sessionIdSchema,
-    createdAt: oneShotCatalogSchema.shape.childCreatedAt,
+    createdAt: continuableCatalogSchema.shape.childCreatedAt,
+    name: nameSchema.optional(),
   }),
   externalCatalogSchema.omit({ version: true, childId: true, childCreatedAt: true }).extend({
     id: sessionIdSchema,
     createdAt: externalCatalogSchema.shape.childCreatedAt,
     name: nameSchema.optional(),
   }),
-  continuableCatalogSchema.omit({ version: true, childId: true, childCreatedAt: true }).extend({
+  oneShotCatalogSchema.omit({ version: true, childId: true, childCreatedAt: true }).extend({
     id: sessionIdSchema,
-    createdAt: continuableCatalogSchema.shape.childCreatedAt,
-    name: nameSchema.optional(),
+    createdAt: oneShotCatalogSchema.shape.childCreatedAt,
   }),
   unknownCatalogSchema.omit({ version: true, childId: true, childCreatedAt: true }).extend({
     id: sessionIdSchema,

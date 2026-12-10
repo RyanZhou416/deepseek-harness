@@ -711,4 +711,31 @@ describe('Session-list cold rows through the asynchronous cache face', () => {
       expect(() => SessionController.Config({ listCacheReadConcurrency })).toThrow()
     }
   })
+
+  it('memoizes confirmed-untitled cold sessions by artifact size and refolds when size changes', async () => {
+    const sizes: Record<string, number> = { untitled: 512 }
+    const h = await harness(
+      [{ id: 'untitled', phase: 'cold' }],
+      10,
+      0,
+      [],
+      { sizes, titles: {} },
+    )
+    const readTitleSnapshots = vi.spyOn(h.ctx.sessionQuery, 'readTitleSnapshots').mockImplementation(
+      async (ids: readonly SessionId[]) => ids.map(sessionId => ({
+        sessionId,
+        status: 'fulfilled' as const,
+        value: { session: h.ctx.sessions.prepare(sessionId, { meta: { createdAt: 100 } }).header },
+      })),
+    )
+    await h.list.list()
+    expect(readTitleSnapshots).toHaveBeenCalledTimes(1)
+    // Second list with unchanged artifact size reuses the memoized absence without re-reading the log.
+    await h.list.list()
+    expect(readTitleSnapshots).toHaveBeenCalledTimes(1)
+    // Once the artifact grows, the title fold runs again.
+    sizes.untitled = 1024
+    await h.list.list()
+    expect(readTitleSnapshots).toHaveBeenCalledTimes(2)
+  })
 })

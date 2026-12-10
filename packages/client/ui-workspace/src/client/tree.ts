@@ -82,8 +82,10 @@ export interface SessionNode {
   /** A Session-scoped UI consumer is awaiting this user. */
   pendingInteraction?: SessionPendingInteractionStatus
   running: boolean
-  /** Running direct children in the loaded subagent catalog. */
+  /** Running subagent descendants (Host-authoritative when available, else loaded direct children). */
   runningSubagentCount: number
+  /** Running or stopping background jobs owned by this Session or its subagent descendants. */
+  runningJobCount?: number
   /** Host-confirmed unread completion or explicit unread mark. */
   completed: boolean
   /** Latest unread completion ended with an execution error. */
@@ -127,8 +129,10 @@ export interface SearchResultNode {
   /** A Session-scoped UI consumer is awaiting this user. */
   pendingInteraction?: SessionPendingInteractionStatus
   running: boolean
-  /** Running direct children in the loaded subagent catalog. */
+  /** Running subagent descendants (Host-authoritative when available, else loaded direct children). */
   runningSubagentCount: number
+  /** Running or stopping background jobs owned by this Session or its subagent descendants. */
+  runningJobCount?: number
   /** Host-confirmed unread completion or explicit unread mark. */
   completed: boolean
   /** Latest unread completion ended with an execution error. */
@@ -450,7 +454,8 @@ function sessionNode(
     title: sessionTitle(s),
     blank: s.blank,
     running: status?.running ?? s.running,
-    runningSubagentCount: runningChildCount(list, s.id, statuses),
+    runningSubagentCount: s.runningSubagents ?? runningChildCount(list, s.id, statuses),
+    ...((s.runningJobs ?? 0) > 0 ? { runningJobCount: s.runningJobs } : {}),
     completed: status?.completionUnread === true,
     failed: status?.completionFailed === true,
     pinned: !archived.has(s.id) && pinned.has(s.id),
@@ -681,7 +686,8 @@ export function deriveSearchResults(
         title: sessionTitle(summary),
         workspace: labelOf(summary),
         running: status?.running ?? summary.running,
-        runningSubagentCount: runningChildCount(list, summary.id, statuses),
+        runningSubagentCount: summary.runningSubagents ?? runningChildCount(list, summary.id, statuses),
+        ...((summary.runningJobs ?? 0) > 0 ? { runningJobCount: summary.runningJobs } : {}),
         ...(pendingInteraction === undefined
           ? {}
           : { pendingInteraction }),

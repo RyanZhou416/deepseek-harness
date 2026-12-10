@@ -347,9 +347,7 @@ describe('main Document module styles', () => {
       const stop = subscribe(listener)
       return () => { unsubscribe(); stop() }
     })
-    const insert = document.head.insertBefore.bind(document.head)
     vi.spyOn(document.head, 'insertBefore')
-      .mockImplementationOnce(insert)
       .mockImplementationOnce(() => { throw new Error('insertion failed') })
     const styles = new DocumentStyles(document.head, f.modules)
     disposers.push(() =>{  styles.dispose() })

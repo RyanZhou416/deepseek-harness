@@ -327,6 +327,6 @@ export const userQuestionProjectionDefinition = {
     const fold = applyUserQuestionEvent(state, event)
     return fold === state ? state : { ...state, ...fold }
   },
-  wire: { viewSchema: projectionViewSchema, view: state => state.questions },
+  wire: { viewSchema: projectionViewSchema, view: state => state.questions, summary: false },
   stateVersion: 2,
 } satisfies ProjectionDefinition<'userQuestions', UserQuestionProjectionState>

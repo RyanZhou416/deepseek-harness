@@ -210,5 +210,5 @@ export const teamProjectionDefinition = {
   stateSchema: teamProjectionEntrySchema,
   init: (header, inheritedEventCount: SessionLogOffset) => emptyTeamState(header.id, inheritedEventCount),
   apply: applyProjectionEvent,
-  wire: { viewSchema: teamProjectionSchema, view: teamProjectionView },
+  wire: { viewSchema: teamProjectionSchema, view: teamProjectionView, summary: false },
 } satisfies ProjectionDefinition<'agentTeam', TeamProjectionState>

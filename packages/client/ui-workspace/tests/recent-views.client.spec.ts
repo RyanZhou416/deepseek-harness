@@ -108,6 +108,18 @@ describe('recently viewed Sessions', () => {
     expect(b.retained()).not.toContain(sid('s0'))
   })
 
+  it('keeps Sessions with active subagents or background jobs beyond the idle recent limit', () => {
+    const ids = Array.from({ length: 5 }, (_, index) => sid(`w${index}`))
+    const b = bench(ids, 2)
+    b.update(sid('w0'), { runningSubagents: 1 })
+    b.update(sid('w1'), { runningJobs: 2 })
+    b.visit(ids.slice(0, 4), sid('w4'))
+    expect(b.retained()).toEqual(expect.arrayContaining([sid('w0'), sid('w1'), sid('w2'), sid('w3')]))
+    b.update(sid('w0'), { runningSubagents: 0 })
+    expect(b.retained()).not.toContain(sid('w0'))
+    expect(b.retained()).toContain(sid('w1'))
+  })
+
   it('does not bring an evicted Session back when room frees up', () => {
     const ids = Array.from({ length: 12 }, (_, index) => sid(`e${index}`))
     const b = bench(ids)

@@ -14,7 +14,7 @@ import {
   isSurfaceEvent,
   windowResumeMismatch,
 } from '@deepseek-ai/dsh-session'
-import { SurfaceManager } from '@deepseek-ai/dsh-session/surface'
+import { SurfaceManager, windowResumeMismatchAsync } from '@deepseek-ai/dsh-session/surface'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import {
   type MessageId,
@@ -1124,4 +1124,63 @@ describe('window resume state validation', () => {
       .toMatch(/beyond the window end/)
   })
 
+  it('audits chunked slices asynchronously and matches sync diagnostics', async () => {
+    const events = [
+      turnStart,
+      toolResultEvent(SessionSeq(1), 'a'),
+      toolResultEvent(SessionSeq(2), 'b'),
+      toolResultEvent(SessionSeq(3), 'c', { op: 'replace', startSeq: 1, endSeq: 2 }, [1, 2]),
+    ]
+    let yields = 0
+    const yieldTurn = async (): Promise<void> => { yields += 1 }
+    const read = (from: number, to: number) => events.slice(from, to)
+
+    expect(await windowResumeMismatchAsync(SessionSeq(3), [SessionSeq(3)], 0, read, yieldTurn, undefined, 2))
+      .toBeUndefined()
+    expect(yields).toBeGreaterThanOrEqual(2)
+
+    expect(await windowResumeMismatchAsync(SessionSeq(0), [], 1, read, yieldTurn, undefined, 2))
+      .toMatch(/holds no events/)
+    expect(await windowResumeMismatchAsync(SessionSeq(2), [], 0, () => [], yieldTurn, undefined, 2))
+      .toMatch(/holds no events/)
+    expect(await windowResumeMismatchAsync(SessionSeq(1), [SessionSeq(5)], 0, read, yieldTurn, undefined, 2))
+      .toMatch(/beyond the cut/)
+    expect(await windowResumeMismatchAsync(SessionSeq(5), [SessionSeq(3)], 0, read, yieldTurn, undefined, 2))
+      .toMatch(/beyond the window end/)
+    expect(await windowResumeMismatchAsync(SessionSeq(2), [SessionSeq(1)], 0, read, yieldTurn, undefined, 2))
+      .toMatch(/missing from the resume nodes/)
+
+    // Second pass handles an empty slice cleanly when readChunk stops early.
+    let calls = 0
+    const shortSecondPass = (from: number, to: number) => {
+      calls += 1
+      return calls <= 2 ? events.slice(from, to) : []
+    }
+    expect(await windowResumeMismatchAsync(SessionSeq(3), [SessionSeq(3)], 0, shortSecondPass, yieldTurn, undefined, 2))
+      .toBeUndefined()
+
+    // Pinned system surface event checks: invalid type, duplicate, absent from nodes, and in-window match/mismatch.
+    const pinnedSys: SessionEvent = {
+      type: 'system/message',
+      seq: SessionSeq(1),
+      time: 1,
+      data: { turn: 1, step: 1, message: createSystemMessage('sys') },
+      surfaceOp: 'append',
+    }
+    const pinnedWindow = [pinnedSys, toolResultEvent(SessionSeq(2), 'b')]
+    expect(windowResumeMismatch(SessionSeq(2), [SessionSeq(1), SessionSeq(2)], pinnedWindow, [pinnedSys]))
+      .toBeUndefined()
+    expect(windowResumeMismatch(SessionSeq(2), [SessionSeq(1), SessionSeq(2)], pinnedWindow, [turnStart]))
+      .toMatch(/must be a system\/message surface event/)
+    expect(windowResumeMismatch(SessionSeq(2), [SessionSeq(1), SessionSeq(2)], pinnedWindow, [pinnedSys, pinnedSys]))
+      .toMatch(/is duplicated/)
+    expect(windowResumeMismatch(SessionSeq(2), [SessionSeq(2)], [toolResultEvent(SessionSeq(2), 'b')], [pinnedSys]))
+      .toMatch(/not in the resume nodes/)
+    const differentPinned: SessionEvent = {
+      ...pinnedSys,
+      data: { turn: 1, step: 1, message: createSystemMessage('changed') },
+    }
+    expect(windowResumeMismatch(SessionSeq(2), [SessionSeq(1), SessionSeq(2)], pinnedWindow, [differentPinned]))
+      .toMatch(/disagrees with the window/)
+  })
 })

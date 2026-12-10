@@ -158,9 +158,10 @@ export interface KvUnit {
    * segment and must match `[a-zA-Z0-9_-]+` (an unsafe key rejects); in the
    * `single` layout keys stay opaque.
    * @param value - Opaque JSON-serializable record.
+   * @param serialized - Optional canonical `JSON.stringify(value)` already produced by the caller to avoid re-serializing large records.
    * @returns resolution after durability.
    */
-  putRecord(table: string, key: string, value: unknown): Promise<void>
+  putRecord(table: string, key: string, value: unknown, serialized?: string): Promise<void>
 
   /**
    * Delete one record durably. Idempotent: a missing key is a no-op and does

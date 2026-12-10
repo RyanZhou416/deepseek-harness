@@ -86,4 +86,29 @@ describe('streamJobRows', () => {
     const refused = streamJobRows(ctx.jobs, { sessionId: 'nobody' as never }, ROWS, aborted.signal)[Symbol.asyncIterator]()
     await expect(refused.next()).rejects.toThrow()
   })
+
+  it('flushes stopping and settled transitions immediately without waiting for flushMs', async () => {
+    const ctx = await harness()
+    const alice = await registerAgent(ctx, 'alice')
+    const job = startJob(ctx, { label: 'urgent-stop', owner: alice.id, slowStop: true })
+    const abort = new AbortController()
+    const iterator = streamJobRows(ctx.jobs, { sessionId: alice.id }, { flushMs: 5_000 }, abort.signal)[Symbol.asyncIterator]()
+    await next(iterator)
+
+    const startStopping = Date.now()
+    ctx.jobs.kill(job.id, alice.id, 'cancelled by the user')
+    const stopping = await next(iterator)
+    expect(stopping?.jobs[0]).toMatchObject({ status: 'stopping' })
+    expect(Date.now() - startStopping).toBeLessThan(500)
+
+    const startSettled = Date.now()
+    const pending = next(iterator)
+    await job.settle({ status: 'killed', detail: 'killed before exit' })
+    const settled = await pending
+    expect(settled?.jobs[0]).toMatchObject({ status: 'killed' })
+    expect(Date.now() - startSettled).toBeLessThan(500)
+
+    abort.abort()
+    expect(await next(iterator)).toBeUndefined()
+  })
 })

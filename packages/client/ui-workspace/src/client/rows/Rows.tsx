@@ -302,7 +302,7 @@ interface SessionStatus {
  * outranks completion reminders.
  */
 function sessionStatuses(
-  node: Pick<SessionNode, 'pendingInteraction' | 'running' | 'runningSubagentCount' | 'completed' | 'failed'>,
+  node: Pick<SessionNode, 'pendingInteraction' | 'running' | 'runningSubagentCount' | 'runningJobCount' | 'completed' | 'failed'>,
   t: RowTranslate,
 ): readonly [SessionStatus, ...SessionStatus[]] {
   const subagents: SessionStatus | undefined = node.runningSubagentCount === 0
@@ -316,6 +316,22 @@ function sessionStatuses(
         { n: node.runningSubagentCount },
       ),
     }
+  const runningJobCount = node.runningJobCount ?? 0
+  const jobs: SessionStatus | undefined = runningJobCount === 0
+    ? undefined
+    : {
+      state: 'ongoing',
+      label: t(
+        runningJobCount === 1
+          ? 'status.jobsRunning.one'
+          : 'status.jobsRunning.other',
+        { n: runningJobCount },
+      ),
+    }
+  const backgroundWork: SessionStatus[] = [
+    ...(subagents === undefined ? [] : [subagents]),
+    ...(jobs === undefined ? [] : [jobs]),
+  ]
   let pending: SessionStatus | undefined
   switch (node.pendingInteraction) {
     case 'approval':
@@ -347,12 +363,13 @@ function sessionStatuses(
     ? { state: 'error', label: t('status.failed') }
     : { state: 'done', label: t('status.unread') }
   const unread: SessionStatus[] = node.completed ? [completion] : []
-  if (pending !== undefined) return subagents === undefined ? [pending, ...unread] : [pending, subagents, ...unread]
+  if (pending !== undefined) return [pending, ...backgroundWork, ...unread]
   if (node.running) {
     const primary: SessionStatus = { state: 'ongoing', label: t('status.running') }
-    return subagents === undefined ? [primary, ...unread] : [primary, subagents, ...unread]
+    return [primary, ...backgroundWork, ...unread]
   }
-  if (subagents !== undefined) return [subagents, ...unread]
+  const [firstWork, ...restWork] = backgroundWork
+  if (firstWork !== undefined) return [firstWork, ...restWork, ...unread]
   if (node.completed) return [completion]
   return [{ state: 'idle', label: t('status.idle') }]
 }

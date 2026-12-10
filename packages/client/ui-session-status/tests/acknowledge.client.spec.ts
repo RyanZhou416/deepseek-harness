@@ -280,13 +280,31 @@ it('drops an entry after another client clears the manual reminder', async () =>
 it('acknowledges a completed turn only after the body advances to the next turn', async () => {
   const b = harness()
   b.record({ completedTurn: 2, readTurn: 1 })
-  const start = (turn: number) => { b.session.eventSource.replace([{ type: 'event', event: {
-    type: 'turn/start', seq: SessionSeq(turn), time: 0, data: { turn },
-  } }], true) }
-  start(2)
+  b.session.eventSource.replace([
+    { type: 'event', event: { type: 'user/message', seq: SessionSeq(1), time: 0, data: {} } as never },
+    { type: 'event', event: { type: 'turn/start', seq: SessionSeq(2), time: 0, data: { turn: 2 } } },
+  ], true)
   await b.paint()
   expect(b.mark).not.toHaveBeenCalled()
-  start(3)
+  b.session.eventSource.replace([
+    { type: 'event', event: { type: 'step/start', seq: SessionSeq(3), time: 0, data: { turn: 3, step: 1 } } },
+  ], true)
   await b.paint()
   expect(b.mark).toHaveBeenCalledExactlyOnceWith(b.id, 2, false)
+})
+
+it('preserves manual-clear intent after a rejected acknowledgement and retries on focus or reconnect baseline', async () => {
+  const b = harness({ manual: true, completedTurn: 1 })
+  const report = vi.spyOn(console, 'error').mockImplementation(() => {})
+  b.mark.mockRejectedValueOnce(new Error('offline'))
+  await b.paint()
+  expect(b.mark).toHaveBeenCalledExactlyOnceWith(b.id, 1, true)
+  expect(report).toHaveBeenCalled()
+
+  // Reconnect baseline transitions ready: false -> true, clearing the failed attempt gate while preserving manual clear.
+  b.state.set({ ready: false, items: {} })
+  b.state.set({ ready: true, items: { [b.id]: { sessionId: b.id, completedTurn: 1, failed: false, readTurn: 0, manualUnread: true } } })
+  await b.paint()
+  expect(b.mark).toHaveBeenCalledTimes(2)
+  expect(b.mark).toHaveBeenLastCalledWith(b.id, 1, true)
 })

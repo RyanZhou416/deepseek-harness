@@ -124,6 +124,7 @@ export const inboxProjectionDefinition = {
   wire: {
     viewSchema: inboxProjectionSchema as unknown as z.ZodType<InboxWireState>,
     view: ({ queues }) => toInboxWireState(queues),
+    summary: false,
   },
   stateVersion: 3,
 } satisfies ProjectionDefinition<'inbox', InboxProjectionState>

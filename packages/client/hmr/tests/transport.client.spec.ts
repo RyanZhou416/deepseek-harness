@@ -44,14 +44,18 @@ function harness() {
   const sync = vi.fn(async (_graph: unknown) => {})
   const reload = vi.fn(async (_id: string, _rev: string) => {})
   ctx.provide('modules', { entries: { sync, reload } } as never)
-  const stream = fakeStream()
+  let stream = fakeStream()
   const unmount = vi.fn(async () => {})
   const opened: { name: string; open: (signal: AbortSignal) => AsyncIterable<unknown>; ended: () => Error & { code?: string } }[] = []
   const follow = vi.fn(async function *(_signal: AbortSignal): AsyncIterable<unknown> { yield 'frame' })
   const pluginEvents = { follow }
   ctx.provide('remote', {
     $mount: vi.fn(async () => unmount),
-    $stream: (streamOptions: (typeof opened)[number]) => { opened.push(streamOptions); return stream.stream },
+    $stream: (streamOptions: (typeof opened)[number]) => {
+      if (opened.length > 0) stream = fakeStream()
+      opened.push(streamOptions)
+      return stream.stream
+    },
     pluginEvents,
   } as never)
   const revoke: (() => unknown)[] = []
@@ -60,7 +64,7 @@ function harness() {
   } as never)
   // `$mount` provides the generated namespace as its own service under `remote.pluginEvents`.
   const provideNamespace = (): void => { ctx.provide('remote.pluginEvents', pluginEvents as never) }
-  return { ctx, sync, reload, stream, unmount, opened, follow, revoke, provideNamespace }
+  return { ctx, sync, reload, get stream() { return stream }, unmount, opened, follow, revoke, provideNamespace }
 }
 
 const baseline: PluginsEventFrame = { type: 'baseline', graph: { rev: 'g1', entries: [], batches: [] } }
@@ -115,7 +119,7 @@ it('fails loudly when the mounted namespace service is missing', async () => {
   await h.ctx.fiber.dispose()
 })
 
-it('logs a terminal stream failure', async () => {
+it('logs a terminal stream failure and cancels its scheduled reconnect on disposal', async () => {
   const h = harness()
   h.provideNamespace()
   const errors = vi.spyOn(h.ctx.logger, 'error').mockImplementation(() => {})
@@ -124,6 +128,12 @@ it('logs a terminal stream failure', async () => {
   h.stream.push(1, { type: 'graph', graph: { rev: 'g', entries: [], batches: [] } })
   await vi.waitFor(() => { expect(errors).toHaveBeenCalledOnce() })
   expect(errors.mock.calls[0]![0]).toContain('plugin events stopped')
+
+  // Waiting past the 1 s backoff reopens a fresh stream automatically; a second failure's timer is cleared on revoke.
+  await vi.waitFor(() => { expect(h.opened).toHaveLength(2) }, { timeout: 2_500 })
+  h.stream.push(1, { type: 'graph', graph: { rev: 'g2', entries: [], batches: [] } })
+  await vi.waitFor(() => { expect(errors).toHaveBeenCalledTimes(2) })
+  for (const stop of h.revoke) await stop()
   await fiber.dispose()
   await h.ctx.fiber.dispose()
 })

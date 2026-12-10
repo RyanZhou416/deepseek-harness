@@ -6,6 +6,7 @@
 import { pluginRecordOf } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
+import type { SessionProjectionSummaryExcluded } from '@deepseek-ai/dsh-session-projection/types'
 import { z } from 'zod'
 import type { CreatedWorktree, EnteredWorktree, WorktreeCreation } from './types.ts'
 
@@ -26,8 +27,8 @@ declare module '@deepseek-ai/dsh-session/types' {
 
 declare module '@deepseek-ai/dsh-session-projection/types' {
   interface SessionProjectionMap {
-    /** Checkouts recorded in the Session's log, in creation order. */
-    worktree: readonly WorktreeCreation[]
+    /** Checkouts recorded in the Session's log, in creation order. Excluded from Session summaries. */
+    worktree: SessionProjectionSummaryExcluded<readonly WorktreeCreation[]>
   }
 }
 
@@ -93,5 +94,5 @@ export const worktreeProjection = {
     if (!parsed.success) return state
     return { ...state, created: [...state.created, { worktree: parsed.data, owned: record.seq >= state.inheritedEventCount }] }
   },
-  wire: { viewSchema: z.array(creationSchema), view: state => state.created },
+  wire: { viewSchema: z.array(creationSchema), view: state => state.created, summary: false },
 } satisfies ProjectionDefinition<'worktree', WorktreeProjectionState>

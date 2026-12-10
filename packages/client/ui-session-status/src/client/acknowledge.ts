@@ -26,6 +26,7 @@ export function installReadingAcknowledgements(ctx: Context, sessions: Pick<ISes
   let frame: number | undefined
   let active = true
   let pending: Promise<void> | undefined
+  let wasReady = reading.state.getSnapshot().ready
   const visible = (): boolean => document.visibilityState === 'visible' && document.hasFocus()
   const schedule = (): void => {
     if (!active || frame !== undefined || !visible()) return
@@ -41,13 +42,18 @@ export function installReadingAcknowledgements(ctx: Context, sessions: Pick<ISes
     if (record === undefined || pending !== undefined || attemptedTurn === record.completedTurn) return
     const clearing = entered === record.sessionId
     if (!clearing && record.completedTurn <= record.readTurn) return
-    const received = record.completedTurn === 0 || binding.eventSource.getSnapshot().entries.some(({ event }) =>
-      (event.type === 'turn/end' && event.data.turn >= record.completedTurn)
-      || (event.type === 'turn/start' && event.data.turn > record.completedTurn))
+    const received = record.completedTurn === 0 || hasReceivedCompletedTurn(
+      binding.eventSource.getSnapshot().entries,
+      record.completedTurn,
+    )
     if (!received) return
     attemptedTurn = record.completedTurn
     entered = undefined
-    pending = reading.acknowledge(record.sessionId, record.completedTurn, clearing).catch((error: unknown) => {
+    const acknowledgedId = record.sessionId
+    pending = reading.acknowledge(acknowledgedId, record.completedTurn, clearing).catch((error: unknown) => {
+      // Keep the pending manual-clear entry if the user is still viewing the same Session so
+      // the next focus or reconnect clears the reminder instead of dropping the entry intent.
+      if (clearing && selected === acknowledgedId) entered = acknowledgedId
       console.error('[session-status] Reading acknowledgement could not be confirmed. Reopen the Session to refresh its state:', error)
     }).finally(() => { pending = undefined; schedule() })
   }
@@ -81,6 +87,10 @@ export function installReadingAcknowledgements(ctx: Context, sessions: Pick<ISes
   ctx.effect(() => {
     const releaseList = sessions.list.subscribe(update)
     const releaseReading = reading.state.subscribe(() => {
+      const ready = reading.state.getSnapshot().ready
+      // A reconnected baseline replaces Host state; clear any failed attempt gate so visible Sessions acknowledge again.
+      if (ready && !wasReady) attemptedTurn = undefined
+      wasReady = ready
       settleEntry()
       schedule()
     })
@@ -100,4 +110,39 @@ export function installReadingAcknowledgements(ctx: Context, sessions: Pick<ISes
       await pending
     }
   }, 'session-status: visible reading acknowledgement')
+}
+
+const LATER_TURN_EVENT_TYPES: ReadonlySet<string> = new Set([
+  'turn/start',
+  'step/start',
+  'step/end',
+  'assistant/message',
+  'assistant/attempt',
+  'tool/call',
+  'tool/result',
+  'developer/message',
+  'system/message',
+])
+
+/**
+ * Whether the loaded Session body has reached or moved past `completedTurn`.
+ * Checks `turn/end` at or past `completedTurn`, or any turn-bearing event belonging
+ * to a later turn (handling tail windows opened mid-turn after `turn/start` was paged out).
+ */
+function hasReceivedCompletedTurn(
+  entries: readonly { readonly event: { readonly type: string; readonly data?: unknown } }[],
+  completedTurn: number,
+): boolean {
+  for (const { event } of entries) {
+    if (event.type === 'turn/end') {
+      const turn = (event.data as { readonly turn?: number } | undefined)?.turn
+      if (typeof turn === 'number' && turn >= completedTurn) return true
+      continue
+    }
+    if (LATER_TURN_EVENT_TYPES.has(event.type)) {
+      const turn = (event.data as { readonly turn?: number } | undefined)?.turn
+      if (typeof turn === 'number' && turn > completedTurn) return true
+    }
+  }
+  return false
 }

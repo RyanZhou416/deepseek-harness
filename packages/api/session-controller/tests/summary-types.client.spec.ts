@@ -26,6 +26,12 @@ function contract(summary: SessionSummary, full: SessionProjectionSnapshot): voi
   void summary.projectionValues?.todos
   // @ts-expect-error imageLimits is excluded from Session summary values
   void summary.projectionValues?.imageLimits
+  // @ts-expect-error inbox is excluded from Session summary values
+  void summary.projectionValues?.inbox
+  // @ts-expect-error modelSelection is excluded from Session summary values
+  void summary.projectionValues?.modelSelection
+  // @ts-expect-error conversationContinuation is excluded from Session summary values
+  void summary.projectionValues?.conversationContinuation
 
   // Included keys stay readable, and the full snapshot keeps the excluded ones
   // (with `todos` still nullable).

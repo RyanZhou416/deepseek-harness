@@ -184,6 +184,67 @@ export function isJsonValue(value: unknown): boolean {
   return walkJsonValue(value, false) === true
 }
 
+const parsedLosslessJsonTrees = new WeakSet<object>()
+
+/**
+ * Verify that a value freshly produced by `JSON.parse` contains only lossless JSON numbers
+ * (finite and not `-0`). Because `JSON.parse` already guarantees acyclic plain objects and
+ * dense plain arrays without symbols or accessors, this skips the prototype and key-reflection
+ * checks that {@link isJsonValue} performs on arbitrary JavaScript values.
+ * @param value - freshly parsed JSON value.
+ * @returns whether every reachable number survives a JSON round trip without loss.
+ */
+export function isParsedJsonLossless(value: unknown): boolean {
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return true
+  if (typeof value === 'number') return Number.isFinite(value) && !Object.is(value, -0)
+  if (typeof value !== 'object') return false
+  const stack: object[] = [value]
+  while (stack.length > 0) {
+    const current = stack.pop() as object
+    if (Array.isArray(current)) {
+      for (let index = 0; index < current.length; index++) {
+        const element: unknown = current[index]
+        if (typeof element === 'number') {
+          if (!Number.isFinite(element) || Object.is(element, -0)) return false
+        } else if (element !== null && typeof element === 'object') {
+          stack.push(element)
+        }
+      }
+    } else {
+      const record = current as Record<string, unknown>
+      for (const key in record) {
+        const element = record[key]
+        if (typeof element === 'number') {
+          if (!Number.isFinite(element) || Object.is(element, -0)) return false
+        } else if (element !== null && typeof element === 'object') {
+          stack.push(element)
+        }
+      }
+    }
+  }
+  return true
+}
+
+/**
+ * Mark a freshly parsed JSON root object whose entire tree already passed {@link isParsedJsonLossless}.
+ * Intended strictly for storage readers immediately returning a `JSON.parse` result to schema validation.
+ * @param root - freshly parsed, validated JSON root object.
+ */
+export function markLosslessJsonTree(root: object): void {
+  parsedLosslessJsonTrees.add(root)
+}
+
+/**
+ * Check and consume a lossless-JSON mark placed by {@link markLosslessJsonTree}.
+ * Consuming removes the mark so later mutations to the object cannot bypass validation.
+ * @param value - candidate root value.
+ * @returns true when `value` carried an active mark from {@link markLosslessJsonTree}.
+ */
+export function consumeLosslessJsonTree(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return false
+  return parsedLosslessJsonTrees.delete(value)
+}
+
 /**
  * Compare JSON-compatible values structurally.
  * @param a - one JSON-compatible value.

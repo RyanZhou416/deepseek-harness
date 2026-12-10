@@ -112,7 +112,10 @@ describe('session projection wire hints', () => {
     const { ctx, registry } = await mount()
     try {
       const handle = await registry.register(hintedUnit())
+      expect(registry.stateVersion('test/hinted')).toBe(1)
+      expect(registry.stateVersion('test/unregistered')).toBeUndefined()
       await handle.dispose()
+      expect(registry.stateVersion('test/hinted')).toBeUndefined()
       expect(registry.hintValue('test/hinted', { entries: [1, 2, 3] })).toEqual({ entries: [1, 2, 3] })
       expect(registry.hintValues({ 'test/hinted': { entries: [1, 2, 3] } })).toEqual({ 'test/hinted': { entries: [1, 2, 3] } })
     } finally {
@@ -125,7 +128,8 @@ describe('session projection wire hints', () => {
     try {
       await registry.register(hintedUnit())
       const { hintView: _dropped, ...unhinted } = hintedUnit().wire
-      await expect(Promise.resolve(registry.register({ ...hintedUnit(), wire: unhinted }))).rejects.toThrow(/test\/hinted.*already registered with a different wire hint declaration/)
+      await expect(Promise.resolve(registry.register({ ...hintedUnit(), wire: unhinted })))
+        .rejects.toThrow(/test\/hinted.*already registered with a different wire hint declaration/)
       await expect(Promise.resolve(registry.register(completeUnit()))).resolves.toBeDefined()
       await expect(Promise.resolve(registry.register({
         ...completeUnit(),

@@ -48,14 +48,40 @@ export const inject = ['remote', 'remote.workspace']
 export function apply(ctx: Context): void {
   const model = new ClientWorkspaceModel(ctx.remote.workspace)
   new WorkspaceController(ctx, model)
-  const control = createWorkspaceStateStream(ctx.remote, {
-    accept: model,
-    carrierFailed: () => { model.handleCarrierFailure() },
-    failed: (error) => { model.handleStreamFailure(error) },
-  })
-  control.start()
+  let control: WorkspaceStateStream | undefined
+  let restartTimer: ReturnType<typeof setTimeout> | undefined
+  let restartDelay = 1_000
+  const clearRestart = (): void => {
+    if (restartTimer !== undefined) {
+      clearTimeout(restartTimer)
+      restartTimer = undefined
+    }
+  }
+  const connect = (): void => {
+    restartTimer = undefined
+    const next = createWorkspaceStateStream(ctx.remote, {
+      accept: model,
+      onBaseline: () => { restartDelay = 1_000 },
+      carrierFailed: () => { model.handleCarrierFailure() },
+      failed: (error) => {
+        model.handleStreamFailure(error)
+        const delay = restartDelay
+        restartDelay = Math.min(restartDelay * 2, 30_000)
+        clearRestart()
+        restartTimer = setTimeout(connect, delay)
+      },
+    })
+    const previous = control
+    control = next
+    void previous?.dispose()
+    next.start()
+  }
+  connect()
   ctx.effect(
-    () => async () => { await control.dispose() },
+    () => async () => {
+      clearRestart()
+      await control?.dispose()
+    },
     'workspace-controller.client.control',
   )
 }
@@ -64,6 +90,8 @@ export function apply(ctx: Context): void {
 export interface WorkspaceStateStreamOptions {
   /** Destinations for decoded Workspace state operations. */
   readonly accept: WorkspaceFollowSink
+  /** Observe each accepted opening baseline before it replaces model state. */
+  readonly onBaseline?: () => void
   /** Observe a retryable carrier loss before reconnection. */
   readonly carrierFailed?: (error: RemoteStreamCarrierFailure) => void
   /** Publish a terminal business or protocol failure. */
@@ -91,7 +119,10 @@ export function createWorkspaceStateStream(
   return new RemoteSnapshotStream<WorkspaceBaselineFrame, WorkspaceFollowIncrement>(stream, {
     name: 'Workspace state stream',
     isSnapshot: (frame): frame is WorkspaceBaselineFrame => frame.type === 'baseline',
-    replace: (frame) => { options.accept.replaceBaseline(frame.value) },
+    replace: (frame) => {
+      options.onBaseline?.()
+      options.accept.replaceBaseline(frame.value)
+    },
     update: (frame) => { acceptIncrement(options.accept, frame) },
     failed: options.failed,
   })

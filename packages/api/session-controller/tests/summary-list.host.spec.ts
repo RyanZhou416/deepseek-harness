@@ -25,7 +25,10 @@ import {
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import { createSessionTestRemote } from './test-remote.ts'
 
-const SUMMARY_EXCLUDED_KEYS = ['turnOutline', 'sessionStats', 'todos', 'imageLimits', 'contextPressure', 'contextBreakdown'] as const
+const SUMMARY_EXCLUDED_KEYS = [
+  'turnOutline', 'sessionStats', 'todos', 'imageLimits', 'contextPressure', 'contextBreakdown',
+  'conversationContinuation',
+] as const
 
 const ownedContexts = new Set<Context>()
 afterEach(async () => {

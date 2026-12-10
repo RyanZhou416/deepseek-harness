@@ -24,6 +24,7 @@ import {
 import { SessionCommandController, hasPromptContent } from './commands.ts'
 import { resolveSessionResource } from './session-resource.ts'
 import { SessionControlController } from './control.ts'
+import { SessionActiveWorkTracker } from './active-work.ts'
 import { HistoryController } from './history/controller.ts'
 import { SESSION_WINDOW_FIRST_EVENTS } from './history.ts'
 import { StateController } from './state/controller.ts'
@@ -186,6 +187,7 @@ export class SessionController extends TypertRemoteService {
   private agents!: ApiSessionAgentController
   private commands!: SessionCommandController
   private controlState!: SessionControlController
+  private activeWork!: SessionActiveWorkTracker
   private listState!: ApiSessionList
   private readonly openPath: (path: string, signal: AbortSignal) => Promise<void>
   private readonly fileApplications: typeof nativeFileApplications
@@ -239,7 +241,8 @@ export class SessionController extends TypertRemoteService {
       if ('error' in result) throw result.error
       return result.agent
     }), 'session-controller: file-upload Agent resolver')
-    this.controlState = new SessionControlController(ctx, this.listProjectionExcludeKeys)
+    this.activeWork = new SessionActiveWorkTracker(ctx)
+    this.controlState = new SessionControlController(ctx, this.listProjectionExcludeKeys, this.activeWork)
     // Registered before history so reverse-order teardown closes every
     // follower before waiting for already-admitted promotions.
     ctx.effect(() => async () => {
@@ -261,7 +264,13 @@ export class SessionController extends TypertRemoteService {
       values => ctx.sessionProjections.hintValues(values),
       (sessionId, signal) => { this.activateInBackground(sessionId, signal) },
     )
-    this.listState = new ApiSessionList(ctx, this.listWorkSliceMs, this.listProjectionExcludeKeys, this.listCacheReadConcurrency)
+    this.listState = new ApiSessionList(
+      ctx,
+      this.listWorkSliceMs,
+      this.listProjectionExcludeKeys,
+      this.listCacheReadConcurrency,
+      this.activeWork,
+    )
     await this.commands.initialize()
     ctx.fiber.assertActive()
     await this.listState.initialize()
@@ -741,10 +750,23 @@ export class SessionController extends TypertRemoteService {
         case 'baseline': {
           const projections = Object.fromEntries(Object.entries(frame.value.projections)
             .filter(([sessionId]) => this.ctx.remoteAccess.allows({ kind: 'session', id: sessionId as SessionId })))
-          yield { type: 'baseline', value: { ...frame.value, projections } }
+          const activeWork = frame.value.activeWork === undefined
+            ? undefined
+            : Object.fromEntries(Object.entries(frame.value.activeWork)
+              .filter(([sessionId]) => this.ctx.remoteAccess.allows({ kind: 'session', id: sessionId as SessionId })))
+          yield {
+            type: 'baseline',
+            value: {
+              projections,
+              ...(activeWork !== undefined && Object.keys(activeWork).length > 0 ? { activeWork } : {}),
+            },
+          }
           break
         }
         case 'projection':
+          if (this.ctx.remoteAccess.allows({ kind: 'session', id: frame.sessionId })) yield frame
+          break
+        case 'active-work':
           if (this.ctx.remoteAccess.allows({ kind: 'session', id: frame.sessionId })) yield frame
           break
         /* v8 ignore next -- closed control-frame union. */

@@ -24,6 +24,10 @@ export interface SessionListEntry {
   title?: string
   updatedAt: number
   running: boolean
+  /** Host-authoritative count of running subagent descendants (local at any depth + external workers). */
+  runningSubagents?: number
+  /** Host-authoritative count of running or stopping background jobs owned by this Session or its descendants. */
+  runningJobs?: number
   /**
    * New Session presentation and reuse eligibility, reconciled with
    * `sessionListMetadata`; lists hide blank sessions (filtering stays with the consumer).

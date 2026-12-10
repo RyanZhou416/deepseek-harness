@@ -179,6 +179,12 @@ export class DocumentStyles {
     }
     const owned = new Set<Node>(elements)
     const ordered = [...this.container.childNodes].filter((node): node is HTMLStyleElement => owned.has(node))
+    if (ordered.length === 0 && elements.length > 0) {
+      const fragment = this.container.ownerDocument.createDocumentFragment()
+      for (const element of elements) fragment.appendChild(element)
+      this.container.insertBefore(fragment, null)
+      return
+    }
     for (const [index, element] of elements.entries()) {
       if (ordered[index] === element) continue
       const anchor = ordered[index] ?? ordered.at(-1)?.nextSibling ?? null

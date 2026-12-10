@@ -430,3 +430,15 @@ it('rejects a name for a caller-delivered external run that never enters the cat
   backend.cleanup.resolve(undefined)
   await unnamed.dispose()
 })
+
+it('counts active external runs by ancestor while live and removes them after disposal', async () => {
+  const backend = execution()
+  const fixture = await setup(async () => backend.run)
+  expect(fixture.ctx.subagents.runningExternalByAncestor().size).toBe(0)
+  const activation = await fixture.start('parent', 'worker')
+  expect(fixture.ctx.subagents.runningExternalByAncestor().get(fixture.parent.id)).toBe(1)
+  backend.result.resolve(completed)
+  backend.cleanup.resolve(undefined)
+  await activation.dispose()
+  expect(fixture.ctx.subagents.runningExternalByAncestor().size).toBe(0)
+})

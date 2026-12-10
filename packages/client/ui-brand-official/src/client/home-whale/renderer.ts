@@ -44,6 +44,7 @@ export function attachPixelWhale(canvas: HTMLCanvasElement, options: WhaleArtwor
   let frame = 0
   let layoutFrame = 0
   let last = -Infinity
+  let sized = false
   let width = 0
   let height = 0
   let sceneWidth = 0
@@ -128,6 +129,7 @@ export function attachPixelWhale(canvas: HTMLCanvasElement, options: WhaleArtwor
   }
 
   function resize(): void {
+    sized = true
     width = canvas.clientWidth
     height = canvas.clientHeight
     const dpr = Math.min(devicePixelRatio, 2)
@@ -145,7 +147,7 @@ export function attachPixelWhale(canvas: HTMLCanvasElement, options: WhaleArtwor
 
   // Layout redraws all code lettering, so bursts of size or theme changes collapse into one frame.
   function scheduleResize(): void {
-    if (disposed || layoutFrame !== 0) return
+    if (disposed || layoutFrame !== 0 || !sized) return
     layoutFrame = requestAnimationFrame(() => {
       layoutFrame = 0
       resize()
@@ -190,7 +192,9 @@ export function attachPixelWhale(canvas: HTMLCanvasElement, options: WhaleArtwor
   image.onerror = () => { fail(new Error('Home whale atlas could not be decoded')) }
 
   function play(): void {
-    if (failed || !moving() || !drawable() || started !== undefined) return
+    if (disposed || failed || !moving() || started !== undefined) return
+    if (!sized || width === 0 || height === 0) resize()
+    if (!drawable()) return
     if (pixels !== undefined) { begin(); return }
     if (loading) return
     loading = true
@@ -206,7 +210,6 @@ export function attachPixelWhale(canvas: HTMLCanvasElement, options: WhaleArtwor
   visibilityObserver.observe(canvas)
   document.addEventListener('visibilitychange', resume)
   media.addEventListener('change', resume)
-  resize()
   const dispose = (): void => {
     disposed = true
     stop()

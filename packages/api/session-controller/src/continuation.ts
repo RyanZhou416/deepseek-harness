@@ -54,5 +54,6 @@ export const continuationProjectionDefinition = {
   wire: {
     viewSchema: endingSchema,
     view: (state: ContinuationState) => state.ending,
+    summary: false,
   },
 } satisfies ProjectionDefinition<'conversationContinuation', ContinuationState>

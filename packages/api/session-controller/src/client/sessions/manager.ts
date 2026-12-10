@@ -6,6 +6,7 @@ import type { SessionProjectionMap, SessionProjectionViewValues } from '@deepsee
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { shallowEqual } from '@deepseek-ai/dsh-client-store'
 import type {
+  SessionActiveWork,
   SessionControlBaseline,
   SessionControlFrame,
   SessionEditLastMessageRequest,
@@ -129,6 +130,7 @@ interface ListEntryCache {
   readonly values: Readonly<Partial<SessionProjectionMap>> | undefined
   readonly blank: boolean
   readonly fallbackTitle: string | undefined
+  readonly activeWork: SessionActiveWork | undefined
   readonly entry: SessionListEntry
 }
 
@@ -159,6 +161,9 @@ export class SessionManager {
    *  is instantiated (list rows read the 'title' key), and an instantiated Session adopts the
    *  same store so history-baseline seeding and frames converge on one row set. */
   private readonly projectionStores = new Map<SessionId, ProjectionValueStore>()
+  /** Host-authoritative active background work counts (subagents + jobs), replaced on control baseline and updated live. */
+  private readonly activeWork = new Map<SessionId, SessionActiveWork>()
+  private hasActiveWorkBaseline = false
   private summaries: SessionSummary[] = []
   private listState: 'idle' | 'loading' | 'error' = 'idle'
   /** Arrival phase; the pending → ready edge fires on the first successful pull (see SessionListPhase). */
@@ -909,6 +914,16 @@ export class SessionManager {
       this.replaceControlBaseline(frame.value)
       return
     }
+    if (frame.type === 'active-work') {
+      const prev = this.activeWork.get(frame.sessionId)
+      if (prev !== undefined && prev.runningSubagents === frame.runningSubagents && prev.runningJobs === frame.runningJobs) return
+      this.activeWork.set(frame.sessionId, {
+        runningSubagents: frame.runningSubagents,
+        runningJobs: frame.runningJobs,
+      })
+      this.notifier.markFrameDirty()
+      return
+    }
     // Each live control frame is its own task, so microtask batching would rebuild the whole list once per frame received.
     const store = this.projectionStore(frame.sessionId)
     const seq = SessionSeq(frame.seq)
@@ -920,6 +935,9 @@ export class SessionManager {
   private replaceControlBaseline(baseline: SessionControlBaseline): void {
     const previousSize = this.projectionStores.size
     let changed = false
+    const nextWork = baseline.activeWork ?? {}
+    if (this.replaceActiveWorkBaseline(nextWork)) changed = true
+    this.hasActiveWorkBaseline = true
     for (const [sessionId, block] of Object.entries(baseline.projections)) {
       if (this.titlePresentationFallbacks.delete(sessionId as SessionId)) changed = true
       const store = this.projectionStore(sessionId as SessionId)
@@ -930,6 +948,24 @@ export class SessionManager {
       if (store.applySummary({ ...block, asOfSeq })) changed = true
     }
     if (changed || this.projectionStores.size !== previousSize) this.notifier.markDirty()
+  }
+
+  private replaceActiveWorkBaseline(nextWork: Readonly<Record<SessionId, SessionActiveWork>>): boolean {
+    const nextEntries = Object.entries(nextWork) as [SessionId, SessionActiveWork][]
+    let changed = nextEntries.length !== this.activeWork.size
+    if (!changed) {
+      for (const [id, work] of nextEntries) {
+        const prev = this.activeWork.get(id)
+        if (prev === undefined || prev.runningSubagents !== work.runningSubagents || prev.runningJobs !== work.runningJobs) {
+          changed = true
+          break
+        }
+      }
+    }
+    if (!changed) return false
+    this.activeWork.clear()
+    for (const [id, work] of nextEntries) this.activeWork.set(id, work)
+    return true
   }
 
   /**
@@ -1035,6 +1071,8 @@ export class SessionManager {
     const requested = [...this.projectionLoads.keys()]
     this.captureTitlePresentationFallbacks()
     for (const store of this.projectionStores.values()) store.clear()
+    this.activeWork.clear()
+    this.hasActiveWorkBaseline = false
     this.listMutations = null
     this.listInflight = null
     void this.refreshList()
@@ -1047,6 +1085,15 @@ export class SessionManager {
     this.projectionInflight.clear()
     this.projectionLoads.clear()
     for (const parentSessionId of parents) void this.refreshProjections(parentSessionId)
+    // Follow streams whose carrier retry budget exhausted during downtime settled in
+    // `openState === 'error'`; reopen them automatically once the Host reconnects.
+    for (const session of this.sessions.values()) {
+      if (session.getSnapshot().openState === 'error') {
+        void session.open().catch((error: unknown) => {
+          console.error('[session-controller] reconnect reopen failed:', error)
+        })
+      }
+    }
   }
 
   /** Retain current titles as display text while the replacement generation is unresolved. */
@@ -1070,9 +1117,11 @@ export class SessionManager {
       const projectionValues = this.projectionStores.get(summary.sessionId)?.values()
       const blank = this.effectiveBlank(summary)
       const fallbackTitle = this.titlePresentationFallbacks.get(summary.sessionId)
+      const work = this.activeWork.get(summary.sessionId)
       const cached = this.entryCache.get(summary.sessionId)
       if (cached?.summary === summary && cached.values === projectionValues
-        && cached.blank === blank && cached.fallbackTitle === fallbackTitle && cached.entry.depth === depth) {
+        && cached.blank === blank && cached.fallbackTitle === fallbackTitle
+        && cached.activeWork === work && cached.entry.depth === depth) {
         return cached.entry
       }
       const projectedTitle = projectionValues?.title
@@ -1081,23 +1130,36 @@ export class SessionManager {
         : fallbackTitle
       const metadata = projectionValues?.sessionListMetadata
       const { agentAvailable: _agentAvailable, ...row } = summary
+      const runningSubagents = work !== undefined
+        ? work.runningSubagents
+        : this.hasActiveWorkBaseline
+          ? 0
+          : summary.runningSubagents
+      const runningJobs = work !== undefined
+        ? work.runningJobs
+        : this.hasActiveWorkBaseline
+          ? 0
+          : summary.runningJobs
       const next: SessionListEntry = {
         ...row,
         depth,
         // Cached list hints can precede a history opening or control update.
         blank: blank && metadata?.blank !== false,
         updatedAt: Math.max(summary.updatedAt, metadata?.lastPromptAt ?? 0),
+        ...(runningSubagents === undefined ? {} : { runningSubagents }),
+        ...(runningJobs === undefined ? {} : { runningJobs }),
         ...(typeof title === 'string' && title !== '' ? { title } : {}),
         ...(projectionValues === undefined ? {} : { projectionValues }),
       }
       const prev = cached?.entry
       const entry = prev !== undefined && prev.updatedAt === next.updatedAt && prev.running === next.running
+        && prev.runningSubagents === next.runningSubagents && prev.runningJobs === next.runningJobs
         && prev.blank === next.blank && prev.parentSessionId === next.parentSessionId && prev.cwd === next.cwd
         && prev.origin === next.origin && prev.title === next.title && prev.depth === next.depth
         && prev.formatStatus === next.formatStatus
         && prev.projectionValues === next.projectionValues
         ? prev : next
-      this.entryCache.set(summary.sessionId, { summary, values: projectionValues, blank, fallbackTitle, entry })
+      this.entryCache.set(summary.sessionId, { summary, values: projectionValues, blank, fallbackTitle, activeWork: work, entry })
       return entry
     })
     const itemIds = new Set(items.map(entry => entry.sessionId))

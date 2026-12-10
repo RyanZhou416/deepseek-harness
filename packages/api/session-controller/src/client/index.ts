@@ -136,25 +136,51 @@ export function apply(ctx: Context): void {
 
   let recoveringControl = false
   let controlFailed = false
+  let restartTimer: ReturnType<typeof setTimeout> | undefined
+  let restartDelay = 1_000
+  const clearRestart = (): void => {
+    if (restartTimer !== undefined) {
+      clearTimeout(restartTimer)
+      restartTimer = undefined
+    }
+  }
   const createControl = (): SessionControlStream => createSessionControlStream(remotes, {
     accept: (frame) => {
       sessions.handleControlFrame(frame)
-      if (frame.type === 'baseline') recoveringControl = false
+      if (frame.type === 'baseline') {
+        recoveringControl = false
+        restartDelay = 1_000
+      }
     },
     carrierFailed: () => { recoveringControl = true },
     failed: (error) => {
       recoveringControl = false
       controlFailed = true
       console.error('[session-controller] control stream failed:', error)
+      const delay = restartDelay
+      restartDelay = Math.min(restartDelay * 2, 30_000)
+      clearRestart()
+      restartTimer = setTimeout(() => {
+        restartTimer = undefined
+        const previous = control
+        control = createControl()
+        controlFailed = false
+        void previous.dispose()
+        control.start()
+      }, delay)
     },
   })
   let control = createControl()
   const connected = (): void => {
     if (connection.generation.getSnapshot() === undefined) return
+    clearRestart()
+    restartDelay = 1_000
     // A terminal consumer has already closed its iterator; a new Host gets a fresh reader.
     if (controlFailed) {
+      const previous = control
       control = createControl()
       controlFailed = false
+      void previous.dispose()
     }
     // A ready control baseline may arrive before Cordis delivers connection/reset.
     sessions.handleConnected()
@@ -171,5 +197,8 @@ export function apply(ctx: Context): void {
       return typertOwnedValue(reference.binding.ctx, () => { reference.release() })
     },
   })
-  ctx.effect(() => async () => { await control.dispose() }, 'session-controller.client.control')
+  ctx.effect(() => async () => {
+    clearRestart()
+    await control.dispose()
+  }, 'session-controller.client.control')
 }

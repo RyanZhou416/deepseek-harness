@@ -307,4 +307,23 @@ describe('JobController', () => {
     abort.abort()
     expect(await next(iterator)).toBeUndefined()
   })
+
+  it('flushes terminal settled status immediately without waiting for flushMs', async () => {
+    const ctx = await harness()
+    const job = startJob(ctx, { label: 'fast-settle' })
+    const abort = new AbortController()
+    const iterator = observeJobOutput(
+      ctx.jobs,
+      { jobId: job.id },
+      { flushMs: 5_000, maxFrameBytes: 1024 },
+      abort.signal,
+    )[Symbol.asyncIterator]()
+    expect((await iterator.next()).value).toMatchObject({ type: 'opened' })
+
+    const started = Date.now()
+    const pending = iterator.next()
+    await job.settle({ status: 'killed', detail: 'cancelled by the user' })
+    expect((await pending).value).toMatchObject({ type: 'status', job: { status: 'killed' } })
+    expect(Date.now() - started).toBeLessThan(500)
+  })
 })

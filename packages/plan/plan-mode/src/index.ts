@@ -165,6 +165,7 @@ export const planProjectionDefinition = {
       const wanted = state.running?.wanted ?? state.wanted
       return { active: state.active, pending: wanted !== null && wanted !== state.active }
     },
+    summary: false,
   },
 } satisfies ProjectionDefinition<'plan', PlanUnitState>
 

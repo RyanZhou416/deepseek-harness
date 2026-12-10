@@ -155,9 +155,11 @@ export class ProjectionListener implements Disposable {
           // Every projection definition validates its value before change
           // publication; a paged unit carries its bounded window, as in every
           // other Client payload.
-          const changes = published.map(change => ({ key: change.key, val: ctx.sessionProjections.hintValue(change.key, change.val) }))
-          input.append({ type: 'projection', seq, changes: changes as SessionProjectionChange['changes'] })
+          const hinted = published.map(change => ({ key: change.key, val: ctx.sessionProjections.hintValue(change.key, change.val) }))
+          input.append({ type: 'projection', seq, changes: hinted as SessionProjectionChange['changes'] })
         })
+      }, {
+        filter: (session, key) => session.id === target && ctx.sessionProjections.liveKeys().has(key),
       })
       this.buffer?.own(() => { this[Symbol.dispose]() })
     } catch (error: unknown) {

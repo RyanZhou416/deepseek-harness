@@ -13,6 +13,10 @@ interface RosterEntry {
   stopped: boolean
   /** Disposes the live stream; undefined after the stream failed and before it reopens. */
   dispose: (() => Promise<void>) | undefined
+  /** Pending backoff timer scheduled after a terminal stream failure while watched. */
+  restartTimer: ReturnType<typeof setTimeout> | undefined
+  /** Next reconnect backoff delay in milliseconds. */
+  restartDelay: number
 }
 
 /**
@@ -45,7 +49,14 @@ export class TerminalRosters {
   watch(sessionId: SessionId, listener: TerminalRosterListener): () => void {
     let entry = this.entries.get(sessionId)
     if (entry === undefined || entry.stopped) {
-      entry = { listeners: new Set(), latest: undefined, stopped: false, dispose: undefined }
+      entry = {
+        listeners: new Set(),
+        latest: undefined,
+        stopped: false,
+        dispose: undefined,
+        restartTimer: undefined,
+        restartDelay: 1_000,
+      }
       this.entries.set(sessionId, entry)
     }
     if (entry.dispose === undefined) this.open(sessionId, entry)
@@ -83,6 +94,7 @@ export class TerminalRosters {
   }
 
   private open(sessionId: SessionId, entry: RosterEntry): void {
+    this.clearRestart(entry)
     const name = `terminal roster ${String(sessionId)}`
     const stream = this.gateway.$stream<WebTerminalInfo[]>({
       name,
@@ -97,6 +109,7 @@ export class TerminalRosters {
     void (async () => {
       try {
         for await (const item of stream) {
+          entry.restartDelay = 1_000
           entry.latest = item.value
           this.received(sessionId, item.value)
           for (const listener of [...entry.listeners]) this.notify(listener, item.value)
@@ -109,9 +122,22 @@ export class TerminalRosters {
         if (entry.dispose === dispose) {
           entry.dispose = undefined
           this.track(dispose())
+          const delay = entry.restartDelay
+          entry.restartDelay = Math.min(entry.restartDelay * 2, 30_000)
+          entry.restartTimer = setTimeout(() => {
+            entry.restartTimer = undefined
+            this.open(sessionId, entry)
+          }, delay)
         }
       }
     })()
+  }
+
+  private clearRestart(entry: RosterEntry): void {
+    if (entry.restartTimer !== undefined) {
+      clearTimeout(entry.restartTimer)
+      entry.restartTimer = undefined
+    }
   }
 
   private notify(listener: TerminalRosterListener, terminals: readonly WebTerminalInfo[]): void {
@@ -121,6 +147,7 @@ export class TerminalRosters {
   private stop(entry: RosterEntry): void {
     if (entry.stopped) return
     entry.stopped = true
+    this.clearRestart(entry)
     const dispose = entry.dispose
     entry.dispose = undefined
     if (dispose !== undefined) this.track(dispose())

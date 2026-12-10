@@ -154,7 +154,7 @@ const headerOf = (id: SessionId, createdAt = 0, cwd?: string): SessionHeader =>
 
 interface HarnessOptions {
   root?: string
-  config?: { writeEveryEvents: number; writeIntervalMs: number }
+  config?: { writeEveryEvents: number; writeIntervalMs: number; auditChunkSize?: number }
   stateVersion?: number
   /** Register no projection unit. */
   noUnits?: boolean
@@ -1278,6 +1278,273 @@ describe('SessionProjectionCache record budget', () => {
     Reflect.set(cache, 'requireTable', () => eager)
     expect(await cache.cachedSnapshotAsync(header)).toEqual(cache.cachedSnapshot(header))
   })
+
+  it('reuses compact listing hints across repeated key-filtered cachedSnapshotAsync reads and invalidates on writes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-projcache-hints-'))
+    roots.push(root)
+    const id1 = brandString<SessionId>('hint-1')
+    const id2 = brandString<SessionId>('hint-2')
+    const idBig = brandString<SessionId>('hint-big')
+    await seedRecord(root, id1, {
+      ...rowsFor(5, 'one'),
+      title: titleRow(3, 'First'),
+      sessionListMetadata: listMetadataRow(2),
+    })
+    await seedRecord(root, id2, {
+      ...rowsFor(4, 'two'),
+      title: titleRow(4, 'Second'),
+      sessionListMetadata: listMetadataRow(4),
+    })
+    await seedRecord(root, idBig, {
+      'cache-test/marks': { ver: 1, seq: SessionSeq(5), val: { marks: ['x'.repeat(20_000)] } },
+      title: titleRow(5, 'Big'),
+    })
+    // Budget of 1_440 -> listingHintBudgetBytes = 90 bytes: fits one hint entry, evicts on a second.
+    const { cache, table } = await budgetHarness(root, 1_440)
+    const peekSpy = vi.spyOn(table as { peek: (id: SessionId) => Promise<CheckpointRecord | undefined> }, 'peek')
+    const h1 = headerOf(id1)
+    const h2 = headerOf(id2)
+    const hBig = headerOf(idBig)
+
+    // First filtered read peeks once and populates compact hints without retaining full records in table.
+    const first = await cache.cachedSnapshotAsync(h1, ['title', 'cache-test/marks'], new Set(['title']))
+    expect(first?.values['cache-test/marks']).toEqual({ marks: ['one'] })
+    expect(peekSpy).toHaveBeenCalledTimes(1)
+    expect([...table.entries()]).toEqual([])
+
+    // Second identical filtered read hits compact listing hints with zero peek I/O.
+    const second = await cache.cachedSnapshotAsync(h1, ['title', 'cache-test/marks'], new Set(['title']))
+    expect(second).toEqual(first)
+    expect(peekSpy).toHaveBeenCalledTimes(1)
+
+    // Lifecycle mismatch on a cached hint returns undefined without re-reading disk.
+    expect(await cache.cachedSnapshotAsync({ ...h1, cwd: '/other' }, ['cache-test/marks'])).toBeUndefined()
+    expect(peekSpy).toHaveBeenCalledTimes(1)
+
+    // Requesting a key outside coveredKeys (including a key absent from the stored record) misses and peeks once.
+    const expanded = await cache.cachedSnapshotAsync(h1, ['cache-test/marks', 'sessionListMetadata', 'absentKey' as never])
+    expect(expanded?.values['cache-test/marks']).toEqual({ marks: ['one'] })
+    expect(peekSpy).toHaveBeenCalledTimes(2)
+
+    // Oversized requested row (>16KB) is not retained in compact hints; second read peeks again.
+    expect((await cache.cachedSnapshotAsync(hBig, ['cache-test/marks']))?.values['cache-test/marks']).toBeDefined()
+    const peeksBeforeRepeatBig = peekSpy.mock.calls.length
+    expect((await cache.cachedSnapshotAsync(hBig, ['cache-test/marks']))?.values['cache-test/marks']).toBeDefined()
+    expect(peekSpy.mock.calls.length).toBe(peeksBeforeRepeatBig + 1)
+
+    // Missing session returns undefined cleanly, including when a concurrent write advances writeGeneration mid-peek.
+    expect(await cache.cachedSnapshotAsync(headerOf(brandString<SessionId>('absent')), ['cache-test/marks'])).toBeUndefined()
+    const racedId = brandString<SessionId>('raced-absent')
+    const racedHeader = headerOf(racedId)
+    let resolvePeek!: (value: undefined) => void
+    peekSpy.mockImplementationOnce(() => new Promise<undefined>((resolve) => { resolvePeek = resolve }))
+    const racedRead = cache.cachedSnapshotAsync(racedHeader, ['cache-test/marks'])
+    await cache.write(Session.fromRestore(racedId, [], racedHeader, SessionLogOffset(0), 'shared-frozen'))
+    resolvePeek(undefined)
+    expect(await racedRead).toBeUndefined()
+
+    // Reading id2 under a tight listing-hint budget evicts id1's hint cleanly.
+    expect((await cache.cachedSnapshotAsync(h2, ['cache-test/marks']))?.values['cache-test/marks']).toEqual({ marks: ['two'] })
+    const peeksBeforeId1 = peekSpy.mock.calls.length
+    expect((await cache.cachedSnapshotAsync(h1, ['cache-test/marks']))?.values['cache-test/marks']).toEqual({ marks: ['one'] })
+    expect(peekSpy.mock.calls.length).toBe(peeksBeforeId1 + 1)
+
+    // A write invalidates the cached listing hint so the next read observes the new value.
+    const live = Session.fromRestore(id1, [], h1, SessionLogOffset(0), 'shared-frozen')
+    live.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'updated' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+    await cache.write(live)
+    const afterWrite = await cache.cachedSnapshotAsync(h1, ['cache-test/marks'])
+    expect(afterWrite?.values['cache-test/marks']).toEqual({ marks: [] })
+  })
+
+  it('persists compact viewed listing hints across restarts, narrows hintView units, and invalidates on version or write changes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-projcache-viewed-hints-'))
+    roots.push(root)
+    const id1 = brandString<SessionId>('vh-1')
+    const id2 = brandString<SessionId>('vh-2')
+    const idEmpty = brandString<SessionId>('vh-empty')
+    const idBig = brandString<SessionId>('vh-big')
+    await seedRecord(root, id1, {
+      ...rowsFor(5, 'one'),
+      title: titleRow(3, 'First'),
+      sessionListMetadata: listMetadataRow(2),
+    })
+    await seedRecord(root, id2, {
+      ...rowsFor(4, 'two'),
+      title: titleRow(4, 'Second'),
+      sessionListMetadata: listMetadataRow(4),
+    })
+    await seedRecord(root, idEmpty, {
+      $resume: { ver: 1, seq: SessionSeq(1), val: { marker: 'no-summary-keys' } },
+    })
+    await seedRecord(root, idBig, {
+      'cache-test/marks': { ver: 1, seq: SessionSeq(5), val: { marks: ['x'.repeat(40_000)] } },
+      title: titleRow(5, 'Big'),
+    })
+
+    // First instance: populate viewed hints and persist on dispose.
+    const first = await budgetHarness(root, 1024 * 1024)
+    const firstPeek = vi.spyOn(
+      first.table as { peek: (id: SessionId) => Promise<CheckpointRecord | undefined> },
+      'peek',
+    )
+    const h1 = headerOf(id1)
+    const h2 = headerOf(id2)
+    const hEmpty = headerOf(idEmpty)
+    const hBig = headerOf(idBig)
+    const keys = ['title', 'sessionListMetadata', 'cache-test/marks'] as const
+
+    expect(await first.cache.cachedSnapshotAsync(h1, keys, undefined, { hint: true })).toEqual({
+      asOfSeq: SessionSeq(2),
+      values: {
+        title: 'First',
+        sessionListMetadata: { blank: false, lastPromptAt: null },
+        'cache-test/marks': { marks: ['one'] },
+      },
+    })
+    expect(await first.cache.cachedSnapshotAsync(h2, keys, undefined, { hint: true })).toEqual({
+      asOfSeq: SessionSeq(4),
+      values: {
+        title: 'Second',
+        sessionListMetadata: { blank: false, lastPromptAt: null },
+        'cache-test/marks': { marks: ['two'] },
+      },
+    })
+    // Rowless checkpoint and oversized viewed hint both resolve accurately.
+    expect(await first.cache.cachedSnapshotAsync(hEmpty, keys, undefined, { hint: true })).toBeUndefined()
+    expect(await first.cache.cachedSnapshotAsync(hBig, keys, undefined, { hint: true })).toBeDefined()
+    // Missing record & lifecycle mismatch paths (both cold miss on hBig and warm hit on h1).
+    expect(await first.cache.cachedSnapshotAsync(headerOf(brandString<SessionId>('vh-missing')), keys, undefined, { hint: true }))
+      .toBeUndefined()
+    expect(await first.cache.cachedSnapshotAsync({ ...hBig, cwd: '/wrong' }, keys, undefined, { hint: true }))
+      .toBeUndefined()
+    expect(await first.cache.cachedSnapshotAsync({ ...h1, cwd: '/wrong' }, keys, undefined, { hint: true }))
+      .toBeUndefined()
+    // Repeated hinted reads hit memory without peeking disk again.
+    const peeksAfterPopulate = firstPeek.mock.calls.length
+    expect((await first.cache.cachedSnapshotAsync(h1, keys, undefined, { hint: true }))?.values.title).toBe('First')
+    expect(await first.cache.cachedSnapshotAsync(hEmpty, keys, undefined, { hint: true })).toBeUndefined()
+    expect(firstPeek.mock.calls.length).toBe(peeksAfterPopulate)
+    // Eager table fallback with hint:true and unfiltered hint:true (keys omitted).
+    expect((await first.cache.cachedSnapshotAsync(h1, undefined, undefined, { hint: true }))?.values.title).toBe('First')
+
+    // Dispose flushes the pending debounced hints write to `session_projcache_hints.json`.
+    await first.ctx.fiber.dispose()
+
+    // Second cold instance: loads persisted viewed hints at init and serves h1, h2, hEmpty with ZERO peeks!
+    const second = await budgetHarness(root, 1024 * 1024)
+    const secondPeek = vi.spyOn(
+      second.table as { peek: (id: SessionId) => Promise<CheckpointRecord | undefined> },
+      'peek',
+    )
+    expect((await second.cache.cachedSnapshotAsync(h1, keys, undefined, { hint: true }))?.values.title).toBe('First')
+    expect((await second.cache.cachedSnapshotAsync(h2, keys, undefined, { hint: true }))?.values.title).toBe('Second')
+    expect(await second.cache.cachedSnapshotAsync(hEmpty, keys, undefined, { hint: true })).toBeUndefined()
+    // Lifecycle mismatch on a persisted viewed hint returns undefined without peeking disk.
+    expect(await second.cache.cachedSnapshotAsync({ ...h1, cwd: '/wrong' }, keys, undefined, { hint: true })).toBeUndefined()
+    expect(secondPeek).toHaveBeenCalledTimes(0)
+
+    // Requesting an uncovered key misses and re-reads from disk once.
+    expect((await second.cache.cachedSnapshotAsync(h1, [...keys, 'unregisteredKey' as never], undefined, { hint: true }))?.values.title)
+      .toBe('First')
+    expect(secondPeek).toHaveBeenCalledTimes(1)
+
+    // Write invalidation removes id1 from viewedHints so next read observes fresh data.
+    const live = Session.fromRestore(id1, [], h1, SessionLogOffset(0), 'shared-frozen')
+    live.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'fresh' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+    await second.cache.write(live)
+    expect((await second.cache.cachedSnapshotAsync(h1, keys, undefined, { hint: true }))?.values['cache-test/marks'])
+      .toEqual({ marks: [] })
+
+    // Re-open with a tight budget (~468 bytes: fits 1 entry, evicts 1st when 2nd is seeded or inserted).
+    await second.ctx.fiber.dispose()
+    const tight = await budgetHarness(root, 7_500)
+    expect((await tight.cache.cachedSnapshotAsync(h2, keys, undefined, { hint: true }))?.values.title).toBe('Second')
+    expect((await tight.cache.cachedSnapshotAsync(h1, keys, undefined, { hint: true }))?.values.title).toBeNull()
+    // Raced write during peek (both missing and present record paths) skips stale hint updates.
+    const tightPeek = vi.spyOn(
+      tight.table as { peek: (id: SessionId) => Promise<CheckpointRecord | undefined> },
+      'peek',
+    )
+    const racedMissingId = brandString<SessionId>('vh-raced-miss')
+    const racedMissingHeader = headerOf(racedMissingId)
+    let resolveMiss!: (value: undefined) => void
+    tightPeek.mockImplementationOnce(() => new Promise<undefined>((resolve) => { resolveMiss = resolve }))
+    const racedMissRead = tight.cache.cachedSnapshotAsync(racedMissingHeader, ['title'], undefined, { hint: true })
+    await tight.cache.write(Session.fromRestore(racedMissingId, [], racedMissingHeader, SessionLogOffset(0), 'shared-frozen'))
+    resolveMiss(undefined)
+    expect(await racedMissRead).toBeUndefined()
+
+    const racedHitId = brandString<SessionId>('vh-raced-hit')
+    const racedHitHeader = headerOf(racedHitId)
+    let resolveHit!: (value: CheckpointRecord) => void
+    tightPeek.mockImplementationOnce(() => new Promise<CheckpointRecord>((resolve) => { resolveHit = resolve }))
+    const racedHitRead = tight.cache.cachedSnapshotAsync(racedHitHeader, ['title'], undefined, { hint: true })
+    await tight.cache.write(Session.fromRestore(racedHitId, [], racedHitHeader, SessionLogOffset(0), 'shared-frozen'))
+    resolveHit({
+      identity: {
+        formatVersion: 4,
+        createdAt: racedHitHeader.createdAt,
+        cwd: racedHitHeader.cwd,
+        isSeeded: false,
+        inheritedEventCount: SessionLogOffset(0),
+      },
+      rows: { title: titleRow(1, 'Stale') },
+    })
+    expect((await racedHitRead)?.values.title).toBe('Stale')
+
+    // Eager table (no peek) + hint:true fallback.
+    const requireTable = Reflect.get(tight.cache, 'requireTable') as () => { get(id: SessionId): unknown }
+    const eager = { get: (id: SessionId) => requireTable.call(tight.cache).get(id) }
+    Reflect.set(tight.cache, 'requireTable', () => eager)
+    expect((await tight.cache.cachedSnapshotAsync(hBig, keys, undefined, { hint: true }))?.values.title).toBe('Big')
+
+    // Opening with a tiny budget skips persisted hint entries larger than the budget during seeding.
+    await tight.ctx.fiber.dispose()
+    const tiny = await budgetHarness(root, 1_000)
+    expect((await tiny.cache.cachedSnapshotAsync(h2, keys, undefined, { hint: true }))?.values.title).toBe('Second')
+    await tiny.ctx.fiber.dispose()
+
+    // Corrupt persisted hints file fails soft: cache still works in-memory and disposes cleanly without hintsDomain.
+    await writeFile(join(root, 'session_projcache_hints.json'), '{not-valid-json')
+    const fallback = await budgetHarness(root, 1024 * 1024)
+    expect(fallback.warn).toHaveBeenCalledWith(expect.stringContaining('listing-hints index unavailable'))
+    expect((await fallback.cache.cachedSnapshotAsync(h2, keys, undefined, { hint: true }))?.values.title).toBe('Second')
+    await fallback.ctx.fiber.dispose()
+  })
+
+  it('invalidates viewed hints when a projection unit changes stateVersion and flushes via timer', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-projcache-vh-ver-'))
+    roots.push(root)
+    const id = brandString<SessionId>('vh-ver')
+    await seedRecord(root, id, { title: titleRow(2, 'Versioned') })
+
+    const { ctx, cache, table } = await budgetHarness(root, 1024 * 1024)
+    const peekSpy = vi.spyOn(table as { peek: (id: SessionId) => Promise<CheckpointRecord | undefined> }, 'peek')
+    const h = headerOf(id)
+    expect((await cache.cachedSnapshotAsync(h, ['title'], undefined, { hint: true }))?.values.title).toBe('Versioned')
+    expect(peekSpy).toHaveBeenCalledTimes(1)
+
+    // Register a new unit under an extra key after caching an entry that saw it as unregistered (-1) -> version mismatch misses.
+    const extraKey = 'cache-test/marks3' as const
+    expect((await cache.cachedSnapshotAsync(h, ['title', extraKey], undefined, { hint: true }))?.values.title).toBe('Versioned')
+    // Second read while extraKey is still unregistered hits viewedHints with liveVersion = -1.
+    expect((await cache.cachedSnapshotAsync(h, ['title', extraKey], undefined, { hint: true }))?.values.title).toBe('Versioned')
+    expect(peekSpy).toHaveBeenCalledTimes(2)
+    await ctx.sessionProjections.register({
+      key: extraKey,
+      stateSchema: z.object({ marks: z.array(z.string()) }),
+      init: () => ({ marks: [] }),
+      apply: (state: { marks: string[] }) => state,
+      wire: { viewSchema: z.object({ marks: z.array(z.string()) }), view: (state: { marks: string[] }) => state },
+      stateVersion: 2,
+    })
+    expect((await cache.cachedSnapshotAsync(h, ['title', extraKey], undefined, { hint: true }))?.values.title).toBe('Versioned')
+    expect(peekSpy).toHaveBeenCalledTimes(3)
+
+    // Wait for debounced flush timer (>1000ms) so the timer callback path runs cleanly.
+    await new Promise<void>((resolve) => { setTimeout(resolve, 1_150) })
+  })
   it('releases records beyond the resident budget and serves them again from the medium', async () => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-projcache-'))
     roots.push(root)
@@ -1709,5 +1976,32 @@ describe('resume-row audit', () => {
     expect(afterShort?.['$resume']).toBeUndefined()
     expect(afterShort?.['$ext:testExt']).toBeUndefined()
     expect(ctx.sessionProjectionCache.windowResume(session.id)).toBeUndefined()
+  })
+
+  it('audits large unverified ranges asynchronously across multiple chunks and omits mismatched cuts', async () => {
+    const { ctx, root } = await harness({ config: { writeEveryEvents: 100, writeIntervalMs: 60_000, auditChunkSize: 2 } })
+    const session = Session.create(brandString<SessionId>('chunked-audit'))
+    session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'one' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'two' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+    session.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'three' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+    await ctx.sessionProjectionCache.write(session)
+    expect((await storedRows(root, session.id))?.['$resume']).toBeDefined()
+
+    // Mismatched resume cuts omit $resume and report once.
+    const healthy = session.resumeState()
+    const badThrough = vi.spyOn(session, 'resumeState').mockReturnValueOnce({ ...healthy, throughSeq: SessionSeq(0) })
+    await ctx.sessionProjectionCache.write(session)
+    badThrough.mockRestore()
+    expect((await storedRows(root, session.id))?.['$resume']).toBeUndefined()
+
+    const badSurface = vi.spyOn(session, 'resumeState').mockReturnValueOnce({
+      ...healthy,
+      surface: { ...healthy.surface, throughSeq: SessionSeq(0) },
+    })
+    await ctx.sessionProjectionCache.write(session)
+    badSurface.mockRestore()
+    expect((await storedRows(root, session.id))?.['$resume']).toBeUndefined()
   })
 })

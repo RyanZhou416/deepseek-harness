@@ -484,4 +484,32 @@ describe('Windows parent runner contract', () => {
     result.owner.terminateForHostExit()
     expect(child.killed).toEqual(['SIGKILL'])
   })
+
+  it('caps inherited-pipe drain after explicit termination instead of waiting full graceMs', async () => {
+    const longGrace = { ...spec, graceMs: 5_000 }
+    // Case 1: terminate() called before direct exit while stdout/stderr stay open.
+    const first = launch(new FakeChild(), longGrace)
+    const handle1 = bindManagedProcess(longGrace, first.result)
+    const started1 = Date.now()
+    handle1.terminate()
+    first.child.emit('message', { type: 'target-exit', exitCode: 1 })
+    await expect(handle1.done).resolves.toEqual({ exitCode: 1, signal: null })
+    expect(Date.now() - started1).toBeLessThan(1_000)
+    first.child.connected = false
+    first.child.exit(0, null)
+    await handle1.waitForExit()
+
+    // Case 2: direct exit lands first with inherited pipes open, then terminate() shortens the pending drain.
+    const second = launch(new FakeChild(), longGrace)
+    const handle2 = bindManagedProcess(longGrace, second.result)
+    second.child.emit('message', { type: 'target-exit', exitCode: 0 })
+    await Promise.resolve()
+    const started2 = Date.now()
+    handle2.terminate()
+    await expect(handle2.done).resolves.toEqual({ exitCode: 0, signal: null })
+    expect(Date.now() - started2).toBeLessThan(1_000)
+    second.child.connected = false
+    second.child.exit(0, null)
+    await handle2.waitForExit()
+  })
 })

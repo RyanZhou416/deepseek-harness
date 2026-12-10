@@ -2368,3 +2368,28 @@ describe('paged projection keys', () => {
     expect(remote.session.projectionPage).toHaveBeenCalledTimes(3)
   })
 })
+
+describe('activeWork control frames and baseline', () => {
+  it('applies baseline.activeWork, updates live active-work frames, and resets on reconnect', ({ mock, remote }) => {
+    const manager = makeManager(mock, remote)
+    manager.handleSessionAdded({ ...summary(S1), runningSubagents: 1, runningJobs: 0 })
+    expect(manager.getListSnapshot().items[0]).toMatchObject({ runningSubagents: 1, runningJobs: 0 })
+
+    manager.handleControlFrame({
+      type: 'baseline',
+      value: {
+        projections: {},
+        activeWork: { [S1]: { runningSubagents: 2, runningJobs: 3 } },
+      },
+    })
+    expect(manager.getListSnapshot().items[0]).toMatchObject({ runningSubagents: 2, runningJobs: 3 })
+
+    manager.handleControlFrame({ type: 'active-work', sessionId: S1, runningSubagents: 0, runningJobs: 1 })
+    expect(manager.getListSnapshot().items[0]).toMatchObject({ runningSubagents: 0, runningJobs: 1 })
+
+    // Reconnect clears live active-work until the next baseline arrives; an empty baseline zeros counts.
+    manager.handleConnected()
+    manager.handleControlFrame({ type: 'baseline', value: { projections: {} } })
+    expect(manager.getListSnapshot().items[0]).toMatchObject({ runningSubagents: 0, runningJobs: 0 })
+  })
+})

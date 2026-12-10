@@ -1031,6 +1031,23 @@ export class SubagentManager {
     }
   }
 
+  /**
+   * Count active external (non-local-Agent) subagent runs grouped by every ancestor Session.
+   * Local in-process subagents report running state through `ctx.agents`; external providers
+   * (`dsh-sdk`, `acp`, `codex`) live only in `this.resident` and are surfaced here.
+   * @returns ancestor Session id to active external subagent count.
+   */
+  runningExternalByAncestor(): ReadonlyMap<SessionId, number> {
+    const counts = new Map<SessionId, number>()
+    for (const activation of this.resident.values()) {
+      if (activation.kind !== 'external' || activation.maintenance || activation.closing !== undefined) continue
+      for (const ancestorId of activation.ancestors) {
+        counts.set(ancestorId, (counts.get(ancestorId) ?? 0) + 1)
+      }
+    }
+    return counts
+  }
+
   /** Share one capacity pool across every instance in a subagent tree. */
   private rootPool(parent: Agent): ActivationPool {
     let pool = this.rootPools.get(parent)
