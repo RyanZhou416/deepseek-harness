@@ -570,7 +570,11 @@ function decodeIndexedFrames(
   try {
     for (const { frame, plaintext } of plains) {
       signal?.throwIfAborted()
-      if (plaintext.length === 0 || plaintext.at(-1) !== 0x0A) return undefined
+      if (plaintext.length === 0) {
+        if (frame.events !== 0) return undefined
+        continue
+      }
+      if (plaintext.at(-1) !== 0x0A) return undefined
       decoder ??= releasedV4SessionFormatCodec.createDecoder(headerValue, 'strict', {
         rowIndex: frame.firstRow,
         eventCount: frame.firstSeq,

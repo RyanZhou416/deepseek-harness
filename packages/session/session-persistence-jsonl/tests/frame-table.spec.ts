@@ -404,6 +404,28 @@ describe('JSONL frame table', () => {
     await tables.buildFromBytes(path, await readFirstHeaderLine(path), await readFile(path))
     await expect(stat(frameTablePath(path))).rejects.toThrow()
   })
+
+  it('builds and extends a frame table across zero-byte Zstandard frames', async () => {
+    const mounted = await mount(0)
+    const first = turnLog(20)
+    await store(mounted.persistence, 'zero-frame', first)
+    const path = logOf(mounted, 'zero-frame')
+    await rm(frameTablePath(path), { force: true })
+    await appendFile(path, await compressZstdFrame(''))
+    const middle = turnLog(10, first.length)
+    await appendRawFrame(path, middle)
+
+    const tables = new FrameTables()
+    await tables.buildFromBytes(path, await readFirstHeaderLine(path), await readFile(path))
+    expect(await stat(frameTablePath(path))).toBeDefined()
+
+    // Extend across another zero-byte frame and a trailing event frame.
+    await appendFile(path, await compressZstdFrame(''))
+    const tail = turnLog(10, first.length + middle.length)
+    await appendRawFrame(path, tail)
+    expect(await newest(mounted.persistence, 'zero-frame', 15)).toEqual([...middle, ...tail].slice(-15))
+    tables.dispose()
+  })
 })
 
 /** Byte offset of one table record. */

@@ -160,7 +160,7 @@ export class FrameTables {
     }]
     let firstRow = 0
     for (const [index, counts] of counted.entries()) {
-      if (counts.firstSeq !== firstRow) return
+      if (counts.rows > 0 && counts.firstSeq !== firstRow) return
       const range = scan.frames[index + 1] as ZstdFrameRange
       records.push({
         offset: range.start,
@@ -405,7 +405,7 @@ async function extendTable(
     }
     const appendedRows = recountsLast ? counted.slice(1) : counted
     const lastRows = counted[0]
-    if (recountsLast && (lastRows?.rows !== last.events || lastRows.firstSeq !== last.firstRow)) {
+    if (recountsLast && (lastRows?.rows !== last.events || (lastRows.rows > 0 && lastRows.firstSeq !== last.firstRow))) {
       await discard(generationPath)
       return 'declined'
     }
@@ -413,7 +413,7 @@ async function extendTable(
     let firstRow = last.firstRow + last.events
     for (const [index, counts] of appendedRows.entries()) {
       const range = scan.frames[index + 1] as ZstdFrameRange
-      if (counts.firstSeq !== firstRow) {
+      if (counts.rows > 0 && counts.firstSeq !== firstRow) {
         await discard(generationPath)
         return 'declined'
       }
@@ -436,11 +436,11 @@ async function extendTable(
 /** Rows of one frame and the seq of its first row. */
 interface FrameRows {
   readonly rows: number
-  readonly firstSeq: number
+  readonly firstSeq: number | undefined
 }
 
 /**
- * Count the rows of each frame; every frame must end on a record boundary and start with a row carrying a seq.
+ * Count the rows of each frame; every non-empty frame must end on a record boundary and start with a row carrying a seq.
  * @returns one entry per frame, or `undefined` when a frame is not a whole number of rows.
  */
 async function countRows(
@@ -453,7 +453,11 @@ async function countRows(
   try {
     let deadline = performance.now() + YIELD_INTERVAL_MS
     for (const plaintext of decoder.decode(bytes, frames)) {
-      if (plaintext.length === 0 || plaintext.at(-1) !== 0x0A) return undefined
+      if (plaintext.length === 0) {
+        counted.push({ rows: 0, firstSeq: undefined })
+        continue
+      }
+      if (plaintext.at(-1) !== 0x0A) return undefined
       const firstLine = plaintext.subarray(0, plaintext.indexOf(0x0A)).toString('utf8')
       const seq: unknown = (JSON.parse(firstLine) as { seq?: unknown }).seq
       if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) return undefined

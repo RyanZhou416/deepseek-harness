@@ -197,20 +197,44 @@ describe('JSONL window index build: synchronous multi-frame pass', () => {
     expect(await rebuildWindowIndex(path, 'zstd', headerValue, headerLine)).toBeDefined()
   })
 
-  it('refuses empty and non-record-aligned event frames', async () => {
+  it('indexes zero-byte Zstandard event frames and refuses non-record-aligned frames', async () => {
     const root = await tempRoot()
     const { headerLine, headerValue } = headerOf('build-frames')
     const events = turnLog(6)
 
-    const emptyFrame = await writeFixture(root, 'empty-frame', [`${headerLine}\n`, '', ...eventFrames(events, [3, 3])])
-    expect(await rebuildWindowIndex(emptyFrame.path, 'zstd', headerValue, headerLine)).toBeUndefined()
+    const emptyFrame = await writeFixture(root, 'empty-frame', [
+      `${headerLine}\n`,
+      ...eventFrames(events.slice(0, 3), [3]),
+      '',
+      ...eventFrames(events.slice(3), [3]),
+    ])
+    const index = await rebuildWindowIndex(emptyFrame.path, 'zstd', headerValue, headerLine)
+    expect(index?.frames.map(frame => ({ firstRow: frame.firstRow, events: frame.events }))).toStrictEqual([
+      { firstRow: 0, events: 0 },
+      { firstRow: 0, events: 3 },
+      { firstRow: 3, events: 0 },
+      { firstRow: 3, events: 3 },
+    ])
+    const { readJsonlIndexedWindow } = await import('../src/window.ts')
+    const spanning = await readJsonlIndexedWindow(emptyFrame.path, 'zstd', headerValue, headerLine, 6, 6)
+    expect(spanning?.events).toStrictEqual(events)
+
+    // A sidecar that claims rows on a zero-byte frame still fails closed on decode and rebuilds cleanly.
+    const forged = {
+      ...index!,
+      frames: index!.frames.map((frame, i) => {
+        if (i === 2) return { ...frame, events: 1 }
+        if (i === 3) return { ...frame, firstRow: 4, firstSeq: 4, events: 2 }
+        return frame
+      }),
+    }
+    await writeFile(windowIndexPath(emptyFrame.path), JSON.stringify(forged))
+    const repaired = await readJsonlIndexedWindow(emptyFrame.path, 'zstd', headerValue, headerLine, 6, 6)
+    expect(repaired?.events).toStrictEqual(events)
 
     const partial = await writeFixture(root, 'partial-record', [`${headerLine}\n`, eventLines(events.slice(0, 3))])
     expect(await rebuildWindowIndex(partial.path, 'zstd', headerValue, headerLine)).toBeUndefined()
-
-    for (const path of [emptyFrame.path, partial.path]) {
-      await expect(stat(windowIndexPath(path))).rejects.toMatchObject({ code: 'ENOENT' })
-    }
+    await expect(stat(windowIndexPath(partial.path))).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
   it('refuses a torn final frame', async () => {

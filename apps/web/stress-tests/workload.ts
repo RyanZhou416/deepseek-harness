@@ -34,7 +34,9 @@ import {
   LlmAdapter, LlmError, ToolCallId, createAssistantMessage, createSystemMessage, createToolResultMessage,
   createUserMessage, type GenerateOptions, type LlmResolvedModelInfo, type RequestMessage, type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
+import { checkSessionLog, SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
+import { Session } from '@deepseek-ai/dsh-session-store'
 import type {} from '@deepseek-ai/dsh-session-title'
 import { REPO_ROOT } from '../tests/support.ts'
 
@@ -478,7 +480,7 @@ export class WorkloadAdapter extends LlmAdapter {
  */
 export function longHistoryFixture(id: string, title: string, events: number): string {
   const random = mulberry32(positive('DSH_STRESS_SEED', 1) ^ events)
-  const session = Session.create(SessionId(id))
+  const session = Session.fromData(new ArraySessionData(checkSessionLog(SessionId(id), undefined, undefined, undefined, 'snapshot')), { mode: 'create' })
   const source = { provider: PROVIDER, model: ROOT_MODEL }
   let turn = 0
   let call = 0

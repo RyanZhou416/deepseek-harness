@@ -440,9 +440,21 @@ async function buildZstdIndex(
         })
         continue
       }
+      // A valid zero-byte Zstandard frame contributes no event rows but must
+      // stay in the frame list so segment offsets cover the full file.
+      if (plaintext.length === 0) {
+        frames.push({
+          offset: range.start,
+          length: range.end - range.start,
+          firstRow: rows,
+          firstSeq: rows,
+          events: 0,
+        })
+        continue
+      }
       // A complete frame that does not end on a record boundary is not a
       // window unit; the complete read owns that diagnosis and recovery.
-      if (plaintext.length === 0 || plaintext.at(-1) !== 0x0A) return undefined
+      if (plaintext.at(-1) !== 0x0A) return undefined
       let frameRows = 0
       let lineStart = 0
       // The trailing-newline check above makes every record newline-terminated.
