@@ -10,10 +10,10 @@
 
 import type { Message } from '@deepseek-ai/dsh-llm'
 import { KNOWN_SESSION_EVENT_TYPES } from './known-event-types.ts'
+import { SessionLogOffset } from './types.ts'
 import type {
   SessionEvent,
   SessionEventType,
-  SessionLogOffset,
   SessionSeq,
   SurfaceEvent,
   SurfaceOp,
@@ -565,6 +565,25 @@ export function validateSurfaceMetadata(event: SessionEvent): SurfaceOp | undefi
   }
   if (op !== undefined) assertSourceEventReferences(event, [])
   return op
+}
+
+import type { SessionResumeState } from './types.ts'
+
+/**
+ * Lowest sequence number a window restore must read from storage to cover every
+ * live surface node (excluding pre-window pinned system nodes) and the active
+ * tool-history declaration series.
+ * @param resume - persisted resume state validated from the projection cache.
+ * @returns the first sequence the window must contain.
+ */
+export function resumeWindowFloor(resume: SessionResumeState): SessionLogOffset {
+  const pinned = resume.pinnedEvents === undefined
+    ? undefined
+    : new Set(resume.pinnedEvents.map(event => event.seq))
+  const unpinnedNodes = pinned === undefined
+    ? resume.surface.nodes
+    : resume.surface.nodes.filter(seq => !pinned.has(seq))
+  return SessionLogOffset(Math.min(resume.throughSeq + 1, resume.toolSeriesSeq ?? 0, ...unpinnedNodes))
 }
 
 /**

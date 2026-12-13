@@ -74,8 +74,12 @@ async function bench(options: { readonly stored?: boolean } = {}) {
 
 describe('SessionController subagent catalog', () => {
   it('bounds every Client payload to the newest entries and serves older ones by page', async () => {
-    const { ctx, controller } = await bench()
-    const parent = ctx.sessions.create(PARENT, { meta: { createdAt: header.createdAt, cwd: '/workspace' } })
+    // The parent is created live below, so no stored generation may already hold its id.
+    const { ctx, controller } = await bench({ stored: false })
+    const parent = await createLiveSession(ctx, {
+      id: PARENT,
+      meta: { createdAt: header.createdAt, cwd: '/workspace' },
+    })
     const total = SUBAGENT_CATALOG_HINT_LIMIT + 8
     for (let index = 0; index < total; index++) {
       parent.append('subagent/catalog', {

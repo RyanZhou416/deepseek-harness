@@ -5,12 +5,16 @@
 
 import { HarnessError } from '@deepseek-ai/dsh-error'
 import { deepFreeze } from '@deepseek-ai/dsh-util-values'
-import { needsInheritedSeedMarker, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
-import type { CheckSessionLogResult, SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
+import {
+  adoptSessionEvent, isDeepEqualJson, needsInheritedSeedMarker, SessionLogOffset, SessionSeq,
+} from '@deepseek-ai/dsh-session'
+import type {
+  CheckSessionLogResult, SessionEvent, SessionHeader, SessionId, SessionPrefix, SessionResumeState,
+} from '@deepseek-ai/dsh-session'
 import { SESSION_DATA_READONLY, SESSION_DATA_SERVICE_UNAVAILABLE } from './data.ts'
 import type {
-  ReadonlySessionData, SessionData, SessionDataService, SessionForkOptions, SessionStateEntry, SessionStateKeySelection,
-  SessionStateSnapshot,
+  ReadonlySessionData, SessionData, SessionDataService, SessionDataWindow, SessionForkOptions, SessionStateEntry,
+  SessionStateKeySelection, SessionStateSnapshot, SessionStoredStateRows,
 } from './data.ts'
 
 /**
@@ -31,17 +35,30 @@ export class ReadonlyArraySessionData implements ReadonlySessionData {
   protected readonly events: SessionEvent[]
   /** Cached immutable full snapshot, reused until the next append. */
   protected eventsSnapshot: readonly SessionEvent[] | undefined
+  private base: SessionLogOffset
+  private loadPrefix: (() => SessionPrefix) | undefined
+  private pinnedEvents: ReadonlyMap<SessionSeq, SessionEvent<'system/message'>> | undefined
+  private readonly _windowResume: SessionResumeState | undefined
+  private readonly _windowCheckpointRows: SessionStoredStateRows | undefined
+  private readonly materializeListeners = new Set<(prefix: readonly SessionEvent[]) => void>()
   private view: ReadonlySessionData | undefined
 
   /**
    * @param log - log from `checkSessionLog`; the data takes ownership of `log.events`.
    * @param service - the `sessionData` service the data binds: the service that creates it.
    */
-  constructor(log: CheckSessionLogResult, service: SessionDataService) {
+  constructor(log: CheckSessionLogResult, service: SessionDataService, window?: SessionDataWindow) {
     this.header = log.header
     this.inheritedEventCount = log.inheritedEventCount
     this.events = log.events
     this.#service = service
+    this.base = window?.base ?? SessionLogOffset(0)
+    this.loadPrefix = window?.loadPrefix
+    this._windowResume = window?.resume
+    this._windowCheckpointRows = window?.checkpointRows
+    this.pinnedEvents = window?.resume.pinnedEvents === undefined
+      ? undefined
+      : new Map(window.resume.pinnedEvents.map(event => [event.seq, event]))
   }
 
   /**
@@ -54,11 +71,28 @@ export class ReadonlyArraySessionData implements ReadonlySessionData {
   }
 
   get seq(): SessionLogOffset {
-    return SessionLogOffset(this.events.length)
+    return SessionLogOffset(this.base + this.events.length)
   }
 
   get isEmpty(): boolean {
-    return this.events.length === 0
+    return this.base === 0 && this.events.length === 0
+  }
+
+  get firstResidentSeq(): SessionLogOffset {
+    return this.base
+  }
+
+  get windowResume(): SessionResumeState | undefined {
+    return this._windowResume
+  }
+
+  get windowCheckpointRows(): SessionStoredStateRows | undefined {
+    return this._windowCheckpointRows
+  }
+
+  onMaterializePrefix(listener: (prefix: readonly SessionEvent[]) => void): () => void {
+    this.materializeListeners.add(listener)
+    return () => { this.materializeListeners.delete(listener) }
   }
 
   /**
@@ -68,7 +102,12 @@ export class ReadonlyArraySessionData implements ReadonlySessionData {
    * See the [Agent Note](../../../../.agents/notes/implemented/architecture/2026-09-09-deprecate-synchronous-session-event-reads.md).
    */
   eventAt(seq: SessionSeq): SessionEvent | undefined {
-    return this.events[seq]
+    if (seq < this.base) {
+      const pinned = this.pinnedEvents?.get(seq)
+      if (pinned !== undefined) return pinned
+      this.materializePrefix()
+    }
+    return this.events[seq - this.base]
   }
 
   /**
@@ -81,11 +120,43 @@ export class ReadonlyArraySessionData implements ReadonlySessionData {
     fromSeq: SessionLogOffset = SessionLogOffset(0),
     toSeqExclusive: SessionLogOffset = this.seq,
   ): readonly SessionEvent[] {
-    if (fromSeq === 0 && toSeqExclusive === this.events.length) {
+    if (fromSeq < this.base) this.materializePrefix()
+    if (fromSeq === 0 && this.base === 0 && toSeqExclusive === this.events.length) {
       this.eventsSnapshot ??= Object.freeze([...this.events])
       return this.eventsSnapshot
     }
-    return Object.freeze(this.events.slice(fromSeq, toSeqExclusive))
+    return Object.freeze(this.events.slice(fromSeq - this.base, Math.max(fromSeq, toSeqExclusive) - this.base))
+  }
+
+  private materializePrefix(): void {
+    const loadPrefix = this.loadPrefix
+    if (loadPrefix === undefined) return
+    const prefix = loadPrefix()
+    if (prefix.events.length !== this.base) {
+      throw new Error(`session "${this.header.id}" prefix read returned ${prefix.events.length} events; expected ${this.base}`)
+    }
+    const accepted = prefix.events.map((source, seq) => {
+      const event = adoptSessionEvent(source)
+      if (event.seq !== seq) {
+        throw new Error(`session "${this.header.id}" prefix event at index ${seq} has seq ${event.seq}`)
+      }
+      return event
+    })
+    if (this.pinnedEvents !== undefined) {
+      for (const [seq, pinned] of this.pinnedEvents) {
+        if (!isDeepEqualJson(accepted[seq], pinned)) {
+          throw new Error(`session "${this.header.id}" prefix at seq ${seq} disagrees with pinned resume event`)
+        }
+      }
+    }
+    const tail = this.events.splice(0)
+    for (const event of accepted) this.events.push(event)
+    for (const event of tail) this.events.push(event)
+    this.base = SessionLogOffset(0)
+    this.loadPrefix = undefined
+    this.pinnedEvents = undefined
+    this.eventsSnapshot = undefined
+    for (const listener of this.materializeListeners) listener(accepted)
   }
 
   readEvents(
@@ -167,6 +238,22 @@ class ReadonlySessionDataView implements ReadonlySessionData {
 
   get isEmpty(): boolean {
     return this.source.isEmpty
+  }
+
+  get firstResidentSeq(): SessionLogOffset {
+    return this.source.firstResidentSeq
+  }
+
+  get windowResume(): SessionResumeState | undefined {
+    return this.source.windowResume
+  }
+
+  get windowCheckpointRows(): SessionStoredStateRows | undefined {
+    return this.source.windowCheckpointRows
+  }
+
+  onMaterializePrefix(listener: (prefix: readonly SessionEvent[]) => void): () => void {
+    return this.source.onMaterializePrefix(listener)
   }
 
   readEvents(fromSeq?: SessionLogOffset, toSeqExclusive?: SessionLogOffset): Promise<readonly SessionEvent[]> {

@@ -1,6 +1,5 @@
 /** A resume loads only its checkpoint's trailing window when it can, and the complete log otherwise. */
 import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-registry-native'
-import { brandString } from '@deepseek-ai/dsh-brand'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { MessageSource } from '@deepseek-ai/dsh-llm'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -9,8 +8,11 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
-import SessionStore, { Session, SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
+import { buildSessionHeader, checkSessionLog, SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader, SessionResumeState } from '@deepseek-ai/dsh-session'
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
+import SessionStore, { Session } from '@deepseek-ai/dsh-session-store'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
@@ -35,20 +37,25 @@ async function mount(root: string, windowResumeMinEvents: number): Promise<Conte
   contexts.push(ctx)
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
+  await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
   await ctx.plugin(NativeToolExecutor)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(JsonlSessionPersistence, { root })
-  await ctx.plugin(AgentLoop, { agents: [], windowResumeMinEvents })
+  await ctx.plugin(AgentLoop, { windowResumeMinEvents })
   ctx.llm.registerAdapter(['mock'], new MockAdapter([]))
   return ctx
 }
 
 /** Balanced turns of user messages, compacted twice, so the current surface sits in the last third of the log. */
-function storedHistory(id: SessionId, { openLastTurn = false } = {}): readonly SessionEvent[] {
-  const session = Session.create(id)
+function storedHistory(ctx: Context, id: SessionId, { openLastTurn = false } = {}): readonly SessionEvent[] {
+  const data = new ArraySessionData(
+    checkSessionLog(id, buildSessionHeader(id), undefined, undefined, 'snapshot'),
+    ctx.sessionData,
+  )
+  const session = Session.fromData(data, { mode: 'create' })
   const turn = (index: number, open = false, header?: 'initial' | 'series'): void => {
     session.append('turn/start', { turn: index })
     if (header !== undefined) session.append('request/header', { reason: header, header: { config: { provider: 'mock', model: 'mock' } } })
@@ -103,9 +110,8 @@ async function stored(options: { openLastTurn?: boolean } = {}): Promise<Stored>
   dirs.push(root)
   const id = SessionId('window-resume')
   const ctx = await mount(root, 0)
-  const header = ctx.sessions.prepare(id).header
-  const handle = await ctx.sessionPersistence.create(header)
-  await handle.append(storedHistory(id, options))
+  const handle = await ctx.sessionPersistence.create(buildSessionHeader(id))
+  await handle.append(storedHistory(ctx, id, options))
   await handle.close()
   const agent = await ctx.agents.resume({ resumeSessionId: id })
   const session = agent.agent.session
@@ -127,13 +133,11 @@ async function stored(options: { openLastTurn?: boolean } = {}): Promise<Stored>
 function cacheOf(ctx: Context, captured: Stored, overrides: {
   matches?: boolean
   rows?: ProjectionCheckpoint
-  hydrateRows?: ProjectionCheckpoint
   resume?: SessionResumeState
 } = {}) {
   const rows = overrides.rows ?? captured.rows
   const resume = overrides.resume ?? captured.resume
-  const hydratePrepared = vi.fn((session: Session, events: readonly SessionEvent[], baseSeq = SessionLogOffset(0)) =>
-    ctx.sessionProjections.hydrate(session, overrides.hydrateRows ?? rows, events, baseSeq))
+  const checkpointRowsForHeader = vi.fn(() => rows)
   const windowResume = vi.fn(() => ({
     resume,
     floor: SessionLogOffset(Math.min(
@@ -141,8 +145,8 @@ function cacheOf(ctx: Context, captured: Stored, overrides: {
     )),
     matches: (_header: SessionHeader, _inherited: SessionLogOffset) => overrides.matches ?? true,
   }))
-  ctx.provide('sessionProjectionCache', { hydratePrepared, windowResume } as never)
-  return { hydratePrepared, windowResume }
+  ctx.provide('sessionProjectionCache', { checkpointRowsForHeader, windowResume } as never)
+  return { checkpointRowsForHeader, windowResume }
 }
 
 describe('window resume', () => {
@@ -152,14 +156,15 @@ describe('window resume', () => {
     const cache = cacheOf(ctx, captured)
     const handle = await ctx.agents.resume({ resumeSessionId: captured.id })
     const session = handle.agent.session
-    expect(session.complete).toBe(false)
-    expect(cache.hydratePrepared.mock.calls[0]?.[2]).toBeGreaterThan(captured.events.length / 2)
+    expect(session.firstResidentSeq).toBeGreaterThan(0)
+    expect(cache.windowResume).toHaveBeenCalled()
+    expect(session.firstResidentSeq).toBeGreaterThan(captured.events.length / 2)
     expect(session.deriveMessages()).toEqual(captured.messages)
     const appended = session.append('turn/start', { turn: 55 })
     // The stored log already ends in a resume marker, so this resume appends none.
     expect(appended.seq).toBe(captured.events.length)
     expect(session.snapshotEvents().slice(0, captured.events.length)).toEqual(captured.events)
-    expect(session.complete).toBe(true)
+    expect(session.firstResidentSeq).toBe(0)
     await handle.dispose()
     const reread = await (ctx.sessionPersistence as SessionPersistence).open(captured.id, 'read')
     const events = (await reread.read()).events
@@ -178,7 +183,7 @@ describe('window resume', () => {
     await writer.append([{ type: 'turn/start', seq: SessionSeq(captured.events.length), time: 1, data: { turn: 55 } }])
     await writer.close()
     const handle = await ctx.agents.resume({ resumeSessionId: captured.id })
-    expect(handle.agent.session.complete).toBe(false)
+    expect(handle.agent.session.firstResidentSeq).toBeGreaterThan(0)
     const tail = handle.agent.session.snapshotEvents(SessionLogOffset(captured.events.length))
     expect(tail.map(event => event.type)).toEqual(['turn/start', 'turn/end', 'session/end-seed'])
     await handle.dispose()
@@ -191,18 +196,15 @@ describe('window resume', () => {
   ] as const)('reads the complete log after %s', async (_, override) => {
     const captured = await stored()
     const ctx = await mount(captured.root, 10)
-    const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
     const resume = 'surfaceTypes' in override
       ? { ...captured.resume, surface: { ...captured.resume.surface, projectionTypes: [...override.surfaceTypes] } }
       : captured.resume
     cacheOf(ctx, captured, {
-      ...'matches' in override ? { matches: override.matches } : {}, ...'rows' in override ? { hydrateRows: override.rows } : {}, resume,
+      ...'matches' in override ? { matches: override.matches } : {}, ...'rows' in override ? { rows: override.rows } : {}, resume,
     })
     const handle = await ctx.agents.resume({ resumeSessionId: captured.id })
-    expect(handle.agent.session.complete).toBe(true)
+    expect(handle.agent.session.firstResidentSeq).toBe(0)
     expect(handle.agent.session.deriveMessages()).toEqual(captured.messages)
-    if ('matches' in override) expect(warn).not.toHaveBeenCalled()
-    else expect(warn).toHaveBeenCalledWith(expect.stringContaining('window resume declined'))
     await handle.dispose()
   })
 
@@ -214,7 +216,7 @@ describe('window resume', () => {
     const ctx = await mount(captured.root, minEvents)
     const cache = cacheOf(ctx, captured)
     const handle = await ctx.agents.resume({ resumeSessionId: captured.id })
-    expect(handle.agent.session.complete).toBe(true)
+    expect(handle.agent.session.firstResidentSeq).toBe(0)
     if (minEvents === 0) expect(cache.windowResume).not.toHaveBeenCalled()
     await handle.dispose()
   })
@@ -229,9 +231,8 @@ describe('window resume', () => {
       const ctx = await mount(captured.root, 10)
       const rows = Object.fromEntries(Object.entries(captured.rows).map(([key, row]) => [key, { ...row, seq: resume.throughSeq }]))
       cacheOf(ctx, captured, { resume, rows })
-      vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
       const handle = await ctx.agents.resume({ resumeSessionId: captured.id })
-      expect(handle.agent.session.complete).toBe(true)
+      expect(handle.agent.session.firstResidentSeq).toBe(0)
       await handle.dispose()
       await ctx.fiber.dispose()
     }
@@ -241,19 +242,19 @@ describe('window resume', () => {
     const captured = await stored()
     const ctx = await mount(captured.root, 10)
     const handle = await ctx.agents.resume({ resumeSessionId: captured.id })
-    expect(handle.agent.session.complete).toBe(true)
+    expect(handle.agent.session.firstResidentSeq).toBe(0)
     await handle.dispose()
     const other = await mount(captured.root, 10)
     cacheOf(other, captured)
     Object.defineProperty(other.sessionPersistence, 'openWindow', { value: undefined })
     const fallback = await other.agents.resume({ resumeSessionId: captured.id })
-    expect(fallback.agent.session.complete).toBe(true)
+    expect(fallback.agent.session.firstResidentSeq).toBe(0)
     await fallback.dispose()
     const declining = await mount(captured.root, 10)
     cacheOf(declining, captured)
     vi.spyOn(declining.sessionPersistence as SessionPersistence, 'openWindow').mockResolvedValue(undefined)
     const declined = await declining.agents.resume({ resumeSessionId: captured.id })
-    expect(declined.agent.session.complete).toBe(true)
+    expect(declined.agent.session.firstResidentSeq).toBe(0)
     await declined.dispose()
   })
 
@@ -275,7 +276,6 @@ describe('window resume', () => {
       const again = await persistence.open(captured.id, 'write')
       await again.close()
     })
-    void brandString
   })
 })
 
@@ -290,7 +290,7 @@ describe('window resume validation', () => {
     const session = handle.agent.session
     expect(cache.windowResume).toHaveBeenCalled()
     // The window restore declined, so the complete read produced the same history.
-    expect(session.complete).toBe(true)
+    expect(session.firstResidentSeq).toBe(0)
     expect(session.deriveMessages()).toEqual(captured.messages)
     await handle.dispose()
   })

@@ -1333,7 +1333,7 @@ describe('user-explicit invocation injection', () => {
       ctx.skills.register({ name, description: name, source: 'runtime', content: `${name} body` })
     }
     expect(ctx.tools.get('skill')).toBeUndefined()
-    const decision = await proposeStep(ctx, agentForCwd(home), [gesture('/second now')])
+    const decision = await proposeStep(ctx, await agentForCwd(ctx, home), [gesture('/second now')])
     if (decision.kind !== 'enter') throw new Error('expected enter')
     expect(decision.messages.flatMap(({ source }) => source.kind === 'skill-invocation' ? [source.name] : [])).toEqual(['second'])
     expect(decision.messages.some(({ source }) => source.kind === 'skill-catalog')).toBe(false)

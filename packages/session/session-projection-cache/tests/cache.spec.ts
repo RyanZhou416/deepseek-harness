@@ -21,13 +21,14 @@ import {
   checkSessionLog,
   SESSION_FORMAT_VERSION,
   type SessionId,
+  type SessionResumeState,
   SessionLogOffset,
   SessionSeq,
   type SessionSeqCursor,
 } from '@deepseek-ai/dsh-session'
 import type { Session as SessionInterface } from '@deepseek-ai/dsh-session'
-import { ReadonlyArraySessionData } from '@deepseek-ai/dsh-session-data'
-import SessionStore, { type Session } from '@deepseek-ai/dsh-session-store'
+import { ArraySessionData, ReadonlyArraySessionData } from '@deepseek-ai/dsh-session-data'
+import SessionStore, { Session } from '@deepseek-ai/dsh-session-store'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { ProjectionDefinition, ProjectionKeySelection, ProjectionStateMeta } from '@deepseek-ai/dsh-session-projection'
@@ -51,7 +52,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
-import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createDetachedSession, createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 
 declare module '@deepseek-ai/dsh-session-projection/types' {
   interface SessionProjectionMap {
@@ -164,6 +165,34 @@ const headerOf = (id: SessionId, createdAt = 0, cwd?: string): SessionHeader =>
 /** Read-only data over a stored log under `header` with the given inherited cut, as a read open builds it. */
 const dataOf = (ctx: Context, header: SessionHeader, events: SessionEvent[], inheritedEventCount: SessionLogOffset) =>
   new ReadonlyArraySessionData(checkSessionLog(header.id, header, events, inheritedEventCount, 'detached'), ctx.sessionData)
+
+/** A restored Session over a complete log, as a stored read open builds one. */
+const restoredSession = (
+  ctx: Context,
+  header: SessionHeader,
+  events: readonly SessionEvent[],
+  inheritedEventCount = SessionLogOffset(0),
+): SessionInterface => Session.fromData(new ArraySessionData(
+  checkSessionLog(header.id, header, events, inheritedEventCount, 'shared-frozen'),
+  ctx.sessionData,
+), { mode: 'restore' })
+
+/**
+ * A window-restored Session whose in-memory window starts at `floor`: earlier
+ * events load on demand from the supplied prefix, as a windowed write open
+ * builds one.
+ */
+const windowSession = (
+  ctx: Context,
+  header: SessionHeader,
+  events: readonly SessionEvent[],
+  floor: SessionLogOffset,
+  resume: SessionResumeState,
+): SessionInterface => Session.fromData(new ArraySessionData(
+  { header, events: [...events.slice(floor)], inheritedEventCount: SessionLogOffset(0) },
+  ctx.sessionData,
+  { base: floor, resume, loadPrefix: () => ({ events: events.slice(0, floor), eventState: 'shared-frozen' }) },
+), { mode: 'restore' })
 
 /** The zero-I/O listing read: the stored rows the cache accepts for `header`, decoded and viewed. */
 const cachedSnapshot = (
@@ -376,17 +405,16 @@ describe('SessionProjectionCache write policy', () => {
     expect(plan?.floor).toBe(Math.min(Session.resumeWindowFloor(session.resumeState()), end.seq))
     expect(plan?.matches(session.header, session.inheritedEventCount)).toBe(true)
     expect(plan?.matches({ ...session.header, createdAt: session.header.createdAt + 1 }, session.inheritedEventCount)).toBe(false)
-    const events = session.snapshotEvents()
+    const events = await session.readEvents()
     const floor = plan!.floor
-    const restored = Session.fromWindow(id, events.slice(floor), session.header, 'shared-frozen', plan!.resume,
-      () => ({ events: events.slice(0, floor), eventState: 'shared-frozen' }))
+    const restored = windowSession(ctx, session.header, events, floor, plan!.resume)
     expect(ctx.sessionProjectionCache.hydratePrepared(restored, events.slice(floor), floor).values)
       .toEqual(ctx.sessionProjectionCache.hydratePrepared(
-        Session.fromRestore(id, events, session.header, SessionLogOffset(0), 'shared-frozen'), events,
+        restoredSession(ctx, session.header, events), events,
       ).values)
     const unknownId = brandString<SessionId>('unknown')
     expect(() => ctx.sessionProjectionCache.hydratePrepared(
-      Session.fromRestore(unknownId, events, { ...session.header, id: unknownId }, SessionLogOffset(0), 'shared-frozen'),
+      restoredSession(ctx, { ...session.header, id: unknownId }, events),
       events.slice(1), SessionLogOffset(1),
     )).toThrow('re-read from seq 0')
     await owner.dispose()
@@ -488,6 +516,7 @@ describe('SessionProjectionCache write policy', () => {
     await written
     expect(await storedRows(root, meta.id)).toEqual({
       'cache-test/marks': { ver: 1, seq: 1, val: { marks: ['cold'] } },
+      '$resume': expect.objectContaining({ ver: 1 }),
     })
   })
 
@@ -575,7 +604,7 @@ describe('SessionProjectionCache write policy', () => {
     })
     const id = brandString<SessionId>('captured-before-flush')
     const created = whenWritten(ctx, id)
-    const session = ctx.sessions.create(id)
+    const session = await createLiveSession(ctx, { id })
     await created
     mark(session, ['captured'])
     const capturedSeq = session.seq - 1
@@ -911,11 +940,11 @@ describe('SessionProjectionCache listing read', () => {
     const header = headerOf(brandString<SessionId>('filtered-hints'))
     const excluded = new Set(['cache-test/marks'])
     expect(cache.cachedSnapshot(header, undefined, excluded)).toEqual({
-      asOfSeq: 7, values: { 'cache-test/marks3': { marks: ['summary'] } },
+      asOfSeq: 7, values: { 'cache-test/marks3': { marks: ['summary'] } }, meta: {},
     })
     expect(cache.cachedSnapshot(header, ['cache-test/marks'], excluded)).toBeUndefined()
     expect(cache.cachedSnapshot(header, ['cache-test/marks'])).toEqual({
-      asOfSeq: 2, values: { 'cache-test/marks': { marks: ['detail'] } },
+      asOfSeq: 2, values: { 'cache-test/marks': { marks: ['detail'] } }, meta: {},
     })
   })
 
@@ -1042,7 +1071,7 @@ describe('SessionProjectionCache listing read', () => {
     const { ctx, cache } = await harness()
     const id = brandString<SessionId>('window-opening-cut')
     const created = whenWritten(ctx, id)
-    const session = ctx.sessions.create(id)
+    const session = await createLiveSession(ctx, { id })
     await created
     mark(session, ['checkpointed'])
     const written = whenWritten(ctx, id)
@@ -1063,6 +1092,7 @@ describe('SessionProjectionCache listing read', () => {
     expect(baseline).toEqual({
       asOfSeq: checkpointSeq,
       values: { 'cache-test/marks': { marks: ['checkpointed'] } },
+      meta: {},
     })
     expect(baseline?.asOfSeq).toBeLessThan(session.seq - 1)
   })
@@ -1083,6 +1113,7 @@ describe('SessionProjectionCache listing read', () => {
     expect(cache.cachedSnapshot(headerOf(brandString<SessionId>('window-partial')))).toEqual({
       asOfSeq: 2,
       values: { 'cache-test/marks': { marks: ['usable'] } },
+      meta: {},
     })
   })
 })
@@ -1241,6 +1272,7 @@ describe('SessionProjectionCache record budget', () => {
     await ctx.plugin({ name: storageJsonName, inject: storageJsonInject, apply: storageJsonApply, Config: storageJsonConfig }, { root })
     await ctx.plugin({ name: storageDomainName, inject: storageDomainInject, apply: storageDomainApply, Config: storageDomainConfig }, { backend: 'json' })
     await ctx.plugin(SessionStore)
+    await ctx.plugin(MemorySessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     void ctx.sessionProjections.register(marksUnit())
     void ctx.sessionProjections.register(titleUnit)
@@ -1333,7 +1365,7 @@ describe('SessionProjectionCache record budget', () => {
       title: titleRow(5, 'Big'),
     })
     // Budget of 1_440 -> listingHintBudgetBytes = 90 bytes: fits one hint entry, evicts on a second.
-    const { cache, table } = await budgetHarness(root, 1_440)
+    const { ctx, cache, table } = await budgetHarness(root, 1_440)
     const peekSpy = vi.spyOn(table as { peek: (id: SessionId) => Promise<CheckpointRecord | undefined> }, 'peek')
     const h1 = headerOf(id1)
     const h2 = headerOf(id2)
@@ -1372,7 +1404,7 @@ describe('SessionProjectionCache record budget', () => {
     let resolvePeek!: (value: undefined) => void
     peekSpy.mockImplementationOnce(() => new Promise<undefined>((resolve) => { resolvePeek = resolve }))
     const racedRead = cache.cachedSnapshotAsync(racedHeader, ['cache-test/marks'])
-    await cache.write(Session.fromRestore(racedId, [], racedHeader, SessionLogOffset(0), 'shared-frozen'))
+    await cache.write(restoredSession(ctx, racedHeader, []))
     resolvePeek(undefined)
     expect(await racedRead).toBeUndefined()
 
@@ -1383,7 +1415,7 @@ describe('SessionProjectionCache record budget', () => {
     expect(peekSpy.mock.calls.length).toBe(peeksBeforeId1 + 1)
 
     // A write invalidates the cached listing hint so the next read observes the new value.
-    const live = Session.fromRestore(id1, [], h1, SessionLogOffset(0), 'shared-frozen')
+    const live = restoredSession(ctx, h1, [])
     live.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'updated' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
     await cache.write(live)
     const afterWrite = await cache.cachedSnapshotAsync(h1, ['cache-test/marks'])
@@ -1434,6 +1466,7 @@ describe('SessionProjectionCache record budget', () => {
         sessionListMetadata: { blank: false, lastPromptAt: null },
         'cache-test/marks': { marks: ['one'] },
       },
+      meta: {},
     })
     expect(await first.cache.cachedSnapshotAsync(h2, keys, undefined, { hint: true })).toEqual({
       asOfSeq: SessionSeq(4),
@@ -1442,6 +1475,7 @@ describe('SessionProjectionCache record budget', () => {
         sessionListMetadata: { blank: false, lastPromptAt: null },
         'cache-test/marks': { marks: ['two'] },
       },
+      meta: {},
     })
     // Rowless checkpoint and oversized viewed hint both resolve accurately.
     expect(await first.cache.cachedSnapshotAsync(hEmpty, keys, undefined, { hint: true })).toBeUndefined()
@@ -1483,7 +1517,7 @@ describe('SessionProjectionCache record budget', () => {
     expect(secondPeek).toHaveBeenCalledTimes(1)
 
     // Write invalidation removes id1 from viewedHints so next read observes fresh data.
-    const live = Session.fromRestore(id1, [], h1, SessionLogOffset(0), 'shared-frozen')
+    const live = restoredSession(second.ctx, h1, [])
     live.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'fresh' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
     await second.cache.write(live)
     expect((await second.cache.cachedSnapshotAsync(h1, keys, undefined, { hint: true }))?.values['cache-test/marks'])
@@ -1504,7 +1538,7 @@ describe('SessionProjectionCache record budget', () => {
     let resolveMiss!: (value: undefined) => void
     tightPeek.mockImplementationOnce(() => new Promise<undefined>((resolve) => { resolveMiss = resolve }))
     const racedMissRead = tight.cache.cachedSnapshotAsync(racedMissingHeader, ['title'], undefined, { hint: true })
-    await tight.cache.write(Session.fromRestore(racedMissingId, [], racedMissingHeader, SessionLogOffset(0), 'shared-frozen'))
+    await tight.cache.write(restoredSession(tight.ctx, racedMissingHeader, []))
     resolveMiss(undefined)
     expect(await racedMissRead).toBeUndefined()
 
@@ -1513,7 +1547,7 @@ describe('SessionProjectionCache record budget', () => {
     let resolveHit!: (value: CheckpointRecord) => void
     tightPeek.mockImplementationOnce(() => new Promise<CheckpointRecord>((resolve) => { resolveHit = resolve }))
     const racedHitRead = tight.cache.cachedSnapshotAsync(racedHitHeader, ['title'], undefined, { hint: true })
-    await tight.cache.write(Session.fromRestore(racedHitId, [], racedHitHeader, SessionLogOffset(0), 'shared-frozen'))
+    await tight.cache.write(restoredSession(tight.ctx, racedHitHeader, []))
     resolveHit({
       identity: {
         formatVersion: 4,
@@ -1873,7 +1907,7 @@ describe('SessionProjectionCache record budget', () => {
       // Write a live checkpoint while the pass is scanning: the fresh cut must
       // survive even though the pass ranked the older record for pruning.
       await new Promise<void>((resolve) => { setTimeout(resolve, 0) })
-      const session = ctx.sessions.create(target)
+      const session = await createLiveSession(ctx, { id: target })
       mark(session, ['live-mark'])
       await cache.write(session)
       await vi.waitFor(() => {
@@ -1960,7 +1994,7 @@ describe('SessionProjectionCache summary reads', () => {
 describe('resume-row audit', () => {
   it('writes the resume row for a state that covers its log', async () => {
     const { ctx, root } = await harness()
-    const session = Session.create(brandString<SessionId>('resume-audit-ok'))
+    const session = await createDetachedSession(ctx, { id: brandString<SessionId>('resume-audit-ok') })
     session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
     session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
     await ctx.sessionProjectionCache.write(session)
@@ -1970,7 +2004,7 @@ describe('resume-row audit', () => {
 
   it('omits the resume row when the exported state omits a surface event it covers', async () => {
     const { ctx, root } = await harness()
-    const session = Session.create(brandString<SessionId>('resume-audit-bad'))
+    const session = await createDetachedSession(ctx, { id: brandString<SessionId>('resume-audit-bad') })
     session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
     session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
     const healthy = session.resumeState()
@@ -1989,7 +2023,7 @@ describe('resume-row audit', () => {
       version: 2,
       export: () => ({ ok: true }),
     })
-    const session = Session.create(brandString<SessionId>('cold-preserve-resume'))
+    const session = await createDetachedSession(ctx, { id: brandString<SessionId>('cold-preserve-resume') })
     session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
     session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
     await ctx.sessionProjectionCache.write(session)
@@ -2018,7 +2052,7 @@ describe('resume-row audit', () => {
 
   it('audits large unverified ranges asynchronously across multiple chunks and omits mismatched cuts', async () => {
     const { ctx, root } = await harness({ config: { writeEveryEvents: 100, writeIntervalMs: 60_000, auditChunkSize: 2 } })
-    const session = Session.create(brandString<SessionId>('chunked-audit'))
+    const session = await createDetachedSession(ctx, { id: brandString<SessionId>('chunked-audit') })
     session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'one' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
     session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
     session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'two' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
@@ -2043,4 +2077,3 @@ describe('resume-row audit', () => {
     expect((await storedRows(root, session.id))?.['$resume']).toBeUndefined()
   })
 })
-

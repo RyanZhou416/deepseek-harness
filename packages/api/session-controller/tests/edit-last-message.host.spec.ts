@@ -4,7 +4,11 @@ import { Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { agentEvents } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import {
+  createDetachedSession,
+  mountAgentLoopTestDependencies,
+  mountAgentLoopTestHarness,
+} from '@deepseek-ai/dsh-agent-loop-testkit'
 import { afterEach, describe, expect, it } from 'vitest'
 import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
 import { createSessionTestRemote } from './test-remote.ts'
@@ -124,7 +128,11 @@ describe('editing the latest user message', () => {
     await source.whenIdle()
     expect(adapter.requests[2]!.messages.filter(entry => entry.role === 'user').flatMap(entry => entry.content))
       .toEqual([{ type: 'text', text: 'second revision' }])
-    const restored = Session.create(source.id, source.session.snapshotEvents(), source.session.header)
+    const restored = await createDetachedSession(ctx, {
+      id: source.id,
+      header: source.session.header,
+      seed: source.session.snapshotEvents(),
+    })
     expect(restored.deriveMessages()).toEqual(source.session.deriveMessages())
     expect(JSON.stringify(restored.deriveMessages())).not.toContain('old prompt')
     expect(JSON.stringify(restored.deriveMessages())).not.toContain('first revised answer')

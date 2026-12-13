@@ -3,7 +3,7 @@
 import { createUnpublishedSession, MemorySessionDataService, prepareStoredSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
-import { buildSessionHeader, type SessionId, type Session } from '@deepseek-ai/dsh-session'
+import { buildSessionHeader, SessionId, type Session } from '@deepseek-ai/dsh-session'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -659,13 +659,13 @@ describe('Session-list cold rows through the asynchronous cache face', () => {
         inFlight -= 1
         if (failing.has(String(header.id))) throw new Error('unreadable record')
         if (options.absent === true) return undefined
-        return { asOfSeq: -1, values: { title: `cached ${String(header.id)}`, sessionListMetadata: { blank: false, lastPromptAt: null } } }
+        return { asOfSeq: -1, values: { title: `cached ${String(header.id)}`, sessionListMetadata: { blank: false, lastPromptAt: null } }, meta: {} }
       },
     } as never)
     // A record written under an earlier Session format still lends its title
     // through the projection registry's header-only cache read.
     vi.spyOn(ctx.sessionProjections, 'getProjectionsFromCache').mockImplementation(
-      header => ({ asOfSeq: -1, values: { title: `previous ${String(header.id)}` } }),
+      header => ({ asOfSeq: -1, values: { title: `previous ${String(header.id)}` }, meta: {} }),
     )
     const release = async (): Promise<void> => {
       for (;;) {

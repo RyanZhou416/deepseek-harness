@@ -11,20 +11,29 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import {
+  createLiveSession,
+  createUnpublishedSession,
+  MemorySessionDataService,
+  prepareStoredSession,
+} from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
-import SessionStore, {
+import {
   interruptedTurnClosers,
-  Session,
+  resumeWindowFloor,
   SESSION_FORMAT_VERSION,
   SessionId,
   SessionLogOffset,
   SessionSeq,
 } from '@deepseek-ai/dsh-session'
-import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
+import type { CheckSessionLogResult, Session, SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
+import type { SessionData, SessionStoredStateRows } from '@deepseek-ai/dsh-session-data'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { logPath } from '@deepseek-ai/dsh-session-persistence-jsonl/src/format.ts'
 import { windowIndexPath } from '@deepseek-ai/dsh-session-persistence-jsonl/src/window-index.ts'
 import type { SessionWindowRead } from '@deepseek-ai/dsh-session-query'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { SessionHistoryController } from './history-test-controller.ts'
 import type {
@@ -38,6 +47,19 @@ import { installSessionReadTestServices } from './test-remote.ts'
 
 const STORED = SessionId('history-paging-stored')
 const LIVE = SessionId('history-paging-live')
+
+/** In-memory data provider that exposes the state seeding a stored window open performs. */
+class WindowStateSessionData extends MemorySessionDataService {
+  /**
+   * Install the states of one hand-built window data from checkpoint rows, as
+   * the persisted provider does when it opens a stored window.
+   * @param data - window data whose states are seeded.
+   * @param rows - checkpoint rows of the same generation.
+   */
+  seedFromCheckpoint(data: SessionData, rows: SessionStoredStateRows): void {
+    this.states.restoreFromCheckpoint(data, rows)
+  }
+}
 
 function header(id: SessionId): SessionHeader {
   return { version: SESSION_FORMAT_VERSION, id, createdAt: 1, isSeeded: false, cwd: '/workspace' }
@@ -160,16 +182,21 @@ async function realBackend(options: BackendOptions = {}): Promise<RealBackend> {
   await ctx.plugin(JsonlSessionPersistence, { root: logs, compression })
   // A live Session supplies valid durable rows; the stored generation below is
   // a distinct Session so history must take the window path for it.
-  const source = ctx.sessions.create(LIVE, { meta: { cwd: '/workspace' } })
+  const source = await createLiveSession(ctx, { id: LIVE, meta: { cwd: '/workspace' } })
   const sourceEvents = appendConversation(source, options.turns, options.padding)
   // Prepare, not create: the seeded fork must not be live when history reads it.
-  const fork = options.seeded === true
-    ? ctx.sessions.prepare(STORED, {
+  let fork: Session | undefined
+  if (options.seeded === true) {
+    const memoryCtx = new Context()
+    onTestFinished(() => memoryCtx.fiber.dispose())
+    await memoryCtx.plugin(MemorySessionDataService)
+    fork = await createUnpublishedSession(memoryCtx, {
+      id: STORED,
       seed: source.snapshotEvents(),
       meta: { cwd: '/workspace', isSeeded: true },
       inheritedEventCount: source.seq,
     })
-    : undefined
+  }
   const openTurnEvents = options.openTurn === true ? appendOpenTurn(source, (options.turns ?? 3) + 1) : []
   const events = fork?.snapshotEvents() ?? [...sourceEvents, ...openTurnEvents]
   const handle = await ctx.sessionPersistence.create(fork?.header ?? header(STORED), fork === undefined
@@ -754,7 +781,7 @@ describe('Session history page byte budget', () => {
     const backend = await realBackend({ turns: 350, batchSize: 300 })
     const history = budgetedHistory(backend, 4 * 1024 * 1024)
     const read = backend.ctx.sessionQuery.readWindow.bind(backend.ctx.sessionQuery)
-    const baseline: NonNullable<SessionWindowRead['projections']> = { asOfSeq: SessionSeq(1), values: {} }
+    const baseline: NonNullable<SessionWindowRead['projections']> = { asOfSeq: SessionSeq(1), values: {}, meta: {} }
     let calls = 0
     const readWindow = vi.spyOn(backend.ctx.sessionQuery, 'readWindow').mockImplementation(async (id, request) => {
       calls += 1
@@ -852,7 +879,10 @@ describe('Live window-resumed Session pagination without prefix materialization'
   it('serves resident-tail, straddling, and older prefix pages without calling loadPrefix on a window-resumed live Session', async () => {
     const backend = await realBackend()
     const resumedId = SessionId('history-paging-window-resumed')
-    const builder = backend.ctx.sessions.create(SessionId('history-paging-window-builder'), { meta: header(resumedId) })
+    const builder = await createLiveSession(backend.ctx, {
+      id: SessionId('history-paging-window-builder'),
+      meta: header(resumedId),
+    })
     appendConversation(builder, 2) // turns 1..2: seq 0..11
     const olderNodes = [...builder.surface.nodes]
     // Compact turns 1..2 into one summary node and start a fresh tool series so resumeWindowFloor advances past seq 11.
@@ -867,7 +897,7 @@ describe('Live window-resumed Session pagination without prefix materialization'
     appendConversation(builder, 1) // turn 3: seq 14..19
     const allEvents = builder.snapshotEvents()
     const resume = builder.resumeState()
-    const floor = Session.resumeWindowFloor(resume)
+    const floor = resumeWindowFloor(resume)
     expect(floor).toBe(12)
 
     // Persist the full log under `resumedId` so stored prefix window reads match the live Session.
@@ -878,18 +908,29 @@ describe('Live window-resumed Session pagination without prefix materialization'
     const loadPrefix = vi.fn(() => {
       throw new Error('materializePrefix must not run for bounded live pagination')
     })
-    const resumed = backend.ctx.sessions.prepare(resumedId, {
-      seed: allEvents.slice(floor),
-      meta: header(resumedId),
+    // A window open hands Session construction the resident suffix plus the
+    // resume state describing the omitted prefix, exactly as a stored open does.
+    const windowLog: CheckSessionLogResult = {
+      header: header(resumedId),
+      events: allEvents.slice(floor),
       inheritedEventCount: SessionLogOffset(0),
-      eventState: 'shared-frozen',
-      window: { resume, loadPrefix },
+    }
+    const windowCtx = new Context()
+    onTestFinished(() => windowCtx.fiber.dispose())
+    const windowData = new WindowStateSessionData(windowCtx)
+    const checkpoint = backend.ctx.sessionProjections.checkpoint(builder)
+    const data = new ArraySessionData(windowLog, windowData, {
+      base: SessionLogOffset(floor),
+      resume,
+      loadPrefix,
     })
+    windowData.seedFromCheckpoint(data, checkpoint)
+    const resumed = prepareStoredSession(backend.ctx, data, { mode: 'restore' })
     const detachResumed = backend.ctx.sessions.enter(resumed)
     onTestFinished(detachResumed)
     backend.ctx.sessionProjections.hydrate(
       resumed,
-      backend.ctx.sessionProjections.checkpoint(builder),
+      checkpoint,
       allEvents.slice(floor),
       floor,
     )

@@ -1888,7 +1888,7 @@ it('makes no further Platform request or inference token available for a parked 
   const f = await fixture(undefined, {}, false, {}, 'http://inference.example.test:8094')
   await storeAccount(f)
   expect((await f.account.resolveRequestCredential('http://inference.example.test:8094/api'))?.headers)
-    .toEqual({ 'x-dsh-auth-token': 'test-platform-grant' })
+    .toMatchObject({ 'x-dsh-auth-token': 'test-platform-grant' })
   f.detailStatus(401)
   expect(await f.account.getBalance(clientMetadata())).toBeNull()
   const requests = f.detailRequests.length

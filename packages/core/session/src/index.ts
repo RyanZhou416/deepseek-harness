@@ -31,6 +31,7 @@ export {
 } from './repair.ts'
 export type { SystemSurfaceNode, SessionSurface, SurfaceFoldReplacement, SurfaceFoldResult, SessionMessageProjection, SessionMessageProjectionContext } from './surface.ts'
 export { deriveEventMessage, isAppendSurfaceEvent, isReplacementSurfaceEvent, isSurfaceEvent, isSurfaceEligibleType } from './surface.ts'
+export { resumeWindowFloor } from './surface.ts'
 export { KNOWN_SESSION_EVENT_TYPES, MESSAGE_PROJECTION_EVENT_TYPES } from './known-event-types.ts'
 export { buildSessionHeader, checkSessionLog, needsInheritedSeedMarker } from './validation.ts'
 export type { CheckSessionLogResult, SessionSeedMode, SurfaceTransitionValidator } from './validation.ts'

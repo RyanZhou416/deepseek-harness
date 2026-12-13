@@ -557,7 +557,7 @@ describe('SubagentRuntime.listDescendants', () => {
 })
 
 describe('SubagentRuntime fast discovery paths', () => {
-  it('serves cold child catalogs from observeSessionMetadata when cached and passes projectionKeys on fallback', async () => {
+  it('serves cold child catalogs from the projection cache and passes projectionKeys on fallback', async () => {
     const { ctx, parent } = await setup([])
     const coldId = brandString<SessionId>('cached-cold-child')
     await seedStoredSession(ctx.sessionPersistence, {
@@ -566,27 +566,25 @@ describe('SubagentRuntime fast discovery paths', () => {
     }, [])
     catalog(parent.session, [{ id: coldId, createdAt: 1, mode: 'continuable', label: 'cached leaf', name: 'leaf' }])
 
+    const open = vi.spyOn(ctx.sessionPersistence, 'open')
+    const stat = vi.spyOn(ctx.sessionPersistence, 'stat')
     const observeSession = vi.spyOn(ctx.sessionQuery, 'observeSession')
-    const observeMeta = vi.spyOn(ctx.sessionQuery, 'observeSessionMetadata').mockResolvedValueOnce({
-      header: {
-        version: SESSION_FORMAT_VERSION, id: coldId, createdAt: 1, isSeeded: false,
-        origin: 'subagent', parentSession: parent.id,
-      },
-      projections: { asOfSeq: -1, values: { subagentCatalog: [] } },
-    })
+    const cached = vi.spyOn(ctx.sessionProjections, 'getProjectionsFromCache')
+      .mockReturnValueOnce({ asOfSeq: -1, values: { subagentCatalog: [] }, meta: {} })
     const rows = await ctx.subagents.listDescendants(parent.id)
     expect(rows).toEqual([{
       kind: 'child', id: coldId, mode: 'continuable', label: 'cached leaf', name: 'leaf',
       activity: 'inactive', hasChildren: false, parentId: parent.id, depth: 1, path: 'leaf',
     }])
-    expect(observeMeta).toHaveBeenCalledWith(coldId, { projectionKeys: ['subagentCatalog'] })
-    // Only the live root was observed via observeSession; the cached cold child never opened its log.
-    expect(observeSession.mock.calls.map(([id, opts]) => [id, opts?.projectionKeys])).toEqual([
-      [parent.id, ['subagentCatalog']],
-    ])
+    // The cold child's catalog came from its durable checkpoint, so no log was
+    // opened and no Session had to be observed for it.
+    expect(stat).toHaveBeenCalledWith(coldId, {})
+    expect(cached).toHaveBeenCalledWith(expect.objectContaining({ id: coldId }), ['subagentCatalog'])
+    expect(open).not.toHaveBeenCalled()
+    expect(observeSession).not.toHaveBeenCalled()
 
     // On cache miss, fallback requests only the subagentCatalog projection key.
-    observeSession.mockClear()
+    cached.mockClear()
     await listChildren(ctx, coldId, undefined, { allowCached: true })
     expect(observeSession).toHaveBeenCalledWith(coldId, { projectionKeys: ['subagentCatalog'] })
   })
@@ -648,6 +646,6 @@ describe('SubagentRuntime fast discovery paths', () => {
     // Unknown id returns undefined without scanning siblings.
     observe.mockClear()
     expect(await ctx.subagents.resolveContinuableDescendant(parent, brandString<SessionId>('absent-id'))).toBeUndefined()
-    expect(observe.mock.calls.map(([id]) => id)).toEqual([parent.id])
+    expect(observe).not.toHaveBeenCalled()
   })
 })

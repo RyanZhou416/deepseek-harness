@@ -263,12 +263,16 @@ export function apply(ctx: Context, config: Config = {}): void {
     const decision = await next()
     if (decision.kind === 'reject') return decision
     signal.throwIfAborted()
-    const lookup = await lookupFor(agent, signal)
-    const snapshot = await ctx.skills.snapshot(lookup)
-    signal.throwIfAborted()
-    const skills = snapshot.skills.filter(skill => isModelInvocable(skill) && !excludedSkills.has(skill.name) && usable(lookup, skill))
+    let skills: SkillSummary[] = []
+    let incomplete = false
+    if (config.modelCatalog !== false) {
+      const lookup = await lookupFor(agent, signal)
+      const snapshot = await ctx.skills.snapshot(lookup)
+      signal.throwIfAborted()
+      skills = snapshot.skills.filter(skill => isModelInvocable(skill) && !excludedSkills.has(skill.name) && usable(lookup, skill))
+      incomplete = !snapshot.complete
+    }
     const entries = catalogSourceEntries(skills, catalogDescriptionMaxLength)
-    const incomplete = !snapshot.complete
     const digest = digestCatalogEntries(entries, incomplete)
     const history = catalogHistory(agent)
     const existing = catalogMessage(decision.messages)

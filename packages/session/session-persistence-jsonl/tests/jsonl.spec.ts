@@ -52,6 +52,7 @@ const listingProbe = vi.hoisted(() => ({
   inFlight: 0,
   maxInFlight: 0,
   paths: [] as string[],
+  readdirPaths: [] as string[],
   failures: new Map<string, Error>(),
 }))
 
@@ -125,7 +126,10 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       }
     }) as typeof actual.readFile,
     readdir: (async (...args: Parameters<typeof actual.readdir>) => {
-      if (listingProbe.active) return probeListingRead(String(args[0]), () => actual.readdir(...args))
+      if (listingProbe.active) {
+        listingProbe.readdirPaths.push(String(args[0]))
+        return probeListingRead(String(args[0]), () => actual.readdir(...args))
+      }
       if (String(args[0]) === readdirFailure.path && readdirFailure.error !== undefined) {
         throw readdirFailure.error
       }
@@ -3233,6 +3237,7 @@ describe('JsonlSessionPersistence listing concurrency', () => {
     listingProbe.inFlight = 0
     listingProbe.maxInFlight = 0
     listingProbe.paths.length = 0
+    listingProbe.readdirPaths.length = 0
     listingProbe.failures.clear()
     await listingCtx.fiber.dispose()
     await rm(listingRoot, { recursive: true, force: true })
@@ -3372,7 +3377,7 @@ describe('JsonlSessionPersistence listing concurrency', () => {
     } finally {
       await cold.fiber.dispose()
     }
-    expect(listingProbe.paths.filter(path => directories.includes(path)).sort()).toEqual([...directories].sort())
+    expect(listingProbe.readdirPaths.filter(path => directories.includes(path)).sort()).toEqual([...directories].sort())
   })
 
   it('reports the failure a sequential traversal would reach first', async () => {

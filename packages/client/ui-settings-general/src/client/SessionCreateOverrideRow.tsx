@@ -1,8 +1,8 @@
 /** General Settings row for the model forced onto the `session` create action Sessions. */
 
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
-import type { ModelReasoning } from '@deepseek-ai/dsh-api-remotes/client'
+import type { ModelReasoning } from '@deepseek-ai/dsh-api-settings-controller/types'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { MenuEntry, SettingsFormScopeSnapshot } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { IconChevronDownOutlineRegular, Menu } from '@deepseek-ai/dsh-client-ui-primitives/client'
@@ -109,14 +109,39 @@ export function SessionCreateOverrideRow({
   } else if (choices.length === 0) {
     modelItems.push({ type: 'label', id: 'empty', text: t('sessionCreateOverride.empty') })
   }
-  const save = (next: SessionCreateOverrideValue | false): void => {
+  const save = useCallback((next: SessionCreateOverrideValue | false): void => {
     setOpen(null)
     setFailed(false)
     setBusy(true)
     void selectOverride(next, settings.revision)
       .then((accepted) => { setFailed(!accepted) }, () => { setFailed(true) })
       .finally(() => { setBusy(false) })
-  }
+  }, [selectOverride, settings.revision])
+  const closeMenu = useCallback(() => { setOpen(null) }, [])
+  const handleModelSelect = useCallback((key: string) => {
+    if (key === 'retry') { retryCatalog(); setOpen(null); return }
+    if (key === 'off') { if (value !== false) save(false); else setOpen(null); return }
+    for (const candidate of choices) {
+      if (candidate.key !== key) continue
+      if (value !== false && candidate.provider === value.provider && candidate.model === value.model) {
+        setOpen(null)
+        return
+      }
+      save({ provider: candidate.provider, model: candidate.model })
+      return
+    }
+  }, [choices, retryCatalog, save, value])
+  const handleEffortSelect = useCallback((reasoningEffort: string) => {
+    if (value === false || selected === undefined || reasoningEffort === (value.reasoningEffort ?? '')) {
+      setOpen(null)
+      return
+    }
+    save({
+      provider: value.provider,
+      model: value.model,
+      ...reasoningEffort === '' ? {} : { reasoningEffort },
+    })
+  }, [save, selected, value])
   const modelLabel = value === false ? t('sessionCreateOverride.off') : selected?.modelName ?? value.model
   const effort = value === false ? undefined : value.reasoningEffort
   const effortLabel = efforts.find(option => option.id === effort)?.name ?? effort ?? t('sessionCreateOverride.defaultEffort')
@@ -140,20 +165,8 @@ export function SessionCreateOverrideRow({
     <div className={css.controls}>
       <Menu open={open === 'model' && !disabled} portal align="end" autoFocus
         items={modelItems} selectedId={value === false ? 'off' : modelKey(value.provider, value.model)}
-        onClose={() => { setOpen(null) }}
-        onSelect={(key) => {
-          if (key === 'retry') { retryCatalog(); setOpen(null); return }
-          if (key === 'off') { if (value !== false) save(false); else setOpen(null); return }
-          for (const candidate of choices) {
-            if (candidate.key !== key) continue
-            if (value !== false && candidate.provider === value.provider && candidate.model === value.model) {
-              setOpen(null)
-              return
-            }
-            save({ provider: candidate.provider, model: candidate.model })
-            return
-          }
-        }}
+        onClose={closeMenu}
+        onSelect={handleModelSelect}
         anchor={<button ref={modelRef} type="button" className={css.selector} disabled={!settings.writable} aria-disabled={disabled}
           aria-label={t('sessionCreateOverride.model')} aria-haspopup="menu" aria-expanded={open === 'model' && !disabled}
           onClick={() => { if (!disabled) setOpen(open === 'model' ? null : 'model') }}>
@@ -161,18 +174,8 @@ export function SessionCreateOverrideRow({
         </button>} />
       <Menu open={open === 'effort' && !disabled && value !== false} portal align="end" autoFocus
         items={[{ id: '', label: t('sessionCreateOverride.defaultEffort') }, ...efforts.map(option => ({ id: option.id, label: option.name }))]}
-        selectedId={effort ?? ''} onClose={() => { setOpen(null) }}
-        onSelect={(reasoningEffort) => {
-          if (value === false || selected === undefined || reasoningEffort === (value.reasoningEffort ?? '')) {
-            setOpen(null)
-            return
-          }
-          save({
-            provider: value.provider,
-            model: value.model,
-            ...reasoningEffort === '' ? {} : { reasoningEffort },
-          })
-        }}
+        selectedId={effort ?? ''} onClose={closeMenu}
+        onSelect={handleEffortSelect}
         anchor={<button ref={effortRef} type="button" className={css.selector} disabled={!settings.writable || value === false || selected === undefined}
           aria-disabled={disabled || value === false || selected === undefined}
           aria-label={t('sessionCreateOverride.effort')} aria-haspopup="menu"

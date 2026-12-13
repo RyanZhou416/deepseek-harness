@@ -418,7 +418,7 @@ describe('SessionObservationReader cold path', () => {
 
     let ownerCtx!: Context
     const scope = await ctx.plugin(Object.assign((inner: Context) => { ownerCtx = inner }, { inject: ['sessions'] }))
-    ownerCtx.sessions.create(meta.id, { meta: { createdAt: meta.createdAt, cwd: '/workspace' } })
+    await createLiveSession(ownerCtx, { id: meta.id, meta: { createdAt: meta.createdAt, cwd: '/workspace' } })
     using pinned = cold.retain()
     expect(pinned.events).toBe(oldEvents)
     await scope.dispose()
@@ -865,7 +865,7 @@ describe('SessionObservationReader cold projections', () => {
 
     expect(observed.source).toBe('prepared')
     expect(observed.projections).toBeDefined()
-    expect(getProjections).toHaveBeenCalledExactlyOnceWith(observed.data)
+    expect(getProjections).toHaveBeenCalledExactlyOnceWith(observed.data, undefined)
     await ctx.fiber.dispose()
   })
 
@@ -961,26 +961,25 @@ describe('SessionObservationReader cold projections', () => {
 
   it('computes only the selected keys of a stored Session without restoring the others from the cache', async () => {
     const ctx = await readerContext()
-    await ctx.plugin(SessionProjectionRegistry)
     const meta = header('cold-selected')
     const store = new Map([[meta.id, { header: meta, events: [messageEvent(0, 'selected')], revision: 'r1' }]])
     ctx.provide('sessionPersistence', stubPersistence(store, { stat: 0, open: 0, read: 0 }))
     const hydratePrepared = vi.fn()
-    ctx.provide('sessionProjectionCache', { hydratePrepared } as never)
-    const snapshot = vi.spyOn(ctx.sessionProjections, 'snapshot')
+    // The provider seeds opened data from the durable rows; this read has no cache rows to seed from.
+    ctx.provide('sessionProjectionCache', { hydratePrepared, checkpointRowsFor: () => undefined } as never)
+    const getProjections = vi.spyOn(ctx.sessionProjections, 'getProjections')
 
     using observed = await new SessionObservationReader(ctx).read(meta.id, { projectionKeys: ['title'] })
 
     expect(hydratePrepared).not.toHaveBeenCalled()
-    expect(snapshot).toHaveBeenCalledWith(expect.objectContaining({ id: meta.id }), ['title'])
-    expect(observed.projections).toBe(snapshot.mock.results[0]?.value)
+    expect(getProjections).toHaveBeenCalledWith(observed.data, ['title'])
+    expect(observed.projections).toBe(getProjections.mock.results[0]?.value)
     await ctx.fiber.dispose()
   })
 
   it('computes only the selected keys of a live Session', async () => {
     const ctx = await readerContext()
-    await ctx.plugin(SessionProjectionRegistry)
-    const session = ctx.sessions.create(brandString<SessionId>('live-selected'))
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('live-selected') })
     const snapshot = vi.spyOn(ctx.sessionProjections, 'snapshot')
 
     using observed = await new SessionObservationReader(ctx).read(session.id, { projectionKeys: ['title'] })
@@ -1177,8 +1176,7 @@ describe('SessionObservationReader metadata path', () => {
 
   it('serves a live Session projection cut without persistence', async () => {
     const ctx = await readerContext()
-    await ctx.plugin(SessionProjectionRegistry)
-    const session = ctx.sessions.create(brandString<SessionId>('metadata-live'))
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('metadata-live') })
     const reader = new SessionObservationReader(ctx)
 
     const observed = await reader.metadata(session.id)
@@ -1186,13 +1184,15 @@ describe('SessionObservationReader metadata path', () => {
 
     expect(observed.header).toBe(session.header)
     expect(observed.projections).toBeDefined()
-    expect(retained.projections).toEqual({ asOfSeq: -1, values: {} })
+    expect(retained.projections).toEqual({ asOfSeq: -1, values: {}, meta: {} })
     await ctx.fiber.dispose()
   })
 
   it('serves a live header without projections when no registry is mounted', async () => {
-    const ctx = await readerContext()
-    const session = ctx.sessions.create(brandString<SessionId>('metadata-live-plain'))
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('metadata-live-plain') })
 
     const observed = await new SessionObservationReader(ctx).metadata(session.id)
 
@@ -1207,10 +1207,14 @@ describe('SessionObservationReader metadata path', () => {
     const store = new Map([[meta.id, { header: meta, events: [], revision: 'r1' }]])
     const counters = { stat: 0, open: 0, read: 0 }
     ctx.provide('sessionPersistence', stubPersistence(store, counters, {
-      onStat: () => {
-        ctx.sessions.create(meta.id, {
+      onStat: async () => {
+        await createLiveSession(ctx, {
+          id: meta.id,
           meta: { createdAt: meta.createdAt, ...meta.cwd === undefined ? {} : { cwd: meta.cwd } },
         })
+        // Publishing the Session opened its write handle; the metadata read that follows opens nothing.
+        counters.open = 0
+        counters.read = 0
       },
     }))
     const cachedSnapshot = vi.fn()
@@ -1257,8 +1261,7 @@ describe('SessionObservationReader metadata path', () => {
 
   it('wraps a live projection failure as a corrupt-session failure', async () => {
     const ctx = await readerContext()
-    await ctx.plugin(SessionProjectionRegistry)
-    const session = ctx.sessions.create(brandString<SessionId>('metadata-live-projection-failure'))
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('metadata-live-projection-failure') })
     vi.spyOn(ctx.sessionProjections, 'snapshot').mockImplementation(() => { throw new Error('projection failed') })
 
     await expect(new SessionObservationReader(ctx).metadata(session.id)).rejects.toMatchObject({

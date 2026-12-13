@@ -1,7 +1,7 @@
 /** Live model directory for the Session-creation model override row. */
 
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
-import type { ModelProviderGroup } from '@deepseek-ai/dsh-api-remotes/client'
+import type { ModelProviderGroup } from '@deepseek-ai/dsh-api-settings-controller/types'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 
 /** The model rows a General Settings selector can offer. */
@@ -31,7 +31,7 @@ export class SessionCreateOverrideCatalogStore {
     if (this.loading || this.disposed) return
     this.loading = true
     this.store.set({ status: 'loading', groups: this.store.getSnapshot().groups, partial: false })
-    void this.ctx.remote.session.modelCatalog()
+    void this.ctx.remote.models.catalog()
       .then((result) => {
         if (this.disposed) return
         if (!result.ok) throw result.error

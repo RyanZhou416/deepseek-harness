@@ -719,9 +719,7 @@ describe('PiAiAdapter provider routing', () => {
 
     const result = await assemble(ctx, { provider: 'mistral', model: 'mistral-small-latest', messages: [] })
 
-    expect(result.finish).toMatchObject({ kind: 'error', failure: { code: 'RATE_LIMIT' } })
-    expect(result.finish.kind === 'error' ? result.finish.failure.providerRetryAfterMs : undefined)
-      .toBeUndefined()
+    expect(result.finish).toMatchObject({ kind: 'error', failure: { code: 'RATE_LIMIT', status: 429, providerRetryAfterMs: 5000 } })
   })
 
   it('classifies a gateway 500 that relays an upstream 401 as SERVER with the rendered message', async () => {

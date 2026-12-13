@@ -356,28 +356,6 @@ function isENOENT(error: unknown): boolean {
 }
 
 /**
- * Select the numerically highest canonical generation of one encoding in a Session directory.
- * @param dir - the Session directory.
- * @param entries - its entries.
- * @param compression - the encoding whose generation filenames count.
- * @returns the generation path and version, or `undefined` when none exists.
- */
-function latestGeneration(
-  dir: string,
-  entries: readonly Dirent[],
-  compression: JsonlCompression,
-): { readonly path: string; readonly version: number } | undefined {
-  let latest: { readonly path: string; readonly version: number } | undefined
-  for (const entry of entries) {
-    const version = parseGenerationLogFilename(entry.name, compression)
-    if (version !== undefined && (latest === undefined || version > latest.version)) {
-      latest = { path: join(dir, entry.name), version }
-    }
-  }
-  return latest
-}
-
-/**
  * Run `task` over `items` through the backend's shared listing limiter and
  * settle every call. Callers consume the outcomes in input order, so the first
  * failure they report matches a sequential loop whatever the completion order.

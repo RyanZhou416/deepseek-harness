@@ -1,9 +1,22 @@
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent, type AgentHandle, type AgentStatus } from '@deepseek-ai/dsh-agent'
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
-import SessionStore, { SESSION_FORMAT_VERSION, SessionId, type Session, type SessionHeader } from '@deepseek-ai/dsh-session'
+import {
+  createInboxStub,
+  createLiveSession,
+  MemorySessionDataService,
+  prepareStoredSession,
+} from '@deepseek-ai/dsh-agent-loop-testkit'
+import {
+  buildSessionHeader,
+  SESSION_FORMAT_VERSION,
+  SessionId,
+  type Session,
+  type SessionHeader,
+  type SessionHeaderMeta,
+} from '@deepseek-ai/dsh-session'
 import { SessionPersistenceRevision } from '@deepseek-ai/dsh-session-persistence'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ApiSessionAgentController } from '../src/agent.ts'
@@ -49,6 +62,26 @@ function fakeAgent(ctx: Context, session: Session): Agent {
   }
 }
 
+/**
+ * Publish one memory-backed Session through the Store lifecycle and return its
+ * manual detach, so a test can end that residency before its fiber unloads.
+ * @param ctx - test context with `sessions` and an in-memory `sessionData` provider.
+ * @param id - identity of the new Session.
+ * @param meta - header fields folded into the new header.
+ * @returns the entered and announced Session plus its detach disposer.
+ */
+async function publishSession(
+  ctx: Context,
+  id: SessionId,
+  meta: SessionHeaderMeta,
+): Promise<{ readonly session: Session; readonly detach: () => void }> {
+  const data = await ctx.sessionData.create(buildSessionHeader(id, meta))
+  const session = prepareStoredSession(ctx, data, { mode: 'create' })
+  const detach = ctx.sessions.enter(session)
+  ctx.sessions.announce(session)
+  return { session, detach }
+}
+
 interface JobProbe {
   status: 'running' | 'stopping' | 'completed'
   notify?: ((owner: Agent | undefined) => void) | undefined
@@ -68,6 +101,7 @@ async function harness(
   roots.push(ctx)
   await ctx.plugin(TypertRegistry)
   await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(AgentRegistry)
   if (jobs !== undefined) {
@@ -85,9 +119,7 @@ async function harness(
     stat: () => Promise.resolve({ header, revision: SessionPersistenceRevision('resident:1') }),
   } as never)
   ctx.on('session/flush', () => Promise.resolve())
-  const session = ctx.sessions.prepare(sessionId, { meta: header })
-  const detachSession = ctx.sessions.enter(session)
-  ctx.sessions.announce(session)
+  const { session, detach: detachSession } = await publishSession(ctx, sessionId, header)
   const agent = fakeAgent(ctx, session)
   const detachAgent = ctx.agents.enter(agent)
   await ctx.agents.announce(agent, 'startup')
@@ -139,9 +171,7 @@ describe('Session Controller idle Agent residency', () => {
 
     let replacement: Agent | undefined
     const resume = vi.spyOn(ctx.agents, 'resume').mockImplementation(async () => {
-      const session = ctx.sessions.prepare(sessionId, { meta: header })
-      const detachSession = ctx.sessions.enter(session)
-      ctx.sessions.announce(session)
+      const { session, detach: detachSession } = await publishSession(ctx, sessionId, header)
       replacement = fakeAgent(ctx, session)
       const detachAgent = ctx.agents.enter(replacement)
       await ctx.agents.announce(replacement, 'resume')
@@ -189,6 +219,7 @@ describe('Session Controller idle Agent residency', () => {
     roots.push(ctx)
     await ctx.plugin(TypertRegistry)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(MemorySessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(AgentRegistry)
     const controller = new ApiSessionAgentController(ctx, 100)
@@ -197,9 +228,7 @@ describe('Session Controller idle Agent residency', () => {
       stat: () => Promise.resolve({ header, revision: SessionPersistenceRevision('resident:1') }),
     } as never)
     ctx.on('session/flush', () => Promise.resolve())
-    const session = ctx.sessions.prepare(sessionId, { meta: header })
-    const detachSession = ctx.sessions.enter(session)
-    ctx.sessions.announce(session)
+    const { session, detach: detachSession } = await publishSession(ctx, sessionId, header)
     const agent = fakeAgent(ctx, session)
     const detachAgent = ctx.agents.enter(agent)
     await ctx.agents.announce(agent, 'startup')
@@ -219,7 +248,7 @@ describe('Session Controller idle Agent residency', () => {
 
   it('unloads an idle Agent behind an open follow and delivers events after reattachment', async () => {
     vi.useFakeTimers()
-    const { ctx, controller, agent, disposeHandle } = await harness(100)
+    const { ctx, controller, disposeHandle } = await harness(100)
     installSessionReadTestServices(ctx)
     const history = new HistoryController(ctx)
     const web = new WebController(ctx, history, (observation) => { observation[Symbol.dispose]() }, 0,
@@ -233,17 +262,9 @@ describe('Session Controller idle Agent residency', () => {
       expect(disposeHandle).toHaveBeenCalledOnce()
       expect(ctx.sessions.get(sessionId)).toBeUndefined()
 
-      const replacement = ctx.sessions.prepare(sessionId, {
-        seed: agent.session.snapshotEvents(),
-        meta: header,
-      })
-      const detach = ctx.sessions.enter(replacement)
-      ctx.sessions.announce(replacement)
-      await expect(waiting).resolves.toMatchObject({ done: false, value: { type: 'event', event: { type: 'session/end-seed', seq: 0 } } })
-      const next = iterator.next()
+      const replacement = await createLiveSession(ctx, { id: sessionId, meta: header })
       const event = replacement.append('turn/start', { turn: 1 })
-      await expect(next).resolves.toEqual({ done: false, value: { type: 'event', event } })
-      detach()
+      await expect(waiting).resolves.toEqual({ done: false, value: { type: 'event', event } })
     } finally {
       abort.abort()
       await iterator.return?.()
@@ -254,19 +275,13 @@ describe('Session Controller idle Agent residency', () => {
     vi.useFakeTimers()
     const { ctx, controller, agent, disposeHandle } = await harness(100)
     const childId = SessionId('resident-child')
-    const childSession = ctx.sessions.prepare(childId, {
-      meta: {
-        version: SESSION_FORMAT_VERSION,
-        id: childId,
-        createdAt: 2,
-        cwd: '/project',
-        isSeeded: false,
-        origin: 'subagent',
-        parentSession: agent.id,
-      },
+    const { session: childSession, detach: detachChildSession } = await publishSession(ctx, childId, {
+      createdAt: 2,
+      cwd: '/project',
+      isSeeded: false,
+      origin: 'subagent',
+      parentSession: agent.id,
     })
-    const detachChildSession = ctx.sessions.enter(childSession)
-    ctx.sessions.announce(childSession)
     const child = fakeAgent(ctx, childSession)
     const detachChild = ctx.agents.enter(child)
     await ctx.agents.announce(child, 'startup')

@@ -544,6 +544,7 @@ export class ApiSessionAgentController {
       projections: {
         asOfSeq: SessionSeq(windowEnd),
         values: { ...projections.values, agentPreset },
+        meta: projections.meta,
       },
     }
   }

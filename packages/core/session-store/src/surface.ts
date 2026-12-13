@@ -6,6 +6,7 @@
  * @module @deepseek-ai/dsh-session-store/surface
  */
 
+import { deepFreeze } from '@deepseek-ai/dsh-util-values'
 import type { Message, ToolSchema } from '@deepseek-ai/dsh-llm'
 import {
   assertSourceEventReferences,
@@ -24,6 +25,7 @@ import type {
   SurfaceFoldReplacement,
   SurfaceFoldResult,
   SurfaceOp,
+  SurfaceResumeState,
   SystemSurfaceNode,
 } from '@deepseek-ai/dsh-session'
 
@@ -308,10 +310,53 @@ export class SurfaceManager implements SessionSurface {
    */
   constructor(
     private log: readonly SessionEvent[],
-    private readonly baseSeq: SessionLogOffset = SessionLogOffset(0),
+    private baseSeq: SessionLogOffset = SessionLogOffset(0),
     private readonly projections: readonly SessionMessageProjection[] = [],
+    resume?: SurfaceResumeState,
+    private pinnedEvents?: ReadonlyMap<SessionSeq, SessionEvent<'system/message'>>,
   ) {
     this._lastProcessedSeq = baseSeq === 0 ? -1 : SessionSeq(baseSeq - 1)
+    if (resume !== undefined) {
+      const applied = resume.projectionTypes.map((type) => {
+        const projection = projections.find(candidate => candidate.type === type)
+        if (projection === undefined) throw new Error(`surface resume state requires message projection "${type}"`)
+        return projection
+      })
+      this._state = {
+        nodes: [...resume.nodes],
+        replaceGeneration: resume.replaceGeneration,
+        contentGeneration: resume.contentGeneration,
+        projectedMessages: new Map(resume.projectedMessages.map(([seq, message]) => [seq, deepFreeze(structuredClone(message))])),
+        projections: new Set(applied),
+      }
+      this._lastProcessedSeq = resume.throughSeq
+    }
+  }
+
+  /**
+   * Update the resident base sequence after prefix materialization prepends events to `log`.
+   * @param baseSeq - new first resident sequence (0 after full materialization).
+   */
+  rebase(baseSeq: SessionLogOffset): void {
+    this.baseSeq = baseSeq
+    if (baseSeq === 0) this.pinnedEvents = undefined
+  }
+
+  /**
+   * Snapshot the surface state at the current log end for window-based Session resume.
+   * @returns cloned surface resume record through the latest observed event.
+   */
+  exportState(): SurfaceResumeState {
+    this._assertProjections()
+    if (this._lastProcessedSeq < this.baseSeq + this.log.length - 1) this._processDelta()
+    return structuredClone({
+      throughSeq: SessionSeq(this._lastProcessedSeq),
+      nodes: this._state.nodes,
+      replaceGeneration: this._state.replaceGeneration,
+      contentGeneration: this._state.contentGeneration,
+      projectedMessages: [...this._state.projectedMessages],
+      projectionTypes: [...this._state.projections].map(projection => projection.type),
+    })
   }
 
   /**
@@ -405,7 +450,7 @@ export class SurfaceManager implements SessionSurface {
   get systemNodes(): readonly SystemSurfaceNode[] {
     const systems: SystemSurfaceNode[] = []
     for (const seq of this.nodes) {
-      const event = this.log[seq - this.baseSeq]
+      const event = seq < this.baseSeq ? this.pinnedEvents?.get(seq) : this.log[seq - this.baseSeq]
       if (event?.type === 'system/message') systems.push({ seq, isEmpty: event.data.message.content.length === 0 })
     }
     return systems

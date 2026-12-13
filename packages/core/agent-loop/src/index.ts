@@ -166,6 +166,10 @@ export interface Config {
    */
   maxParallelToolCalls: Volatile<number>
   /**
+   * Minimum event count for attempting a trailing-window resume from the projection cache.
+   * The window must also be at most half the log; smaller or other logs use the complete read. `0` disables it.
+   */
+  windowResumeMinEvents: number
   /**
    * Removed declarative Agent startup list; any configured value fails validation.
    * @deprecated Create and resume Agents through `ctx.agents`.
@@ -178,8 +182,9 @@ export class AgentLoop extends Service {
   static inject = ['agents', 'sessions', 'llm', 'tools', 'systemPrompt', 'sessionProjections', 'sessionData']
 
   /** Runtime schema for the loop's parallel-call budget. */
-  static Config: z<{ maxParallelToolCalls?: number; agents?: never }, Config> = z.object({
+  static Config: z<{ maxParallelToolCalls?: number; windowResumeMinEvents?: number; agents?: never }, Config> = z.object({
     maxParallelToolCalls: z.number().step(1).min(1).default(DEFAULT_MAX_PARALLEL_TOOL_CALLS).volatile(),
+    windowResumeMinEvents: z.natural().default(DEFAULT_WINDOW_RESUME_MIN_EVENTS),
     agents: z.never().description('Removed. Create and resume Agents through ctx.agents.'),
   })
 
@@ -200,7 +205,10 @@ export class AgentLoop extends Service {
   constructor(ctx: Context, config: Config) {
     super(ctx, 'agentLoop')
 
-    this.config = { maxParallelToolCalls: config.maxParallelToolCalls }
+    this.config = {
+      maxParallelToolCalls: config.maxParallelToolCalls,
+      windowResumeMinEvents: config.windowResumeMinEvents,
+    }
     this.ownership = new FactoryOwnership(ctx.fiber)
     this.runtime = { ctx }
   }
@@ -586,7 +594,11 @@ export class AgentLoop extends Service {
           // Taking write ownership FIRST excludes a concurrent resume of the
           // same id (in this process, a live agent's handle holds the claim).
           data = await raceAbortCall(
-            () => this.runtime.ctx.sessionData.open(id, { mode: 'write', signal: fused }),
+            () => this.runtime.ctx.sessionData.open(id, {
+              mode: 'write',
+              signal: fused,
+              windowMinEvents: this.config.windowResumeMinEvents,
+            }),
             fused,
             id,
             (abandoned) => { void abandoned.close() },
@@ -595,6 +607,9 @@ export class AgentLoop extends Service {
           // storing the closers happen in SessionDataService.open (persisted
           // implementation: @deepseek-ai/dsh-session-data-persisted).
           preparation = SessionPreparation.create(this.runtime.ctx.sessions.prepare(data, { mode: 'restore' }))
+          if (data.windowCheckpointRows !== undefined) {
+            this.runtime.ctx.sessionProjections.hydrate(preparation.session, data.windowCheckpointRows)
+          }
           await this.appendUnstoredSuffix(data)
         } finally {
           await unfollowOwner()

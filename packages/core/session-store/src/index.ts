@@ -14,6 +14,7 @@ import { HarnessError } from '@deepseek-ai/dsh-error'
 import type { Message, ToolHistory } from '@deepseek-ai/dsh-llm'
 import {
   needsInheritedSeedMarker,
+  resumeWindowFloor,
   SessionLogOffset,
   SessionSeq,
   validateSessionEventData,
@@ -32,9 +33,11 @@ import type {
   SessionHeader,
   SessionId,
   SessionMessageProjection,
+  SessionResumeState,
   SessionSurface,
   SurfaceEventType,
   SurfaceIntent,
+  SurfaceResumeState,
 } from '@deepseek-ai/dsh-session'
 import type { Session as SessionInterface, SessionStore as SessionStoreInterface } from '@deepseek-ai/dsh-session'
 import { SESSION_STATE_UNREGISTERED } from '@deepseek-ai/dsh-session-data'
@@ -220,6 +223,8 @@ export class Session implements SessionInterface {
   private batchPublication: SessionEvent | undefined
   /** Single incremental owner of surface acceptance and projection state. */
   private readonly surfaceManager: SurfaceManager
+  private base: SessionLogOffset
+  private pinnedEvents: ReadonlyMap<SessionSeq, SessionEvent<'system/message'>> | undefined
 
   get surface(): SessionSurface {
     return this.surfaceManager
@@ -236,6 +241,19 @@ export class Session implements SessionInterface {
   readonly firstLiveSeq: SessionLogOffset
 
   readonly firstLifecycleSeq: SessionLogOffset
+
+  get firstResidentSeq(): SessionLogOffset {
+    return this.base
+  }
+
+  /**
+   * Compute the lowest sequence a window restore must read to cover `resume`.
+   * @param resume - persisted resume snapshot of the session.
+   * @returns inclusive starting offset required for a trailing-window read.
+   */
+  static resumeWindowFloor(resume: SessionResumeState): SessionLogOffset {
+    return resumeWindowFloor(resume)
+  }
 
   /**
    * Construct a detached Session over data that no other Session was
@@ -260,10 +278,34 @@ export class Session implements SessionInterface {
     projections: readonly SessionMessageProjection[] = [],
   ) {
     this.data = data
-    this.surfaceManager = new SurfaceManager(this.log, SessionLogOffset(0), projections)
-    // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-    replaySurfaceEvents(data.snapshotEvents(), this.log, this.surfaceManager)
-    this.firstLiveSeq = SessionLogOffset(this.log.length)
+    const windowResume = data.windowResume
+    if (windowResume !== undefined) {
+      const base = data.firstResidentSeq ?? SessionLogOffset(0)
+      this.base = base
+      this.pinnedEvents = windowResume.pinnedEvents === undefined
+        ? undefined
+        : new Map(windowResume.pinnedEvents.map(event => [event.seq, event]))
+      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+      const resident = data.snapshotEvents(base)
+      const split = Math.max(0, windowResume.throughSeq - base + 1)
+      for (const event of resident.slice(0, split)) this.log.push(event)
+      this.surfaceManager = new SurfaceManager(this.log, base, projections, windowResume.surface, this.pinnedEvents)
+      if (split < resident.length) {
+        replaySurfaceEvents(resident.slice(split), this.log, this.surfaceManager)
+      }
+      data.onMaterializePrefix?.((prefix) => {
+        this.log.splice(0, 0, ...prefix)
+        this.base = SessionLogOffset(0)
+        this.pinnedEvents = undefined
+        this.surfaceManager.rebase(SessionLogOffset(0))
+      })
+    } else {
+      this.base = SessionLogOffset(0)
+      this.surfaceManager = new SurfaceManager(this.log, SessionLogOffset(0), projections)
+      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+      replaySurfaceEvents(data.snapshotEvents(), this.log, this.surfaceManager)
+    }
+    this.firstLiveSeq = this.seq
     this.header = data.header
     const inheritedEventCount = data.inheritedEventCount
     this.inheritedEventCount = inheritedEventCount
@@ -374,7 +416,7 @@ export class Session implements SessionInterface {
     const snapshot = snapshotAppend(type, data, opts[0], `session event "${type}"`)
     // Payload getters can detach the Session while the snapshots are read.
     const entry = this.publicationEntry()
-    const event = createAppendEvent(snapshot, SessionSeq(this.log.length))
+    const event = createAppendEvent(snapshot, SessionSeq(this.seq))
     this.commit(event, entry)
     return event
   }
@@ -396,7 +438,7 @@ export class Session implements SessionInterface {
     })
     // Payload getters may append to or detach the Session.
     const entry = this.publicationEntry()
-    const startSeq = this.log.length
+    const startSeq = this.seq
     const events = snapshots.map((snapshot, index) => createAppendEvent(snapshot, SessionSeq(startSeq + index)))
     const acceptSurface = this.surfaceManager.prepareBatch(events)
     if (entry !== undefined) entry.appending = true
@@ -444,7 +486,7 @@ export class Session implements SessionInterface {
     const entry = this.publicationEntry()
     const record: unknown = deepFreeze({
       type,
-      seq: SessionSeq(this.log.length),
+      seq: SessionSeq(this.seq),
       time: Date.now(),
       data: dataSnapshot,
       ignorable: true,
@@ -563,6 +605,54 @@ export class Session implements SessionInterface {
     return snapshot
   }
 
+  /**
+   * Snapshot the incremental fold state needed to resume this Session from a
+   * trailing window of its log on a later process.
+   * @returns a detached, JSON-serializable resume state through `seq - 1`.
+   * @throws when the log is empty.
+   */
+  resumeState(): SessionResumeState {
+    if (this.seq === 0) throw new Error(`session "${this.id}" has no events to resume from`)
+    const requestHeader = this.requestHeader()
+    const requestContext = this.requestContext()
+    const toolEntry = this.data.getState(toolHistoryStateDefinition.key)
+    if (toolEntry?.meta.error) throw toolEntry.error
+    const toolState = toolEntry?.value as ToolHistoryState | undefined
+    const toolSeriesSeq = toolState?.baselineSeq
+    const throughSeq = SessionSeq(this.seq - 1)
+    const surface = this.surfaceManager.exportState()
+    const pinnedEvents = this.selectPinnedEvents(surface, throughSeq, toolSeriesSeq)
+    return structuredClone({
+      version: 1,
+      throughSeq,
+      surface,
+      ...requestHeader === undefined ? {} : { requestHeader },
+      ...requestContext === undefined ? {} : { requestContext },
+      ...toolSeriesSeq === undefined ? {} : { toolSeriesSeq },
+      ...pinnedEvents === undefined ? {} : { pinnedEvents },
+    })
+  }
+
+  private selectPinnedEvents(
+    surface: SurfaceResumeState,
+    throughSeq: SessionSeq,
+    toolSeriesSeq: SessionSeq | undefined,
+  ): readonly SessionEvent<'system/message'>[] | undefined {
+    if (toolSeriesSeq === undefined || surface.replaceGeneration === 0) return undefined
+    const systems: SessionEvent<'system/message'>[] = []
+    const nonSystemSeqs: SessionSeq[] = []
+    for (const seq of surface.nodes) {
+      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+      const event = this.eventAt(seq)
+      if (event?.type === 'system/message') systems.push(event)
+      else nonSystemSeqs.push(seq)
+    }
+    if (systems.length === 0) return undefined
+    const restFloor = Math.min(throughSeq + 1, toolSeriesSeq, ...nonSystemSeqs)
+    const pinned = systems.filter(event => restFloor - event.seq > 1)
+    return pinned.length === 0 ? undefined : pinned
+  }
+
   /** The derived-message cache: frozen projections, extended per unseen node. */
   private derived: Message[] = []
   /** Surface position (nodes projected) the cache has reached. */
@@ -583,7 +673,7 @@ export class Session implements SessionInterface {
       // Surface sequences are built from this.log — seq is always a valid
       // index by construction. The non-null assertion expresses that invariant.
       // oxlint-disable-next-line typescript/no-non-null-assertion
-      const msg = this.deriveEventMessage(this.log[seq]!)
+      const msg = this.deriveEventMessage(this.surfaceEventAt(seq)!)
       // A surface node is one of the five message-producing types, but an
       // empty-content assistant/message (a max-tokens step that hosts only
       // usage) derives to null and must not enter the transcript.
@@ -591,6 +681,11 @@ export class Session implements SessionInterface {
     }
     this.derivedNodes = nodes.length
     return [...this.derived]
+  }
+
+  /** Read a current surface event from the resident window or pre-window pinned system nodes without loading the prefix. */
+  private surfaceEventAt(seq: SessionSeq): SessionEvent | undefined {
+    return seq < this.base ? this.pinnedEvents?.get(seq) : this.log[seq - this.base]
   }
 
   deriveEventMessage(event: SessionEvent): Message | null {

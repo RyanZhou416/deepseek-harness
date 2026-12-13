@@ -301,9 +301,10 @@ describe('paged turn outline payloads', () => {
   it('carries the newest configured items in Client payloads while Host snapshots stay complete', async () => {
     const ctx = new Context()
     await ctx.plugin(SessionStore)
+    await ctx.plugin(MemorySessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SessionTurnOutlinePlugin, { hintTurns: 2 })
-    const session = ctx.sessions.create(brandString<SessionId>('paged'))
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('paged') })
     for (let turn = 1; turn <= 3; turn++) session.append('turn/start', { turn })
 
     const complete = outlineOf(ctx, session)

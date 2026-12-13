@@ -9,10 +9,12 @@
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
-import SessionStore, { type SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import { brandString } from '@deepseek-ai/dsh-brand'
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 
 declare module '@deepseek-ai/dsh-session-projection/types' {
   interface SessionProjectionMap {
@@ -58,6 +60,7 @@ const completeUnit = () => ({
 async function mount(): Promise<{ ctx: Context; registry: SessionProjectionRegistry }> {
   const ctx = new Context()
   await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   return { ctx, registry: ctx.sessionProjections }
 }
@@ -67,10 +70,10 @@ describe('session projection wire hints', () => {
     const { ctx, registry } = await mount()
     try {
       await registry.register(hintedUnit())
-      const session = ctx.sessions.create(brandString<SessionId>('hinted'), { meta: { cwd: '/workspace' } })
+      const session = await createLiveSession(ctx, { id: brandString<SessionId>('hinted'), meta: { cwd: '/workspace' } })
       for (const turn of [1, 2, 3]) session.append('turn/start', { turn })
 
-      const complete = registry.snapshot(session).values['test/hinted']
+      const complete = registry.getProjections(session).values['test/hinted']
       expect(complete).toEqual({ entries: [1, 2, 3] })
       expect(registry.hintValue('test/hinted', complete)).toEqual({ entries: [2, 3] })
       // A value the unit narrows anyway is served unchanged.

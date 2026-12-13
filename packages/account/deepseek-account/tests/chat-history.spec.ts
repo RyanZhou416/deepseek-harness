@@ -169,7 +169,7 @@ it.each([
   f.ctx.on('deepseek-account/session-expired', expired)
   vi.spyOn(console, 'error').mockImplementation(() => undefined)
   expect(await f.account.openChatHistoryExport(client).read(never)).toBeNull()
-  expect(await f.account.getState()).toMatchObject({ status: 'signed-out' })
+  expect(await f.account.getState()).toMatchObject({ status: 'needs-reauth', credentialIssue: 'needs-reauth' })
   expect(expired).toHaveBeenCalledOnce()
 })
 

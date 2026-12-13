@@ -30,6 +30,9 @@
       "path": "../session-persistence"
     },
     {
+      "path": "../session-projection"
+    },
+    {
       "path": "../session-projection-cache"
     }
   ]

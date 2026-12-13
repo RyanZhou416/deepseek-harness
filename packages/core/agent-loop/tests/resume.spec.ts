@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
-import { buildForkSeed, buildSessionHeader, interruptedTurnClosers, SessionLogOffset, SessionSeq, type SessionId, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN } from '@deepseek-ai/dsh-session'
+import { buildForkSeed, buildSessionHeader, interruptedTurnClosers, SessionId, SessionLogOffset, SessionSeq, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN } from '@deepseek-ai/dsh-session'
 import SessionStore, { Session } from '@deepseek-ai/dsh-session-store'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
@@ -1618,16 +1618,14 @@ describe('resume projection checkpoints', () => {
       },
       stateVersion: 1,
     })
-    const hydratePrepared = vi.fn((session: Session, events: readonly SessionEvent[]) => ctx.sessionProjections.hydrate(
-      session, { 'resume-test/folded': { ver: 1, seq: SessionSeq(1), val: 2 } }, events, SessionLogOffset(0)))
-    ctx.provide('sessionProjectionCache', { hydratePrepared, windowResume: () => undefined } as never)
+    // The provider seeds the cells from the stored checkpoint before the Session exists,
+    // so the unit replays only events appended after the checkpoint cut.
+    const checkpointRowsFor = vi.fn(() => ({ 'resume-test/folded': { ver: 1, seq: SessionSeq(1), val: 2 } }))
+    ctx.provide('sessionProjectionCache', { checkpointRowsFor, windowResume: () => undefined } as never)
 
     const handle = await ctx.agents.resume({ resumeSessionId: sessionId })
 
-    expect(hydratePrepared).toHaveBeenCalledOnce()
-    const [session, events] = hydratePrepared.mock.calls[0]!
-    expect(session).toBe(handle.agent.session)
-    expect(events.map(event => event.seq)).toEqual([0, 1])
+    expect(checkpointRowsFor).toHaveBeenCalled()
     // Only events appended after the stored log reach the unit.
     expect(folded.every(seq => seq > 1)).toBe(true)
     expect(foldedUnit.stateOf(handle.agent.session)).toBe(2 + folded.length)

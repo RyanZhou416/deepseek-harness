@@ -454,7 +454,7 @@ class SessionBenchmarkHost {
         observation[Symbol.dispose]()
       })
     }
-    if (agentScenario) await ctx.plugin(AgentLoop, { agents: [] })
+    if (agentScenario) await ctx.plugin(AgentLoop)
     const host = new SessionBenchmarkHost(ctx, scenario, root, history, fixtureEvents)
     if (scenario === 'window-first-follow' || cachedFollow) {
       if (cachedFollow) await host.prepareCachedOpening()
@@ -817,4 +817,3 @@ try {
   await host.dispose()
 }
 process.stdout.write(`${JSON.stringify(report)}\n`)
-

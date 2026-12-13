@@ -7,7 +7,7 @@
 import { SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { CheckSessionLogResult, SessionId } from '@deepseek-ai/dsh-session'
 import { buildForkCreation, ReadonlyArraySessionData } from '@deepseek-ai/dsh-session-data'
-import type { SessionData, SessionDataService, SessionForkOptions } from '@deepseek-ai/dsh-session-data'
+import type { SessionData, SessionDataService, SessionDataWindow, SessionForkOptions } from '@deepseek-ai/dsh-session-data'
 import type { SessionHandle } from '@deepseek-ai/dsh-session-persistence'
 
 /**
@@ -43,9 +43,10 @@ export class ReadonlyPersistedSessionData extends ReadonlyArraySessionData {
       readonly handle?: SessionHandle
       readonly storedCount?: number
       readonly persistedEventCount?: SessionLogOffset
+      readonly window?: SessionDataWindow
     } = {},
   ) {
-    super(log, service)
+    super(log, service, options.window)
     this.handle = options.handle
     this.storedCount = options.storedCount ?? 0
     if (options.persistedEventCount !== undefined) this.persistedEventCount = options.persistedEventCount

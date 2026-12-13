@@ -10,8 +10,10 @@
 
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore, { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SessionRequestRecordProvider, {
   reconstructRequestSystem,
   requestRecordDigest,
@@ -48,6 +50,7 @@ function payload(overrides: Partial<LlmRequestRecordPayload> = {}): LlmRequestRe
 
 async function mount(flushTimeoutMs = 2_000): Promise<Context> {
   const ctx = new Context()
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionRequestRecordProvider, { flushTimeoutMs })
   return ctx
@@ -68,7 +71,7 @@ afterEach(async () => {
 describe('recordPreparedRequest', () => {
   it('appends the record and answers with that event own sequence number', async () => {
     context = await mount()
-    const session = context.sessions.create()
+    const session = await createLiveSession(context, { id: SessionId('record-own-seq') })
     const seen: SessionEvent[] = []
     context.on('session/event', (_session, event) => { seen.push(event) })
     let flushed = 0
@@ -97,7 +100,7 @@ describe('recordPreparedRequest', () => {
 
   it('keeps one record per attempt, so a resend is never paired one-to-one with a send', async () => {
     context = await mount()
-    const session = context.sessions.create()
+    const session = await createLiveSession(context, { id: SessionId('record-per-attempt') })
     const seen: SessionEvent[] = []
     context.on('session/event', (_session, event) => { seen.push(event) })
     context.on('session/flush', () => {})
@@ -114,7 +117,7 @@ describe('recordPreparedRequest', () => {
 
   it('forbids the send when no durability listener participates, and still records the attempt', async () => {
     context = await mount()
-    const session = context.sessions.create()
+    const session = await createLiveSession(context, { id: SessionId('record-no-listener') })
     const seen: SessionEvent[] = []
     context.on('session/event', (_session, event) => { seen.push(event) })
 
@@ -128,7 +131,7 @@ describe('recordPreparedRequest', () => {
 
   it('forbids the send when a durability listener rejects', async () => {
     context = await mount()
-    const session = context.sessions.create()
+    const session = await createLiveSession(context, { id: SessionId('record-listener-rejects') })
     const seen: SessionEvent[] = []
     context.on('session/event', (_session, event) => { seen.push(event) })
     context.on('session/flush', () => { throw new Error('durability backend refused the write') })
@@ -141,7 +144,7 @@ describe('recordPreparedRequest', () => {
 
   it('forbids the send when a durability listener throws a value that is not an Error', async () => {
     context = await mount()
-    const session = context.sessions.create()
+    const session = await createLiveSession(context, { id: SessionId('record-listener-throws-value') })
     const seen: SessionEvent[] = []
     context.on('session/event', (_session, event) => { seen.push(event) })
     // A Cordis listener may throw any value; the durability result stays a refusal.
@@ -155,7 +158,7 @@ describe('recordPreparedRequest', () => {
 
   it('bounds the durability wait and leaves the listener write uncancelled', async () => {
     context = await mount(30)
-    const session = context.sessions.create()
+    const session = await createLiveSession(context, { id: SessionId('record-bounded-wait') })
     const write = gate()
     let finished = false
     context.on('session/flush', async () => {
@@ -178,7 +181,7 @@ describe('recordPreparedRequest', () => {
 
   it('releases disposal when an owned flush never settles', async () => {
     context = await mount(30)
-    const session = context.sessions.create()
+    const session = await createLiveSession(context, { id: SessionId('record-unsettled-flush') })
     // Never settles: without the drain bound, disposal would hang and this case would time out.
     context.on('session/flush', () => new Promise<void>(() => {}))
 
@@ -209,7 +212,7 @@ describe('recordPreparedRequest', () => {
 
   it('refuses a malformed payload without appending a record', async () => {
     context = await mount()
-    const session = context.sessions.create()
+    const session = await createLiveSession(context, { id: SessionId('record-malformed-payload') })
     const seen: SessionEvent[] = []
     context.on('session/event', (_session, event) => { seen.push(event) })
 
@@ -235,7 +238,7 @@ describe('recordPreparedRequest', () => {
 
   it('stops admitting records once disposal begins', async () => {
     context = await mount()
-    const session = context.sessions.create()
+    const session = await createLiveSession(context, { id: SessionId('record-after-disposal') })
     const service = context.llmRequestRecord
     await context.fiber.dispose()
 

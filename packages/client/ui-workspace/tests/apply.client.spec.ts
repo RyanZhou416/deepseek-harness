@@ -603,7 +603,7 @@ describe('ui-workspace apply', () => {
 
     const archived = b.slots.entries('workspace.toast').find(row => row.options.key === 'archived')!
     const display = faceOf(archived) as ArchiveToastInjected
-    display.filterAction(b.locale.bind('workspace'), toast.dismissToast).onClick()
+    display.filterAction({ kind: 'archived', sessionId: sid('one'), seq: 1 }, b.locale.bind('workspace'), toast.dismissToast).onClick()
     expect(view.getSnapshot().archivedFilter).toBe('show')
     expect(b.refreshArchived).toHaveBeenCalledOnce()
 

@@ -1,12 +1,15 @@
 import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { JobId, type JobEvent, type JobEventListener, type JobStatus, type JobView } from '@deepseek-ai/dsh-jobs'
-import { SessionStore, type SessionId } from '@deepseek-ai/dsh-session'
+import type { Session, SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SessionActiveWorkTracker } from '../src/active-work.ts'
 import { SessionControlController } from '../src/control.ts'
 import type { SessionControlFrame } from '../src/types.ts'
 import {
+  createLiveSession,
+  MemorySessionDataService,
   mountAgentLoopTestDependencies,
   mountAgentLoopTestHarness,
 } from '@deepseek-ai/dsh-agent-loop-testkit'
@@ -22,7 +25,7 @@ afterEach(async () => {
 interface StubAgent {
   id: SessionId
   status: 'idle' | 'running'
-  readonly session: ReturnType<SessionStore['create']>
+  readonly session: Session
 }
 
 function makeJobView(id: string, owner: SessionId, status: JobStatus): JobView {
@@ -62,11 +65,11 @@ function createFakeServices(ctx: Context) {
     },
   } as never)
 
-  const addAgent = (id: SessionId, parent?: SessionId): StubAgent => {
-    const session = ctx.sessions.create(
+  const addAgent = async (id: SessionId, parent?: SessionId): Promise<StubAgent> => {
+    const session = await createLiveSession(ctx, {
       id,
-      parent === undefined ? undefined : { meta: { origin: 'subagent', parentSession: parent } },
-    )
+      ...parent === undefined ? {} : { meta: { origin: 'subagent' as const, parentSession: parent } },
+    })
     const stub: StubAgent = { id, status: 'idle', session }
     agentsMap.set(id, stub)
     ctx.emit('agent/created', { agent: stub as never, source: 'startup' })
@@ -113,13 +116,14 @@ describe('SessionActiveWorkTracker', () => {
     const ctx = new Context()
     ownedContexts.add(ctx)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(MemorySessionDataService)
     const fake = createFakeServices(ctx)
     const tracker = new SessionActiveWorkTracker(ctx)
     await Promise.resolve()
 
-    const root = fake.addAgent(sid('root'))
-    const child = fake.addAgent(sid('child'), root.id)
-    const grand = fake.addAgent(sid('grand'), child.id)
+    const root = await fake.addAgent(sid('root'))
+    const child = await fake.addAgent(sid('child'), root.id)
+    const grand = await fake.addAgent(sid('grand'), child.id)
 
     const events: { sessionId: SessionId; runningSubagents: number; runningJobs: number }[] = []
     tracker.onChange((sessionId, work) => {
@@ -172,7 +176,10 @@ describe('SessionActiveWorkTracker', () => {
     await mountAgentLoopTestDependencies(ctx)
     const loop = await mountAgentLoopTestHarness(ctx)
     const root = await loop.create(sid('ctrl-root'))
-    const childSession = ctx.sessions.create(sid('ctrl-child'), { meta: { origin: 'subagent', parentSession: root.id } })
+    const childSession = await createLiveSession(ctx, {
+      id: sid('ctrl-child'),
+      meta: { origin: 'subagent', parentSession: root.id },
+    })
 
     const jobA = makeJobView('job-a', childSession.id, 'running')
     const jobsMap = new Map<JobId, JobView>([[jobA.id, jobA]])
@@ -227,7 +234,8 @@ describe('SessionActiveWorkTracker', () => {
     const ctx = new Context()
     ownedContexts.add(ctx)
     await ctx.plugin(SessionStore)
-    const rootSession = ctx.sessions.create(sid('cycle-a'))
+    await ctx.plugin(MemorySessionDataService)
+    const rootSession = await createLiveSession(ctx, { id: sid('cycle-a') })
     const jobListeners = new Set<JobEventListener>()
     const runningJob = makeJobView('live-1', rootSession.id, 'running')
     const completedJob = makeJobView('done-1', rootSession.id, 'completed')
@@ -267,8 +275,11 @@ describe('SessionActiveWorkTracker', () => {
     expect(changes).not.toHaveBeenCalled()
 
     // Cyclic subagent ancestry stops without infinite loop.
-    const cyc1 = ctx.sessions.create(sid('cyc-1'), { meta: { origin: 'subagent', parentSession: sid('cyc-2') } })
-    ctx.sessions.create(sid('cyc-2'), { meta: { origin: 'subagent', parentSession: cyc1.id } })
+    const cyc1 = await createLiveSession(ctx, {
+      id: sid('cyc-1'),
+      meta: { origin: 'subagent', parentSession: sid('cyc-2') },
+    })
+    await createLiveSession(ctx, { id: sid('cyc-2'), meta: { origin: 'subagent', parentSession: cyc1.id } })
     const cycJob = makeJobView('cyc-job', cyc1.id, 'running')
     for (const listener of jobListeners) listener({ type: 'registered', job: cycJob })
     expect(tracker.forSession(cyc1.id)).toEqual({ runningSubagents: 0, runningJobs: 1 })

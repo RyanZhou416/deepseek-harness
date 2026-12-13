@@ -265,7 +265,7 @@ describe('package dependency scope', () => {
     expect(PACKAGE_DEPENDENCY_POLICY.peerRequiredHostExports['@deepseek-ai/dsh-session']).toEqual([
       'SESSION_FORMAT_VERSION', 'SessionLogOffset', 'buildForkSeed',
       'MESSAGE_PROJECTION_EVENT_TYPES', 'SessionSeq', 'assertSourceEventReferences', 'checkSessionLog',
-      'deriveEventMessage', 'needsInheritedSeedMarker', 'validateSessionEventData', 'validateSurfaceMetadata',
+      'deriveEventMessage', 'needsInheritedSeedMarker', 'resumeWindowFloor', 'validateSessionEventData', 'validateSurfaceMetadata',
     ])
     expect(PACKAGE_DEPENDENCY_POLICY.peerRequiredHostExports['@deepseek-ai/dsh-session-store'])
       .toEqual(['appendPluginRecord', 'pluginRecordOf', 'validateSessionLog'])

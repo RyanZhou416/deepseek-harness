@@ -1090,8 +1090,9 @@ describe('developer message history', () => {
 })
 
 describe('pending human revisions', () => {
-  it('keeps a saved draft out of model history until processed input replaces it', () => {
-    const session = Session.create(brandString<SessionId>('pending-revision'))
+  it('keeps a saved draft out of model history until processed input replaces it', async () => {
+    const ctx = await memoryContext()
+    const session = await fixtureSession(ctx, brandString<SessionId>('pending-revision'))
     const original = session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'original' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
     const draft = session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'draft' }], source: { kind: 'user', replacesUserMessage: original.seq, pendingRevision: true } }),
       { surfaceOp: { op: 'replace', startSeq: original.seq, endSeq: original.seq }, sourceEventSeqs: [original.seq] })
@@ -1101,11 +1102,13 @@ describe('pending human revisions', () => {
     session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'processed' }], source: { kind: 'user', replacesUserMessage: original.seq } }),
       { surfaceOp: { op: 'replace', startSeq: draft.seq, endSeq: draft.seq }, sourceEventSeqs: [draft.seq] })
     expect(session.deriveMessages().flatMap(message => message.content)).toEqual([{ type: 'text', text: 'processed' }])
-    expect(Session.create(session.id, session.snapshotEvents(), session.header).deriveMessages()).toEqual(session.deriveMessages())
+    const replayed = await fixtureSession(ctx, session.id, session.snapshotEvents(), session.header)
+    expect(replayed.deriveMessages()).toEqual(session.deriveMessages())
   })
 
-  it('rejects pending revisions that append or name a different original node', () => {
-    const session = Session.create(brandString<SessionId>('invalid-pending-revision'))
+  it('rejects pending revisions that append or name a different original node', async () => {
+    const ctx = await memoryContext()
+    const session = await fixtureSession(ctx, brandString<SessionId>('invalid-pending-revision'))
     const original = session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'original' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
     const pending = createUserMessage({ content: [{ type: 'text', text: 'draft' }], source: { kind: 'user', replacesUserMessage: SessionSeq(99), pendingRevision: true } })
     expect(() => session.append('user/message', pending, { surfaceOp: 'append' })).toThrow('pending user revision')
@@ -1114,7 +1117,7 @@ describe('pending human revisions', () => {
     })).toThrow('pending user revision')
     expect(session.deriveMessages()).toHaveLength(1)
     const invalid = JSON.stringify([{ ...original, data: { ...original.data, source: { kind: 'user', pendingRevision: false } } }])
-    expect(() => Session.create(session.id, JSON.parse(invalid) as SessionEvent[])).toThrow('pendingRevision must be true')
+    await expect(fixtureSession(ctx, session.id, JSON.parse(invalid) as SessionEvent[])).rejects.toThrow('pendingRevision must be true')
   })
 })
 

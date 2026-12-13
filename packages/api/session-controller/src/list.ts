@@ -561,7 +561,11 @@ export class ApiSessionList {
   private cachedProjections(header: SessionHeader): SessionProjectionHints | undefined {
     const cache = this.ctx.get('sessionProjectionCache')
     try {
-      return hintsOf('cached', cache?.cachedSnapshot(header, this.listedKeys(), this.excludedProjectionKeys)
+      const listed = this.listedKeys()
+      const current = cache !== undefined
+        ? cache.cachedSnapshot(header, listed, this.excludedProjectionKeys)
+        : this.ctx.get('sessionProjections')?.getProjectionsFromCache(header, listed)
+      return hintsOf('cached', current
         ?? this.predecessorTitle(header), this.hintValues)
     } catch (error) {
       this.ctx.logger.warn(`api-session.list: projection column for "${header.id}" failed; serving the row without it: ${String(error)}`)

@@ -21,8 +21,9 @@ import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import type { ModuleLoaderV2 } from '@deepseek-ai/cordis-plugin-loader'
 import Include from '@deepseek-ai/cordis-plugin-include'
-import * as sessionPlugin from '@deepseek-ai/dsh-session'
-import type { SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import * as recordPlugin from '@deepseek-ai/dsh-llm-request-record'
 import type { LlmRequestRecordService } from '@deepseek-ai/dsh-llm-request-record'
 
@@ -57,10 +58,15 @@ describe('llm-request-record through the shipped Loader', () => {
 
     context = new Context()
     context.baseUrl = pathToFileURL(root).href + '/'
+    // The session data provider is a test double, so it is mounted directly
+    // rather than composed from the fixture.
+    await context.plugin(MemorySessionDataService)
     await context.plugin(Loader)
     context.loader.builtins.include = Include
     const modules = new Map<string, unknown>([
-      ['@deepseek-ai/dsh-session', sessionPlugin],
+      // The fixture names the session store by its pre-split package; source
+      // module resolution is this map's job, not the artifact resolver's.
+      ['@deepseek-ai/dsh-session', SessionStore],
       ['@deepseek-ai/dsh-llm-request-record', recordPlugin],
     ])
     context.loader.internal = sourceModuleLoader(async (specifier) => {
@@ -73,12 +79,12 @@ describe('llm-request-record through the shipped Loader', () => {
     })
     await context.loader.await()
 
-    const sessions: SessionStore | undefined = context.get('sessions')
+    const sessions = context.get('sessions')
     const record: LlmRequestRecordService | undefined = context.get('llmRequestRecord')
     expect(sessions).toBeDefined()
     expect(record).toBeDefined()
 
-    const session = sessions!.create()
+    const session = await createLiveSession(context, { id: SessionId('loader-record') })
     let flushed = 0
     context.on('session/flush', () => { flushed += 1 })
 

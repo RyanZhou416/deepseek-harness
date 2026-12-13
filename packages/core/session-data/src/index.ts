@@ -18,7 +18,8 @@ export {
 } from './data.ts'
 export { SESSION_STATE_LOG_GAP, SESSION_STATE_VERSION_CONFLICT } from './state.ts'
 export type {
-  BuildForkCreationResult, ReadonlySessionData, SessionData, SessionDataCreateOptions, SessionDataReadOptions, SessionDataWriteOptions,
+  BuildForkCreationResult, ReadonlySessionData, SessionData, SessionDataCreateOptions, SessionDataReadOptions, SessionDataWindow,
+  SessionDataWriteOptions,
   SessionForkMeta, SessionForkOptions, SessionStateDefinition, SessionStateEntry, SessionStateHandle, SessionStateKeySelection,
   SessionStateMeta, SessionStateRegistration, SessionStateRegistrationResult, SessionStateSnapshot, SessionStoredStateRows,
 } from './data.ts'

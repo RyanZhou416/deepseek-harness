@@ -1,8 +1,10 @@
 /** History reads with `elideDetails`: emptied detail fields, an unchanged page cut, and complete live events. */
 import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
+import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { type SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import { afterEach, describe, expect, it } from 'vitest'
 import { assertSessionWireEvent } from '../src/client/session-wire-event.ts'
 import { elideRecordDetails } from '../src/history/details.ts'
@@ -77,7 +79,10 @@ async function fixture() {
   await installSessionReadTestServices(ctx)
   const history = new HistoryController(ctx)
   const web = new WebController(ctx, history, (observation) => { observation[Symbol.dispose]() })
-  const session = ctx.sessions.create(brandString<SessionId>('details-target'), { meta: { cwd: '/details-test' } })
+  const session = await createLiveSession(ctx, {
+    id: brandString<SessionId>('details-target'),
+    meta: { cwd: '/details-test' },
+  })
   const abort = new AbortController()
   aborters.push(abort)
   const address = { kind: 'session' as const, sessionId: session.id }

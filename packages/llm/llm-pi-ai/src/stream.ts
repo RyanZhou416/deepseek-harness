@@ -238,12 +238,14 @@ export function mapStopReason(
     case 'error': {
       const text = message.errorMessage ?? 'pi-ai stream error'
       // The code and every retry decision read the original text exactly as
-      // before. Only the display text is replaced, and only for a body pi-ai
-      // did not precede with its response status: such a body is the pool's
+      // before. Only the display text is replaced, and only for an in-band
+      // body without an HTTP response or leading status: such a body is the pool's
       // in-band message, shown as the pool composed it with no appended reason
       // and no invented fallback marker. A status-led dump stays verbatim so
       // the status this adapter reports for it survives in the failure row.
-      const display = LEADING_HTTP_STATUS.test(text) ? undefined : describeProviderError(text).message
+      const display = response !== undefined || LEADING_HTTP_STATUS.test(text)
+        ? undefined
+        : describeProviderError(text).message
       return {
         kind: 'error',
         failure: {

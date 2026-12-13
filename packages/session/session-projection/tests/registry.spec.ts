@@ -8,7 +8,8 @@
  */
 
 import {
-  checkpointRowsOf, createLiveSession, createUnpublishedSession, MemorySessionDataService, prepareStoredSession, restoreCheckpoint,
+  checkpointRowsOf, createLiveSession, createUnpublishedSession, MemorySessionDataService, prepareStoredSession,
+  replaySessionFixture, restoreCheckpoint,
 } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { DecodedSessionLog } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
@@ -23,7 +24,7 @@ import {
   type SessionSeqCursor,
 } from '@deepseek-ai/dsh-session'
 import type { Session as SessionInterface } from '@deepseek-ai/dsh-session'
-import SessionStore, { type Session } from '@deepseek-ai/dsh-session-store'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { ProjectionDefinition, ProjectionStateMeta } from '@deepseek-ai/dsh-session-projection'
@@ -175,32 +176,23 @@ describe('SessionProjectionRegistry drive', () => {
       const unit = marksUnit()
       const view = vi.spyOn(unit.wire, 'view')
       const stateParse = vi.spyOn(unit.stateSchema, 'parse')
-      void ctx.sessionProjections.register(unit)
-      void ctx.sessionProjections.register(stableViewUnit(state => state.value))
-      void ctx.sessionProjections.register(countUnit())
-      // oxlint-disable-next-line typescript/no-deprecated -- These cases assert the deprecated cached read itself.
-      expect(ctx.sessionProjections.cachedSnapshot(session)).toBeUndefined()
-      const complete = ctx.sessionProjections.snapshot(session)
+      await ctx.sessionProjections.register(unit)
+      await ctx.sessionProjections.register(stableViewUnit(state => state.value))
+      await ctx.sessionProjections.register(countUnit())
       const rows = ctx.sessionProjections.checkpoint(session)
       view.mockClear()
       stateParse.mockClear()
       const excluded = new Set(['test/marks'])
 
-      // oxlint-disable-next-line typescript/no-deprecated -- These cases assert the deprecated cached read itself.
-      expect(ctx.sessionProjections.cachedSnapshot(session, undefined, excluded)).toEqual({
-        asOfSeq: -1, values: { 'test/stable-view': { marks: [] } },
-      })
-      // oxlint-disable-next-line typescript/no-deprecated -- These cases assert the deprecated cached read itself.
-      expect(ctx.sessionProjections.cachedSnapshot(session, ['test/marks'], excluded)).toBeUndefined()
       expect(ctx.sessionProjections.viewCheckpoint(rows, undefined, excluded)).toEqual({
         'test/stable-view': { marks: [] },
       })
       expect(ctx.sessionProjections.viewCheckpoint(rows, ['test/marks'], excluded)).toEqual({})
       expect(view).not.toHaveBeenCalled()
       expect(stateParse).not.toHaveBeenCalled()
-      // oxlint-disable-next-line typescript/no-deprecated -- These cases assert the deprecated cached read itself.
-      expect(ctx.sessionProjections.cachedSnapshot(session, undefined, new Set(['unregistered']))).toEqual(complete)
-      expect(ctx.sessionProjections.snapshot(session)).toEqual(complete)
+      // An exclusion naming no registered key changes nothing.
+      expect(ctx.sessionProjections.viewCheckpoint(rows, undefined, new Set(['unregistered'])))
+        .toEqual(ctx.sessionProjections.viewCheckpoint(rows))
     } finally {
       await ctx.fiber.dispose()
     }
@@ -898,7 +890,7 @@ describe('SessionProjectionRegistry drive', () => {
     const count = await ctx.sessionProjections.register({ ...countUnit(), apply })
     expect(count.stateOf(session)).toBe(0)
     const seen: unknown[] = []
-    ctx.on('session/event', (target: Session) => {
+    ctx.on('session/event', (target: SessionInterface) => {
       try {
         seen.push(count.stateOf(target))
       } catch (error: unknown) {
@@ -1008,7 +1000,7 @@ describe('SessionProjectionRegistry drive', () => {
   it('stores checkpoint extensions beside unit rows and serves them to the Session hydrated from that checkpoint', async () => {
     const { ctx } = await harness()
     await ctx.sessionProjections.register(countUnit())
-    const session = Session.create(brandString<SessionId>('extension'))
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('extension') })
     session.append('turn/start', { turn: 1 })
     const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
     const exported = { nested: { value: 1 } }
@@ -1027,14 +1019,28 @@ describe('SessionProjectionRegistry drive', () => {
     expect('$ext:quiet' in rows || '$ext:broken' in rows).toBe(false)
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('"broken" failed'))
 
-    const restored = Session.create(session.id, session.snapshotEvents())
+    const events = await session.readEvents()
+    const restored = replaySessionFixture(ctx, {
+      id: session.id,
+      header: session.header,
+      events,
+      inheritedEventCount: session.inheritedEventCount,
+      eventState: 'shared-frozen',
+    })
     expect(ctx.sessionProjections.checkpointExtensionOf(restored, 'meter')).toBeUndefined()
-    ctx.sessionProjections.hydrate(restored, rows, restored.snapshotEvents(), SessionLogOffset(0))
+    ctx.sessionProjections.hydrate(restored, rows, await restored.readEvents(), SessionLogOffset(0))
     expect(ctx.sessionProjections.checkpointExtensionOf(restored, 'meter')).toEqual({ seq: session.seq - 1, value: exported })
     expect(ctx.sessionProjections.checkpointExtensionOf(restored, 'quiet')).toBeUndefined()
     expect(ctx.sessionProjections.checkpointExtensionOf(restored, 'unknown')).toBeUndefined()
-    const other = Session.create(brandString<SessionId>('no-extensions'), session.snapshotEvents())
-    ctx.sessionProjections.hydrate(other, { count: rows.count! }, other.snapshotEvents(), SessionLogOffset(0))
+    const otherHeader = { ...session.header, id: brandString<SessionId>('no-extensions') }
+    const other = replaySessionFixture(ctx, {
+      id: otherHeader.id,
+      header: otherHeader,
+      events,
+      inheritedEventCount: session.inheritedEventCount,
+      eventState: 'shared-frozen',
+    })
+    ctx.sessionProjections.hydrate(other, { count: rows.count! }, await other.readEvents(), SessionLogOffset(0))
     expect(ctx.sessionProjections.checkpointExtensionOf(other, 'meter')).toBeUndefined()
     dispose()
     dispose()
@@ -1309,7 +1315,7 @@ describe('SessionProjectionRegistry drive', () => {
     const count = await ctx.sessionProjections.register({ ...countUnit(), apply })
     await ctx.sessionProjections.register(marksUnit())
     const seen: number[] = []
-    ctx.on('session/event', (target: Session) => {
+    ctx.on('session/event', (target: SessionInterface) => {
       seen.push(count.stateOf(target))
     }, { prepend: true })
     const changed = vi.fn()
@@ -1353,7 +1359,7 @@ describe('SessionProjectionRegistry drive', () => {
     ctx.sessionProjections.onChanged(changed)
     // A listener ahead of the registry reads the unit, advancing its cell through the event first.
     const seen: MarksState[] = []
-    ctx.on('session/event', (target: Session) => { seen.push(marks.stateOf(target)) }, { prepend: true })
+    ctx.on('session/event', (target: SessionInterface) => { seen.push(marks.stateOf(target)) }, { prepend: true })
 
     const first = mark(session, ['a'])
     const second = mark(session, ['b'])
@@ -1408,7 +1414,7 @@ describe('SessionProjectionRegistry wire key enumeration', () => {
 describe('checkpoint extension validation', () => {
   it('omits a row whose exported value its validator rejects, and keeps an accepted one', async () => {
     const { ctx } = await harness()
-    const session = Session.create(brandString<SessionId>('extension-validate'))
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('extension-validate') })
     session.append('turn/start', { turn: 1 })
     const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
     ctx.sessionProjections.registerCheckpointExtension('rejected', {
@@ -1429,7 +1435,7 @@ describe('checkpoint extension validation', () => {
 
   it('treats a throwing validator as a rejection', async () => {
     const { ctx } = await harness()
-    const session = Session.create(brandString<SessionId>('extension-throwing-validator'))
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('extension-throwing-validator') })
     session.append('turn/start', { turn: 1 })
     const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
     ctx.sessionProjections.registerCheckpointExtension('throwing', {
@@ -1535,4 +1541,3 @@ describe('onEventChanged filter and pagedKey', () => {
     expect(neverCalled).not.toHaveBeenCalled()
   })
 })
-

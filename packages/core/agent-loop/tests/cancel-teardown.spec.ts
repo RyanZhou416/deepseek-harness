@@ -10,10 +10,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createDetachedSession, mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { ReactLoopAgent } from '../src/agent.ts'
 import { MockAdapter, textResponse } from './mock-adapter.ts'
 
@@ -32,7 +32,7 @@ async function harness(adapter: MockAdapter) {
   const ctx = new Context()
   cleanups.push(() => ctx.fiber.dispose())
   await mountAgentLoopTestDependencies(ctx)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   ctx.llm.registerAdapter(['mock'], adapter)
   return ctx
 }
@@ -99,7 +99,7 @@ describe('Agent.cancel() against an unwinding lifecycle', () => {
     cleanups.push(() => ctx.fiber.dispose())
     await mountAgentLoopTestDependencies(ctx)
     const id = SessionId('live-missing-projection')
-    const session = Session.create(id)
+    const session = await createDetachedSession(ctx, { id })
     ctx.effect(() => ctx.sessions.enter(session))
     let agent!: ReactLoopAgent
     await ctx.plugin(class {

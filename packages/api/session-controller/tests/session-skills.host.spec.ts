@@ -5,10 +5,11 @@ import { performance } from 'node:perf_hooks'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import { createLiveSession, MemorySessionDataService, provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createLiveSession, provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SESSION_FORMAT_VERSION, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import SessionStore from '@deepseek-ai/dsh-session-store'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { SessionQueryEngine, SessionQueryError } from '@deepseek-ai/dsh-session-query'
@@ -53,6 +54,7 @@ function metadata(
             ...options.workingDirectory === undefined ? {} : { workingDirectory: options.workingDirectory },
             ...options.agentPreset === undefined ? {} : { agentPreset: options.agentPreset },
           },
+          meta: {},
         },
       }
       : {},
@@ -70,7 +72,7 @@ function scriptedQuery(read: () => Promise<SessionMetadataObservation>) {
 async function context(): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(SessionStore)
-  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(AgentRegistry)
   provideWorkingDirectoryFixture(ctx, '/catalog/default')
@@ -364,7 +366,8 @@ describe('SessionSkillCatalog', () => {
         asOfSeq: stored.length - 1,
         values: { workingDirectory: '/cold/project', agentPreset: 'minimal' },
       }))
-      ctx.provide('sessionProjectionCache', { cachedSnapshot } as never)
+      // The stored open seeds its state cells from these rows; this fixture writes none.
+      ctx.provide('sessionProjectionCache', { cachedSnapshot, checkpointRowsFor: () => ({}) } as never)
       const list = vi.fn(() => Promise.resolve([{
         name: 'cold-review',
         description: 'Found through the retained preset scope.',

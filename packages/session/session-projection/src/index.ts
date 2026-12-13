@@ -327,6 +327,9 @@ interface ErasedDefinition {
     live: boolean
   } | undefined
   stateVersion: number
+  stateSchema: { parse(value: unknown): unknown }
+  init(header: SessionHeader, inheritedEventCount: SessionLogOffset): unknown
+  apply(state: unknown, event: SessionEvent): unknown
 }
 
 /** Per-session per-unit comparison point of the view pass and fixed live-drive view buffer. */
@@ -562,6 +565,9 @@ export class SessionProjectionRegistry extends Service {
           live: wire.live !== false,
         },
       stateVersion: definition.stateVersion,
+      stateSchema: definition.stateSchema,
+      init: (header, inheritedEventCount) => definition.init(header, inheritedEventCount),
+      apply: (state, event) => definition.apply(state as S, event),
     }
     if (!Number.isSafeInteger(definition.stateVersion) || definition.stateVersion < 0) {
       throw new Error(`session projection ${JSON.stringify(definition.key)} stateVersion must be a non-negative integer, got ${String(definition.stateVersion)}`)
@@ -580,6 +586,8 @@ export class SessionProjectionRegistry extends Service {
       if (existing === undefined || existing.refs === 0) {
         registration = { def: erased, cells: new WeakMap(), viewedCheckpoints: new WeakMap(), refs: 1 }
         this.viewCells.set(key, registration)
+        this.summaryKeySet = undefined
+        this.liveKeySet = undefined
       } else {
         if (existing.def.stateVersion !== erased.stateVersion) {
           throw new Error(`session projection key ${JSON.stringify(key)} is already registered at stateVersion ${String(existing.def.stateVersion)}; refusing to share it with stateVersion ${String(erased.stateVersion)}`)
@@ -1205,7 +1213,6 @@ export class SessionProjectionRegistry extends Service {
     // members dispatch while a read may already have folded the state past
     // them, so only the event at the log watermark labels a frame.
     if (event.seq !== session.seq - 1) return
-    const observed = this.listeners.size > 0 || this.eventListeners.size > 0
     const changes: { key: Extract<keyof SessionProjectionMap, string>; val: unknown }[] = []
     const view = session.readonlyView()
     try {

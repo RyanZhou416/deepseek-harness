@@ -11,13 +11,12 @@
  */
 
 import { z } from 'zod'
-import { consumeLosslessJsonTree, isJsonValue } from '@deepseek-ai/dsh-util-values'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { SessionLogOffset } from '@deepseek-ai/dsh-session'
+import { SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionId, SessionSeqCursor } from '@deepseek-ai/dsh-session'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 
-const checkpointSeq = z.number().int().gte(-1).transform((value): SessionSeqCursor =>
+const checkpointSeq = z.number().int().gte(-1).refine(value => !Object.is(value, -0), { message: 'checkpoint seq must not be -0' }).transform((value): SessionSeqCursor =>
   value === -1 ? -1 : SessionSeq(value))
 
 /**
@@ -27,11 +26,29 @@ const checkpointSeq = z.number().int().gte(-1).transform((value): SessionSeqCurs
  * says exactly how stale, and a `ver` mismatch against the live unit's
  * `stateVersion` discards it at read time (never a migration).
  */
-export const checkpointRow = z.object({
-  ver: z.number().int().nonnegative(),
-  seq: checkpointSeq,
-  val: z.custom<JsonValue>(isJsonValue, { message: 'checkpoint state must be losslessly JSON-serializable' }),
-})
+type CheckpointRow = { ver: number; seq: SessionSeqCursor; val: JsonValue }
+
+/** Whether a stored row has a non-negative integer `ver`, a `seq` cursor, and a `val`. */
+function isCheckpointRow(value: unknown): value is CheckpointRow {
+  if (typeof value !== 'object' || value === null) return false
+  const { ver, seq, val } = value as Record<string, unknown>
+  return Number.isSafeInteger(ver) && (ver as number) >= 0
+    && Number.isSafeInteger(seq) && (seq as number) >= -1 && !Object.is(seq, -0)
+    && val !== undefined
+}
+
+/**
+ * Whether a stored value is an object whose every own value is a checkpoint
+ * row. The check reads the decoded rows in place: it neither copies them nor
+ * walks `val`, so every state key, including `__proto__`, survives. `val`
+ * comes from the storage backend's JSON decoder; each projection validates
+ * it with its own `stateSchema` before use, and checkpoint writes reject
+ * state that is not lossless JSON.
+ */
+function isCheckpointRows(value: unknown): value is Record<string, CheckpointRow> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    && Object.values(value).every(isCheckpointRow)
+}
 
 /**
  * The stored-log identity a record is bound to: the immutable header fields
@@ -60,42 +77,19 @@ export const checkpointIdentity = z.object({
 /** The identity fields a record is bound to, inferred from {@link checkpointIdentity}. */
 export type CheckpointIdentity = z.infer<typeof checkpointIdentity>
 
-const parsedCheckpointRow = z.object({
-  ver: z.number().int().nonnegative(),
-  seq: checkpointSeq,
-  val: z.custom<JsonValue>(() => true),
-})
-
-const rawCheckpointRecord = z.object({
-  identity: checkpointIdentity,
-  rows: z.record(z.string(), checkpointRow),
-})
-
-const parsedCheckpointRecord = z.object({
-  identity: checkpointIdentity,
-  rows: z.record(z.string(), parsedCheckpointRow),
-})
-
-/** One stored per-session checkpoint record, inferred from {@link checkpointRecord}. */
-export type CheckpointRecord = z.infer<typeof rawCheckpointRecord>
-
 /**
  * One session's stored record: the log identity it was folded from plus its
  * checkpoint rows keyed by projection key. The whole record is replaced on
  * every write (whole-value discipline — the registry checkpoint is always
  * the complete per-session cut).
  */
-export const checkpointRecord: z.ZodType<CheckpointRecord> = z.unknown().transform((value, ctx) => {
-  const schema = consumeLosslessJsonTree(value) ? parsedCheckpointRecord : rawCheckpointRecord
-  const result = schema.safeParse(value)
-  if (!result.success) {
-    for (const issue of result.error.issues) {
-      ctx.addIssue({ code: 'custom', path: issue.path, message: issue.message })
-    }
-    return z.NEVER
-  }
-  return result.data
+export const checkpointRecord = z.object({
+  identity: checkpointIdentity,
+  rows: z.custom<Record<string, CheckpointRow>>(isCheckpointRows, { message: 'checkpoint rows must map keys to {ver, seq, val} rows' }),
 })
+
+/** One stored per-session checkpoint record, inferred from {@link checkpointRecord}. */
+export type CheckpointRecord = z.infer<typeof checkpointRecord>
 
 /**
  * The session-projcache domain spec. The `per-record` layout scopes version

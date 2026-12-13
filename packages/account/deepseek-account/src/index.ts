@@ -270,7 +270,8 @@ export class DeepSeekAccount extends TypertRemoteService {
   /**
    * Query unconsumed account notifications in server order without reading profile data.
    * @param client - identity of the requesting UI for this call; its language selects the server-authored message.
-   * @returns notifications with their next query delay, or null if signed out, the grant changed during the query, or the stored grant is parked.
+   * @returns notifications with their next query delay, or null if signed out,
+   *   the grant changed during the query, or the stored grant is parked.
    */
   @Remote
   async getNotifications(client: AccountClientMetadata): Promise<AccountNotificationBatch | null> {
@@ -379,7 +380,7 @@ export class DeepSeekAccount extends TypertRemoteService {
     } catch (error) {
       if (this.detailsLifetime !== lifetime) return null
       if (error instanceof AccountUnauthorizedError) {
-        await this.expireCredential(stored.token, lifetime)
+        await this.parkCredential(stored.token, 'needs-reauth', lifetime)
         return null
       }
       throw error

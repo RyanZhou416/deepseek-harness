@@ -342,6 +342,85 @@ export class SessionStateRegistry {
     }
   }
 
+  /**
+   * Whether `rows` contains a valid checkpoint row at or above `baseSeq - 1`
+   * (and at or below `endSeq`) for every live persisted state registration
+   * outside `ignoredKeys`.
+   * @param rows - persisted checkpoint rows decoded for the session header.
+   * @param baseSeq - first resident sequence of the trailing window.
+   * @param endSeq - last sequence present in the resident window.
+   * @param ignoredKeys - state keys seeded directly from the resume record instead of `rows`.
+   * @returns `true` when every required persisted state has a valid row covering the window floor.
+   */
+  coversWindowFloor(
+    rows: SessionStoredStateRows,
+    baseSeq: SessionLogOffset,
+    endSeq: SessionSeqCursor,
+    ignoredKeys: ReadonlySet<string>,
+  ): boolean {
+    const minSeq = baseSeq === 0 ? -1 : baseSeq - 1
+    for (const entry of this.entries.values()) {
+      if (entry.refs === 0) continue
+      if (ignoredKeys.has(entry.def.key)) continue
+      const { stateVersion, stateSchema } = entry.def
+      if (stateVersion === undefined || stateSchema === undefined) continue
+      const row = rows[entry.def.key]
+      if (row === undefined || row.ver !== stateVersion || row.seq < minSeq || row.seq > endSeq) return false
+      if (!stateSchema.safeParse(row.val).success) return false
+    }
+    return true
+  }
+
+  /**
+   * Seed one registered state cell at `seq` and advance it to the current log end.
+   * @param data - session or data view whose state cell is seeded.
+   * @param key - registered state key.
+   * @param state - pre-folded state value at `seq`.
+   * @param seq - sequence watermark of `state`.
+   * @returns `true` when the cell advances cleanly to the log end, or `false` on fold failure.
+   */
+  seedWindowState(data: Session | ReadonlySessionData, key: string, state: unknown, seq: SessionSeqCursor): boolean {
+    const entry = this.entries.get(key)
+    if (entry === undefined || entry.refs === 0) return true
+    const view = viewOf(data)
+    const end = cursorBefore(view.seq)
+    if (seq > end) return false
+    const cell: StateCell = { state: structuredClone(state), observedSeq: seq }
+    entry.cells.set(view, cell)
+    this.advanceCell(entry.def, cell, view, end)
+    if (cell.failure !== undefined) {
+      entry.cells.delete(view)
+      return false
+    }
+    return true
+  }
+
+  /**
+   * Seed one registered state cell from `init` starting at `floorSeq` and fold through the resident window.
+   * @param data - session or data view whose state cell is seeded.
+   * @param key - registered state key.
+   * @param floorSeq - inclusive start sequence from which the state resets cleanly.
+   * @returns `true` when the cell advances cleanly to the log end, or `false` on fold failure.
+   */
+  seedWindowFromFloor(data: Session | ReadonlySessionData, key: string, floorSeq: SessionLogOffset): boolean {
+    const entry = this.entries.get(key)
+    if (entry === undefined || entry.refs === 0) return true
+    const view = viewOf(data)
+    const end = cursorBefore(view.seq)
+    const startCursor: SessionSeqCursor = floorSeq === 0 ? -1 : SessionSeq(floorSeq - 1)
+    const cell: StateCell = {
+      state: entry.def.init(view.header, view.inheritedEventCount),
+      observedSeq: startCursor,
+    }
+    entry.cells.set(view, cell)
+    this.advanceCell(entry.def, cell, view, end)
+    if (cell.failure !== undefined) {
+      entry.cells.delete(view)
+      return false
+    }
+    return true
+  }
+
   /** The selected rows a live generation accepts, in row order; see {@link decodeCheckpoint}. */
   private decodeRows(rows: SessionStoredStateRows, keys: SessionStateKeySelection | undefined): DecodedRow[] {
     const selected = selectedKeys(keys)

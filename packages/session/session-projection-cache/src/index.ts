@@ -24,9 +24,10 @@ import z from '@deepseek-ai/schemastery'
 import { isJsonValue, snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import {
-  parseSessionResumeState, Session, SessionLogOffset, SessionSeq, windowResumeMismatch, windowResumeMismatchAsync,
+  parseSessionResumeState, resumeWindowFloor, SessionLogOffset, SessionSeq, windowResumeMismatch, windowResumeMismatchAsync,
 } from '@deepseek-ai/dsh-session'
 import type {
+  Session,
   SessionEvent,
   SessionHeader,
   SessionId,
@@ -37,7 +38,6 @@ import type {
   ProjectionCheckpoint,
   ProjectionKeySelection,
   ProjectionSnapshot,
-  SessionProjectionMap,
 } from '@deepseek-ai/dsh-session-projection'
 import type { Domain, KvTable } from '@deepseek-ai/dsh-storage-domain'
 import { projectionCacheDomainSpec, projectionCacheHintsDomainSpec } from './spec.ts'
@@ -155,7 +155,7 @@ export interface WindowResumePlan {
   matches(header: SessionHeader, inheritedEventCount: SessionLogOffset): boolean
 }
 
-export { checkpointIdentity, checkpointRecord, checkpointRow, projectionCacheDomainSpec } from './spec.ts'
+export { checkpointIdentity, checkpointRecord, projectionCacheDomainSpec } from './spec.ts'
 export type { CheckpointIdentity, CheckpointRecord } from './spec.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -255,7 +255,7 @@ interface DirtyState {
  * failures log a warning and the cache self-heals on the next write.
  */
 export class SessionProjectionCache extends Service {
-  static inject = ['storageDomain', 'sessionData', 'sessions']
+  static inject = ['storageDomain', 'sessionProjections', 'sessions']
 
   static Config: z<Config> = Config
 
@@ -449,7 +449,7 @@ export class SessionProjectionCache extends Service {
     if (!currentLifecycleMatches(record.identity, expected)) return undefined
     const snapshot = this.viewRecord(record, keys, excludeKeys)
     if (options?.hint === true && snapshot !== undefined) {
-      return { asOfSeq: snapshot.asOfSeq, values: this.ctx.sessionProjections.hintValues(snapshot.values) }
+      return { asOfSeq: snapshot.asOfSeq, values: this.ctx.sessionProjections.hintValues(snapshot.values), meta: snapshot.meta }
     }
     return snapshot
   }
@@ -483,7 +483,7 @@ export class SessionProjectionCache extends Service {
     const viewed = this.viewRecord(record, keys, excludeKeys)
     const hinted = viewed === undefined
       ? undefined
-      : { asOfSeq: viewed.asOfSeq, values: this.ctx.sessionProjections.hintValues(viewed.values) }
+      : { asOfSeq: viewed.asOfSeq, values: this.ctx.sessionProjections.hintValues(viewed.values), meta: viewed.meta }
     if (this.writeGeneration === generation) {
       this.rememberViewedHint(id, record.identity, record.rows, requested, hinted)
     }
@@ -684,7 +684,7 @@ export class SessionProjectionCache extends Service {
       if (!Object.hasOwn(values, key)) continue
       if (asOfSeq === undefined || row.seq < asOfSeq) asOfSeq = row.seq
     }
-    return asOfSeq === undefined ? undefined : { asOfSeq, values }
+    return asOfSeq === undefined ? undefined : { asOfSeq, values, meta: {} }
   }
 
   /**
@@ -749,13 +749,6 @@ export class SessionProjectionCache extends Service {
     // Written at the same cut as the unit rows, so a later resume can load only the trailing window of the log.
     const seqAtCut = session.seq
     const resumeAtCut = seqAtCut > 0 ? session.resumeState() : undefined
-    const snapshot = session.readonlyView().getStates()
-    const rows: Record<string, { ver: number; seq: SessionSeqCursor; val: unknown }> = {}
-    for (const [key, meta] of Object.entries(snapshot.meta)) {
-      // A state registered without a persisted form has no row.
-      if (meta.stateVersion === undefined) continue
-      rows[key] = { ver: meta.stateVersion, seq: meta.seq, val: structuredClone(snapshot.states[key]) }
-    }
     if (resumeAtCut !== undefined) {
       const mismatch = await this.auditResume(session, resumeAtCut, SessionSeq(seqAtCut - 1))
       if (mismatch === undefined) {
@@ -845,7 +838,7 @@ export class SessionProjectionCache extends Service {
     if (resume === undefined || resume.throughSeq !== row.seq) return undefined
     // A plugin rebuilding its state from the complete log would load all of it again.
     if (!this.ctx.sessionProjections.coversCheckpointExtensions(record.rows)) return undefined
-    const resumeFloor = Session.resumeWindowFloor(resume)
+    const resumeFloor = resumeWindowFloor(resume)
     // The unit floor is one event below the lowest usable row, the anchor that lets restore detect a shrunk log.
     const floor = Math.min(resumeFloor, this.ctx.sessionProjections.restoreFloor(record.rows) ?? resumeFloor)
     return {
@@ -1167,10 +1160,7 @@ export class SessionProjectionCache extends Service {
   ): Promise<void> {
     const detached = ownership.kind === 'borrowed' ? snapshotJsonValue(rows) : rows
     if (detached === undefined || (ownership.kind === 'owned' && !validateOwnedCheckpointRows(detached, ownership.reuse))) {
-  /** Replace one session's stored record with its log identity and a detached snapshot of `rows`. */
-  private async put(id: SessionId, identity: CheckpointIdentity, rows: CheckpointRows): Promise<void> {
-    const detached = snapshotJsonValue(rows)
-    if (detached === undefined) {
+      throw new TypeError('projection checkpoint is not losslessly JSON-serializable (a unit state violates the plain-JSON contract)')
     }
     // Registered at call time, before the write chain runs: the retention pass
     // checks this set immediately before its own replacement, so a checkpoint
@@ -1397,8 +1387,7 @@ function snapshotFromViewedHint(
     values[key] = row.val
     if (asOfSeq === undefined || row.seq < asOfSeq) asOfSeq = row.seq
   }
-  return asOfSeq === undefined ? undefined : { asOfSeq, values }
+  return asOfSeq === undefined ? undefined : { asOfSeq, values, meta: {} }
 }
 
 export default SessionProjectionCache
-

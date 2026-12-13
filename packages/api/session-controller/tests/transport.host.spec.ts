@@ -1,7 +1,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createScope } from '@deepseek-ai/dsh-scope'
-import { SESSION_FORMAT_VERSION, type SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent, SessionHeader, SurfaceIntent } from '@deepseek-ai/dsh-session'
 import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
 import SessionStore, { Session as SessionClass } from '@deepseek-ai/dsh-session-store'
@@ -862,7 +862,10 @@ describe('Session history and Web follow', () => {
       throughSeq: 0,
     }, signal())
     expect('projections' in page).toBe(false)
-    expect(childSnapshot).toHaveBeenCalledWith(childSession)
+    // The live read goes through the deprecated `snapshot` alias, which forwards
+    // the optional key selection even when the caller passed none.
+    expect(childSnapshot).toHaveBeenCalledOnce()
+    expect(childSnapshot.mock.calls[0]?.[0]).toBe(childSession)
   })
 
   it('keeps message-aligned pagination contiguous across replacement source-event references', async () => {

@@ -177,7 +177,7 @@ class TestPersistence extends SessionPersistence {
     return Promise.resolve({ header: structuredClone(entry.meta), revision: entryRevision(entry) })
   }
 
-  list(options?: {
+  async list(options?: {
     signal?: AbortSignal
     excludeSessionIds?: ReadonlySet<SessionIdType>
     excludeSubagentSessions?: boolean
@@ -193,7 +193,7 @@ class TestPersistence extends SessionPersistence {
         header: structuredClone(entry.meta),
         revision: entryRevision(entry),
       }))
-    TestPersistence.afterList?.()
+    await TestPersistence.afterList?.()
     return Promise.resolve(snapshots)
   }
 
@@ -619,7 +619,9 @@ describe('session-query exact reads', () => {
     expect(ordinary.map(record => record.header.id)).toEqual(['subagent-parent'])
 
     // A live child is excluded by the same option.
-    ctx.sessions.create(child.id, { meta: { createdAt: 2, origin: 'subagent', parentSession: parent.id } })
+    await createLiveSession(ctx, {
+      id: child.id, meta: { createdAt: 2, origin: 'subagent', parentSession: parent.id },
+    })
     expect((await ctx.sessionQuery.listSessions(undefined, { excludeSubagentSessions: true })).map(record => record.header.id))
       .toEqual(['subagent-parent'])
   })
@@ -1232,7 +1234,9 @@ describe('session-query exact reads', () => {
 
   it('reads one live event window without detaching the complete live log', async () => {
     const ctx = await liveContext({ readWindowMax: 2 })
-    const session = ctx.sessions.create(brandString<SessionId>('bounded-live-window'), { meta: { cwd: '/work' } })
+    const session = await createLiveSession(ctx, {
+      id: brandString<SessionId>('bounded-live-window'), meta: { cwd: '/work' },
+    })
     session.append('turn/start', { turn: 1 })
     const total = 2_000
     for (let index = 0; index < total; index += 1) {
@@ -1498,4 +1502,3 @@ describe('session-query exact reads', () => {
     await persistence.dispose()
   })
 })
-

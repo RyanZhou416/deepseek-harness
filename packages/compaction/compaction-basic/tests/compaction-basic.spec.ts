@@ -1095,7 +1095,7 @@ describe('compaction region transaction', () => {
 
   it('gives a resubmitted transaction a new attempt identity over identical inputs', async () => {
     const compact = service()
-    const session = conversation(4)
+    const session = await conversation(fixtureCtx, 4)
     const nodes = [...session.surface.nodes]
     const controller = new AbortController()
     const abortReason = new Error('aborted summary request')
@@ -1128,7 +1128,7 @@ describe('compaction region transaction', () => {
   it('keeps one attempt identity while a summary error is retried in its transaction', async () => {
     const ctx = createContext()
     const compact = service({ auto: false }, ctx)
-    const session = conversation(3)
+    const session = await conversation(ctx, 3)
     const nodes = [...session.surface.nodes]
     let recovered = false
     ctx.on('compaction/summary-error', () => {
@@ -1536,10 +1536,10 @@ describe('default one-shot summarizer', () => {
   })
 
   it('forwards the transaction attempt identity into the summary request', async () => {
-    const { adapter, compact } = await summarizerHarness([{ type: 'text', text: 'summary' }])
+    const { ctx, adapter, compact } = await summarizerHarness([{ type: 'text', text: 'summary' }])
     await compact.runSummarize(
       promptInput('history'),
-      agent(conversation(1), MODEL),
+      agent(await conversation(ctx, 1), MODEL),
       SIGNAL,
       'transaction-1',
     )
@@ -1548,8 +1548,8 @@ describe('default one-shot summarizer', () => {
   })
 
   it('leaves the summary request attempt identity unset without a transaction identity', async () => {
-    const { adapter, compact } = await summarizerHarness([{ type: 'text', text: 'summary' }])
-    await compact.runSummarize(promptInput('history'), agent(conversation(1), MODEL), SIGNAL)
+    const { ctx, adapter, compact } = await summarizerHarness([{ type: 'text', text: 'summary' }])
+    await compact.runSummarize(promptInput('history'), agent(await conversation(ctx, 1), MODEL), SIGNAL)
 
     expect(adapter.lastOptions).not.toHaveProperty('attemptNonce')
   })
@@ -1557,6 +1557,8 @@ describe('default one-shot summarizer', () => {
   it('keeps summarizing when prompt re-assembly fails', async () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionStore)
     await ctx.plugin(SessionProjectionRegistry)
     void new TokenMeter(ctx)
     await ctx.plugin(SystemPrompt)
@@ -1569,7 +1571,7 @@ describe('default one-shot summarizer', () => {
     ctx.llm.registerAdapter([MODEL], adapter)
     const compact = new ExposedCompactionEngine(ctx, { auto: false })
     try {
-      const session = conversation(1)
+      const session = await conversation(ctx, 1)
       await compact.runSummarize({ messages: [createSystemMessage('REPLAYED SYSTEM')] }, agent(session, MODEL))
       // A failed re-assembly only loses section identity; the replay still runs
       // and the adapter's exact-text fallback owns the harness paragraphs.

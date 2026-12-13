@@ -157,7 +157,7 @@ describe('ui-settings-general apply', () => {
     const c = await start()
     await c.ctx.configForms.describe().ensure()
     expect(c.ctx.slots.entries('settings.general.item').filter(row => row.locale === NS).map(row => row.options.id))
-      .toEqual(['developer-tools', 'session-create-model-override', 'current-version'])
+      .toEqual(['session-create-model-override'])
   }, COLD_BOOT_TIMEOUT_MS)
 
   it('registers the unattended-mode row only while its Host namespace is served and writes through its form', async ({ mock, start }) => {
@@ -172,7 +172,7 @@ describe('ui-settings-general apply', () => {
 
     c.ctx.configForms.describe().acceptView(unattendedModeView())
     await vi.waitFor(() => {
-      expect(generalRowIds(c)).toEqual(['developer-tools', 'unattended-mode', 'current-version'])
+      expect(generalRowIds(c)).toEqual(['unattended-mode'])
     })
     const row = c.ctx.slots.entries('settings.general.item').find(entry => entry.options.id === 'unattended-mode')!
     expect(row.options.order).toBe(15.5)

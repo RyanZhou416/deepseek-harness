@@ -16,6 +16,7 @@ import type {
   SessionHeader,
   SessionId,
   SessionLogOffset,
+  SessionResumeState,
   SessionSeq,
   SurfaceEventType,
   SurfaceIntent,
@@ -67,6 +68,20 @@ export interface Session {
    * complete stored prefix. This in-process capture offset is not persisted.
    */
   readonly firstLifecycleSeq: SessionLogOffset
+
+  /**
+   * First sequence currently resident in memory. Complete logs hold 0; a
+   * window-restored Session holds its window floor until prefix materialization.
+   */
+  readonly firstResidentSeq: SessionLogOffset
+
+  /**
+   * Snapshot the incremental fold state needed to resume this Session from a
+   * trailing window of its log on a later process.
+   * @returns a detached, JSON-serializable resume state through `seq - 1`.
+   * @throws when the log is empty.
+   */
+  resumeState(): SessionResumeState
 
   /**
    * Return the immutable event stored at one exact sequence number.

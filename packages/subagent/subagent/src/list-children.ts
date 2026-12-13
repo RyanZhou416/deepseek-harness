@@ -27,9 +27,9 @@ export type SubagentDescendantListEntry = SubagentListEntry & {
 /** Options for reading one parent's direct catalog. */
 export interface ListChildrenOptions {
   /**
-   * Allow cold Sessions to serve their durable `subagentCatalog` checkpoint
-   * via `observeSessionMetadata` before falling back to a full log fold.
-   * Live Sessions always serve their exact in-memory cut.
+   * Retained for caller compatibility: `listChildren` always checks the live
+   * or durable cached `subagentCatalog` projection before falling back to a
+   * full log observation.
    */
   readonly allowCached?: boolean
 }
@@ -74,7 +74,7 @@ export interface ResolvedContinuableDescendant {
  * @param ctx - context carrying the Session store, projections, and optional persistence and query services.
  * @param parentSessionId - parent whose direct children are requested.
  * @param signal - cancellation for stored reads and the Session observation.
- * @param options - optional cache-first hint for cold Sessions.
+ * @param _options - retained compatibility options; cache-first lookup is always active.
  * @returns direct-child rows in parent catalog event order.
  * @throws {@link SubagentError} when query or catalog projection is unavailable.
  */
@@ -82,16 +82,13 @@ export async function listChildren(
   ctx: Context,
   parentSessionId: SessionId,
   signal?: AbortSignal,
-  options?: ListChildrenOptions,
+  _options?: ListChildrenOptions,
 ): Promise<SubagentCatalogEntry[]> {
   const readOptions = signal === undefined ? {} : { signal }
-  // A cold parent's durable catalog answers without folding its log; the exact
-  // observation below remains the fallback when that checkpoint is absent.
-  if (options?.allowCached === true && ctx.get('sessions')?.get(parentSessionId) === undefined) {
-    const projected = await catalogProjection(ctx, parentSessionId, readOptions).catch(() => undefined)
-    if (!signal?.aborted && projected?.values.subagentCatalog !== undefined && !('error' in projected)) {
-      return projected.values.subagentCatalog
-    }
+  // An unreadable projection falls back to the observation's normal Session diagnostics.
+  const projected = await catalogProjection(ctx, parentSessionId, readOptions).catch(() => undefined)
+  if (!signal?.aborted && projected?.values.subagentCatalog !== undefined && !('error' in projected)) {
+    return projected.values.subagentCatalog
   }
   const query = ctx.get('sessionQuery')
   if (query === undefined) {

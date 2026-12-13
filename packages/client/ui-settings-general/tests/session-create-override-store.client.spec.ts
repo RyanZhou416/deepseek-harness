@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { SessionCreateOverrideCatalogStore } from '../src/client/session-create-override-store.ts'
 
 function context(modelCatalog: ReturnType<typeof vi.fn>) {
-  return { remote: { session: { modelCatalog } } } as never
+  return { remote: { models: { catalog: modelCatalog } } } as never
 }
 
 describe('SessionCreateOverrideCatalogStore', () => {

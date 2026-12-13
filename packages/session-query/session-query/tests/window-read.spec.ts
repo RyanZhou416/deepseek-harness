@@ -6,13 +6,14 @@
 
 import { Context } from '@deepseek-ai/cordis'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, {
+import {
   SESSION_FORMAT_VERSION,
   SessionId,
   SessionLogOffset,
   SessionSeq,
 } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import type { SessionWindow, SessionWindowRequest } from '@deepseek-ai/dsh-session-persistence'
 import type { ProjectionSnapshot } from '@deepseek-ai/dsh-session-projection'
 import { SessionQueryError } from '@deepseek-ai/dsh-session-query'
@@ -172,6 +173,7 @@ describe('SessionQueryEngine.readWindow projection checkpoint baseline', () => {
     const baseline: ProjectionSnapshot = {
       asOfSeq: SessionSeq(3),
       values: { title: 'checkpointed' },
+      meta: {},
     }
     const cachedSnapshot = vi.fn().mockReturnValue(baseline)
     ctx.provide('sessionProjectionCache', { cachedSnapshot } as never)
@@ -194,6 +196,7 @@ describe('SessionQueryEngine.readWindow projection checkpoint baseline', () => {
     const baseline: ProjectionSnapshot = {
       asOfSeq: SessionSeq(4),
       values: { title: 'checkpointed' },
+      meta: {},
     }
     ctx.provide('sessionProjectionCache', { cachedSnapshot: () => baseline } as never)
 
@@ -209,6 +212,7 @@ describe('SessionQueryEngine.readWindow projection checkpoint baseline', () => {
     const baseline: ProjectionSnapshot = {
       asOfSeq: SessionSeq(expected.cursor),
       values: { title: 'checkpointed' },
+      meta: {},
     }
     ctx.provide('sessionProjectionCache', { cachedSnapshot: () => baseline } as never)
 
@@ -224,6 +228,7 @@ describe('SessionQueryEngine.readWindow projection checkpoint baseline', () => {
     const cachedSnapshot = vi.fn((): ProjectionSnapshot => ({
       asOfSeq: SessionSeq(4),
       values: { title: 'checkpointed' },
+      meta: {},
     }))
     ctx.provide('sessionProjectionCache', { cachedSnapshot } as never)
 
@@ -241,6 +246,7 @@ describe('SessionQueryEngine.readWindow projection checkpoint baseline', () => {
     const baseline: ProjectionSnapshot = {
       asOfSeq: SessionSeq(expected.cursor + 1),
       values: { title: 'ahead' },
+      meta: {},
     }
     ctx.provide('sessionProjectionCache', { cachedSnapshot: () => baseline } as never)
 

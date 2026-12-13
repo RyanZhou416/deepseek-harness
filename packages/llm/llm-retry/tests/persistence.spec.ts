@@ -73,7 +73,7 @@ describe('JSONL retry-event persistence', () => {
   it('round-trips a producer-forbidden failure through the durable attempt and turn close', async () => {
     const ctx = await backend()
     try {
-      const session = ctx.sessions.create(brandString<SessionId>('retry-jsonl-forbid'))
+      const session = await createLiveSession(ctx, { id: brandString<SessionId>('retry-jsonl-forbid') })
       const handle = await ctx.sessionPersistence.create(session.header)
       const failure = {
         message: 'client protocol version refused',

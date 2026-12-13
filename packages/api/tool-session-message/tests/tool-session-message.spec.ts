@@ -3,11 +3,15 @@ import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { LlmAdapter, MessageId, ToolCallId, createUserMessage, type StreamChunk } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
+import { checkSessionLog, SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import {
+  createLiveSession,
+  MemorySessionDataService,
   mountAgentLoopTestDependencies,
   mountAgentLoopTestHarness,
 } from '@deepseek-ai/dsh-agent-loop-testkit'
@@ -31,6 +35,10 @@ afterEach(async () => {
   context = undefined
 })
 
+/** Detached data for hand-built observations; its state reads fold in memory. */
+const detached = new Context()
+new MemorySessionDataService(detached)
+
 /**
  * Wrap a header and event log in the observation lease the query service hands out.
  * @param header - Session header the status query reads.
@@ -38,20 +46,26 @@ afterEach(async () => {
  * @returns the synthetic observation for the mocked query.
  */
 function observationOf(header: SessionHeader, events: readonly SessionEvent[]): SessionObservation {
+  const data = new ArraySessionData(
+    checkSessionLog(header.id, header, undefined, undefined, 'snapshot'),
+    detached.sessionData,
+  ).readonlyView()
   const observation: SessionObservation = {
     source: 'live',
     header,
     inheritedEventCount: SessionLogOffset(0),
     events,
     cursor: events.length === 0 ? -1 : events[events.length - 1]!.seq,
+    data,
     retain: () => observation,
     [Symbol.dispose]() {},
   }
   return observation
 }
 
-function makeAgent(ctx: Context, id: string, cwd?: string, origin?: 'subagent'): Agent {
-  const session = ctx.sessions.create(SessionId(id), {
+async function makeAgent(ctx: Context, id: string, cwd?: string, origin?: 'subagent'): Promise<Agent> {
+  const session = await createLiveSession(ctx, {
+    id: SessionId(id),
     meta: {
       ...(cwd === undefined ? {} : { cwd }),
       ...(origin === undefined ? {} : { origin, parentSession: SessionId('unrelated-parent') }),
@@ -79,6 +93,7 @@ async function setup(sessionCreateOverride?: SessionCreateModelOverride) {
   const ctx = new Context()
   context = ctx
   await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(projectionRegistryFixture)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(SystemPrompt)
@@ -222,8 +237,8 @@ describe('dsh-tool-session-message', () => {
 
   it('creates an independent Session and wakes its initial attributed task after copying permissions', async () => {
     const { ctx, create, permissions, resolveAgent } = await setup()
-    const sender = makeAgent(ctx, 'creator-session', '/workspace')
-    const target = makeAgent(ctx, 'new-independent-session', '/workspace')
+    const sender = await makeAgent(ctx, 'creator-session', '/workspace')
+    const target = await makeAgent(ctx, 'new-independent-session', '/workspace')
     await ctx.agents.register(sender)
     await ctx.agents.register(target)
     create.mockResolvedValueOnce({ sessionId: target.id })
@@ -255,8 +270,8 @@ describe('dsh-tool-session-message', () => {
 
   it('applies a title and pin, and honors the requested model for this Session only', async () => {
     const { ctx, create, rename, selectModel, workspace } = await setup()
-    const sender = makeAgent(ctx, 'creator-with-options', '/workspace')
-    const target = makeAgent(ctx, 'created-with-options', '/workspace')
+    const sender = await makeAgent(ctx, 'creator-with-options', '/workspace')
+    const target = await makeAgent(ctx, 'created-with-options', '/workspace')
     await ctx.agents.register(sender)
     await ctx.agents.register(target)
     create.mockResolvedValueOnce({ sessionId: target.id })
@@ -292,8 +307,8 @@ describe('dsh-tool-session-message', () => {
     const { ctx, create, selectModel } = await setup({
       provider: 'other-provider', model: 'requested-model', reasoningEffort: 'high',
     })
-    const sender = makeAgent(ctx, 'configured-override-creator', '/workspace')
-    const target = makeAgent(ctx, 'configured-override-target', '/workspace')
+    const sender = await makeAgent(ctx, 'configured-override-creator', '/workspace')
+    const target = await makeAgent(ctx, 'configured-override-target', '/workspace')
     await ctx.agents.register(sender)
     await ctx.agents.register(target)
     create.mockResolvedValueOnce({ sessionId: target.id })
@@ -318,7 +333,7 @@ describe('dsh-tool-session-message', () => {
 
   it('archives, pins, unpins, and renames an exact Session and reports actual state', async () => {
     const { ctx, workspace, rename } = await setup()
-    const caller = makeAgent(ctx, 'workspace-tool-caller', '/workspace')
+    const caller = await makeAgent(ctx, 'workspace-tool-caller', '/workspace')
     await ctx.agents.register(caller)
 
     const archived = await runSessionTool(ctx, 'session', { action: 'archive', session_id: 'archived-session' }, caller)
@@ -347,8 +362,8 @@ describe('dsh-tool-session-message', () => {
 
   it('rejects a blank created name', async () => {
     const { ctx, create } = await setup()
-    const sender = makeAgent(ctx, 'option-validation-creator', '/workspace')
-    const target = makeAgent(ctx, 'option-validation-target', '/workspace')
+    const sender = await makeAgent(ctx, 'option-validation-creator', '/workspace')
+    const target = await makeAgent(ctx, 'option-validation-target', '/workspace')
     await ctx.agents.register(sender)
     await ctx.agents.register(target)
     create.mockResolvedValue({ sessionId: target.id })
@@ -359,9 +374,9 @@ describe('dsh-tool-session-message', () => {
 
   it('rejects delegated creators, missing workspaces, blank tasks, custom permissions, and cancellation before creation', async () => {
     const { ctx, create, permissions } = await setup()
-    const delegated = makeAgent(ctx, 'delegated-creator', '/workspace', 'subagent')
-    const noCwd = makeAgent(ctx, 'missing-cwd')
-    const root = makeAgent(ctx, 'valid-creator', '/workspace')
+    const delegated = await makeAgent(ctx, 'delegated-creator', '/workspace', 'subagent')
+    const noCwd = await makeAgent(ctx, 'missing-cwd')
+    const root = await makeAgent(ctx, 'valid-creator', '/workspace')
     await ctx.agents.register(delegated)
     await ctx.agents.register(noCwd)
     await ctx.agents.register(root)
@@ -381,8 +396,8 @@ describe('dsh-tool-session-message', () => {
 
   it('reports the created id but never starts work when the caller stops before admission', async () => {
     const { ctx, create } = await setup()
-    const sender = makeAgent(ctx, 'creator-stopping', '/workspace')
-    const target = makeAgent(ctx, 'created-but-unstarted', '/workspace')
+    const sender = await makeAgent(ctx, 'creator-stopping', '/workspace')
+    const target = await makeAgent(ctx, 'created-but-unstarted', '/workspace')
     const unregister = await ctx.agents.register(sender)
     await ctx.agents.register(target)
     create.mockImplementationOnce(async () => {
@@ -399,8 +414,8 @@ describe('dsh-tool-session-message', () => {
 
   it('does not deliver if the caller changes permissions during creation', async () => {
     const { ctx, create, permissions } = await setup()
-    const sender = makeAgent(ctx, 'creator-changing-permissions', '/workspace')
-    const target = makeAgent(ctx, 'unstarted-after-permission-change', '/workspace')
+    const sender = await makeAgent(ctx, 'creator-changing-permissions', '/workspace')
+    const target = await makeAgent(ctx, 'unstarted-after-permission-change', '/workspace')
     await ctx.agents.register(sender)
     await ctx.agents.register(target)
     permissions.current.mockReturnValueOnce('workspace-write').mockReturnValueOnce('custom')
@@ -416,7 +431,7 @@ describe('dsh-tool-session-message', () => {
 
   it('finds independent Session ids by untrusted title without activating delegated children', async () => {
     const { ctx, listCandidates, listSessions, resolveAgent, workspace } = await setup()
-    const caller = makeAgent(ctx, 'finder-caller', '/workspace')
+    const caller = await makeAgent(ctx, 'finder-caller', '/workspace')
     await ctx.agents.register(caller)
     listCandidates.mockResolvedValueOnce([
       {
@@ -470,8 +485,8 @@ describe('dsh-tool-session-message', () => {
 
   it('queries one exact Session status without activating it', async () => {
     const { ctx, observeSession, listSessions, workspace } = await setup()
-    const caller = makeAgent(ctx, 'status-query-caller', '/workspace')
-    const target = makeAgent(ctx, 'status-query-target', '/workspace')
+    const caller = await makeAgent(ctx, 'status-query-caller', '/workspace')
+    const target = await makeAgent(ctx, 'status-query-target', '/workspace')
     await ctx.agents.register(caller)
     await ctx.agents.register(target)
     observeSession.mockResolvedValue(observationOf(target.session.header, []))
@@ -499,7 +514,7 @@ describe('dsh-tool-session-message', () => {
 
   it('validates Session discovery and renders an empty match', async () => {
     const { ctx, listCandidates } = await setup()
-    const caller = makeAgent(ctx, 'finder-validation', '/workspace')
+    const caller = await makeAgent(ctx, 'finder-validation', '/workspace')
     const unregister = await ctx.agents.register(caller)
     const find = (query: string, signal = new AbortController().signal) => executeModelTool(ctx, {
       signal,
@@ -524,8 +539,8 @@ describe('dsh-tool-session-message', () => {
 
   it('delivers to an unrelated live subagent and records the exact sender', async () => {
     const { ctx, resolveAgent } = await setup()
-    const sender = makeAgent(ctx, 'sender-session', '/sender')
-    const target = makeAgent(ctx, 'target-session', '/other-workspace', 'subagent')
+    const sender = await makeAgent(ctx, 'sender-session', '/sender')
+    const target = await makeAgent(ctx, 'target-session', '/other-workspace', 'subagent')
     await ctx.agents.register(sender)
     await ctx.agents.register(target)
 
@@ -614,7 +629,7 @@ describe('dsh-tool-session-message', () => {
 
   it('allows self-addressing without a policy exception', async () => {
     const { ctx } = await setup()
-    const sender = makeAgent(ctx, 'self-session', '/workspace')
+    const sender = await makeAgent(ctx, 'self-session', '/workspace')
     await ctx.agents.register(sender)
 
     const result = await execute(ctx, {
@@ -628,8 +643,8 @@ describe('dsh-tool-session-message', () => {
 
   it('cold-resumes an ordinary Session before durable context injection', async () => {
     const { ctx, resolveAgent } = await setup()
-    const sender = makeAgent(ctx, 'cold-sender', '/workspace-a')
-    const target = makeAgent(ctx, 'cold-target', '/workspace-b')
+    const sender = await makeAgent(ctx, 'cold-sender', '/workspace-a')
+    const target = await makeAgent(ctx, 'cold-target', '/workspace-b')
     await ctx.agents.register(sender)
     resolveAgent.mockImplementationOnce(async () => {
       await ctx.agents.register(target)
@@ -648,7 +663,7 @@ describe('dsh-tool-session-message', () => {
 
   it('reports a Session Controller resolution failure without delivery', async () => {
     const { ctx, resolveAgent } = await setup()
-    const sender = makeAgent(ctx, 'missing-target-sender', '/workspace')
+    const sender = await makeAgent(ctx, 'missing-target-sender', '/workspace')
     await ctx.agents.register(sender)
     resolveAgent.mockResolvedValueOnce({
       error: new RemoteError('session/not-found', 'target session not found', {
@@ -667,8 +682,8 @@ describe('dsh-tool-session-message', () => {
 
   it('rejects delivery when the sender stops during cold target activation', async () => {
     const { ctx, resolveAgent } = await setup()
-    const sender = makeAgent(ctx, 'stopping-sender', '/workspace')
-    const target = makeAgent(ctx, 'sender-race-target', '/workspace')
+    const sender = await makeAgent(ctx, 'stopping-sender', '/workspace')
+    const target = await makeAgent(ctx, 'sender-race-target', '/workspace')
     const unregisterSender = await ctx.agents.register(sender)
     resolveAgent.mockImplementationOnce(async () => {
       await ctx.agents.register(target)
@@ -688,8 +703,8 @@ describe('dsh-tool-session-message', () => {
 
   it('rejects delivery when the resolved target stops before insertion', async () => {
     const { ctx, resolveAgent } = await setup()
-    const sender = makeAgent(ctx, 'target-race-sender', '/workspace')
-    const target = makeAgent(ctx, 'stopping-target', '/workspace')
+    const sender = await makeAgent(ctx, 'target-race-sender', '/workspace')
+    const target = await makeAgent(ctx, 'stopping-target', '/workspace')
     await ctx.agents.register(sender)
     resolveAgent.mockImplementationOnce(async () => {
       const unregisterTarget = await ctx.agents.register(target)
@@ -709,7 +724,7 @@ describe('dsh-tool-session-message', () => {
 
   it('fails before delivery for missing identity, blank input, cancellation, or stale sender', async () => {
     const { ctx } = await setup()
-    const sender = makeAgent(ctx, 'validation-sender', '/workspace')
+    const sender = await makeAgent(ctx, 'validation-sender', '/workspace')
     const unregister = await ctx.agents.register(sender)
 
     await expect(execute(ctx, { session_id: 'target', message: 'message' }))
@@ -731,8 +746,8 @@ describe('dsh-tool-session-message', () => {
 
   it('reports pending-context terminal blocking without waking the target', async () => {
     const { ctx, observeSession } = await setup()
-    const caller = makeAgent(ctx, 'status-caller', '/caller')
-    const target = makeAgent(ctx, 'status-target', '/target')
+    const caller = await makeAgent(ctx, 'status-caller', '/caller')
+    const target = await makeAgent(ctx, 'status-target', '/target')
     Object.assign(target, { status: 'running' })
     await ctx.agents.register(caller)
     await ctx.agents.register(target)
@@ -771,7 +786,7 @@ describe('dsh-tool-session-message', () => {
 
   it('validates status identity and reports an offline unknown pair', async () => {
     const { ctx, observeSession } = await setup()
-    const caller = makeAgent(ctx, 'status-validation-caller', '/caller')
+    const caller = await makeAgent(ctx, 'status-validation-caller', '/caller')
     const unregister = await ctx.agents.register(caller)
     observeSession.mockResolvedValue(observationOf(caller.session.header, []))
     const status = (args: unknown, signal = new AbortController().signal) => executeModelTool(ctx, {

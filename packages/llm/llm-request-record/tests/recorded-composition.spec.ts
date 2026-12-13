@@ -24,8 +24,10 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SessionRequestRecordProvider, { reconstructRequestSystem } from '@deepseek-ai/dsh-llm-request-record'
 import type { LlmRequestRecordPayload } from '@deepseek-ai/dsh-llm-request-record'
 
@@ -110,6 +112,7 @@ async function mount(): Promise<{ ctx: Context; file: string }> {
   directory = await mkdtemp(join(tmpdir(), 'llm-request-record-'))
   const file = join(directory, 'session.jsonl')
   const ctx = new Context()
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionRequestRecordProvider, { flushTimeoutMs: 2_000 })
   new FileRecordingPersistence(file).attach(ctx)
@@ -120,7 +123,7 @@ async function mount(): Promise<{ ctx: Context; file: string }> {
 describe('recorded composition', () => {
   it('selects one attempt of several from the bytes that reached the file', async () => {
     const { ctx, file } = await mount()
-    const session = ctx.sessions.create()
+    const session = await createLiveSession(ctx, { id: SessionId('recorded-several-attempts') })
 
     const first = await ctx.llmRequestRecord.recordPreparedRequest(
       { sessionId: session.id },
@@ -147,7 +150,7 @@ describe('recorded composition', () => {
 
   it('writes the complete record the reader depends on', async () => {
     const { ctx, file } = await mount()
-    const session = ctx.sessions.create()
+    const session = await createLiveSession(ctx, { id: SessionId('recorded-complete-record') })
 
     const outcome = await ctx.llmRequestRecord.recordPreparedRequest({ sessionId: session.id }, payload())
     if (!outcome.ok) throw new Error('the attempt must be recorded')
@@ -169,7 +172,7 @@ describe('recorded composition', () => {
 
   it('answers a later reader with no live session at all', async () => {
     const { ctx, file } = await mount()
-    const session = ctx.sessions.create()
+    const session = await createLiveSession(ctx, { id: SessionId('recorded-later-reader') })
     const outcome = await ctx.llmRequestRecord.recordPreparedRequest({ sessionId: session.id }, payload())
     if (!outcome.ok) throw new Error('the attempt must be recorded')
     await ctx.fiber.dispose()

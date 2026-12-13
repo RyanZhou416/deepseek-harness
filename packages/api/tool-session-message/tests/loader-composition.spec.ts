@@ -12,9 +12,11 @@ import type { SessionController } from '@deepseek-ai/dsh-api-session-controller'
 import type SessionReferenceResolver from '@deepseek-ai/dsh-session-reference'
 import type { SessionQueryEngine } from '@deepseek-ai/dsh-session-query'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import * as ToolSessionMessage from '../src/index.ts'
 import { executeModelTool } from './execute-call.ts'
 import { projectionRegistryFixture, toolExecutorFixture } from './host-services.ts'
@@ -34,7 +36,8 @@ describe('tool-session-message through a real Loader composition', () => {
     root = await mkdtemp(join(tmpdir(), 'dsh-tool-session-message-loader-'))
     const configPath = join(root, 'cordis.yml')
     await writeFile(configPath, [
-      "- name: '@deepseek-ai/dsh-session'",
+      '- name: fixture-session-data',
+      "- name: '@deepseek-ai/dsh-session-store'",
       '- name: fixture-session-projections',
       "- name: '@deepseek-ai/dsh-agent'",
       "- name: '@deepseek-ai/dsh-system-prompt'",
@@ -58,7 +61,8 @@ describe('tool-session-message through a real Loader composition', () => {
       version: 'v2',
       async import(specifier: string) {
         switch (specifier) {
-          case '@deepseek-ai/dsh-session': return { default: SessionStore }
+          case '@deepseek-ai/dsh-session-store': return { default: SessionStore }
+          case 'fixture-session-data': return { default: MemorySessionDataService }
           case '@deepseek-ai/dsh-agent': return { default: AgentRegistry }
           case '@deepseek-ai/dsh-system-prompt': return { default: SystemPrompt }
           case '@deepseek-ai/dsh-tools': return { default: ToolRuntime }
@@ -134,8 +138,8 @@ describe('tool-session-message through a real Loader composition', () => {
       'session_query',
     ])
 
-    const senderSession = context.sessions.create(SessionId('loader-sender'), { meta: { cwd: '/sender' } })
-    const targetSession = context.sessions.create(SessionId('loader-target'), { meta: { cwd: '/target' } })
+    const senderSession = await createLiveSession(context, { id: SessionId('loader-sender'), meta: { cwd: '/sender' } })
+    const targetSession = await createLiveSession(context, { id: SessionId('loader-target'), meta: { cwd: '/target' } })
     const sender = { id: senderSession.id, session: senderSession, status: 'idle', ctx: context } as Agent
     const send = vi.fn<Agent['send']>()
     const target = {

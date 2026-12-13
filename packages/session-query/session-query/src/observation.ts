@@ -17,7 +17,6 @@ import {
   SESSION_QUERY_DEFAULT_PREPARED_SESSION_CACHE_SIZE,
   SessionQueryError,
 } from './config.ts'
-import { readColdSessionLog, type ColdSessionLog } from './cold-read.ts'
 
 /** One exact immutable Session cut retained for the caller's read lifetime. */
 export interface SessionObservation extends Disposable {
@@ -171,14 +170,7 @@ export class SessionObservationReader {
       }
       let entry = this.cachedEntry(persistence.identity, sessionId, snapshot.revision)
       if (entry === undefined) {
-        const loaded = await this.loadSource(persistence, sessionId, signal)
-        throwIfObservationAborted(signal)
-        const attached = this.ctx.sessions.get(sessionId)
-        if (attached !== undefined) return this.live(attached, projectionMode, projectionKeys)
-        // The handle marks persisted events as adoptable; synthetic closers
-        // are owned by this read, so the combined seed needs no copy.
-        const seed = loaded.events
-        let session: Session
+        let data: ReadonlySessionData
         try {
           data = await this.loadSource(sessionId, signal)
         } catch (error: unknown) {
@@ -210,6 +202,8 @@ export class SessionObservationReader {
       let projections: ProjectionSnapshot | undefined
       try {
         projections = projectionMode === 'none' ? undefined : this.preparedProjections(entry, projectionKeys)
+        // A unit stopped by a failed transition fails the read as its own fold did.
+        if (projections !== undefined && 'error' in projections) throw projections.error
       } catch (error: unknown) {
         throw new SessionQueryError(
           `failed to project session "${sessionId}": ${errorMessage(error)}`,
@@ -262,6 +256,8 @@ export class SessionObservationReader {
     let projections: ProjectionSnapshot | undefined
     try {
       projections = this.ctx.get('sessionProjections')?.snapshot(session, projectionKeys)
+      // A unit stopped by a failed transition fails the read as its own fold did.
+      if (projections !== undefined && 'error' in projections) throw projections.error
     } catch (error: unknown) {
       throw new SessionQueryError(
         `failed to project session "${session.id}": ${errorMessage(error)}`,
@@ -420,6 +416,8 @@ export class SessionObservationReader {
         : projectionKeys === undefined
           ? this.ctx.get('sessionProjections')?.snapshot(session)
           : this.ctx.get('sessionProjections')?.snapshot(session, projectionKeys)
+      // A unit stopped by a failed transition fails the read as its own fold did.
+      if (projections !== undefined && 'error' in projections) throw projections.error
     } catch (error: unknown) {
       throw new SessionQueryError(
         `failed to project session "${session.id}": ${errorMessage(error)}`,

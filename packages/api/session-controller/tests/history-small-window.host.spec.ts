@@ -1,8 +1,9 @@
 /** Coverage of the small stored-Session bypass on the stored-history window path. */
 
 import { Context } from '@deepseek-ai/cordis'
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, {
+import {
   SESSION_FORMAT_VERSION,
   SessionId,
   SessionLogOffset,
@@ -18,6 +19,7 @@ import {
 } from '@deepseek-ai/dsh-session-persistence'
 import type { ProjectionSnapshot } from '@deepseek-ai/dsh-session-projection'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { SessionHistoryController } from './history-test-controller.ts'
 import type {
@@ -26,7 +28,7 @@ import type {
   SessionPage,
   SessionPageRequest,
 } from '../src/types.ts'
-import { installSessionReadTestServices } from './test-remote.ts'
+import { installSessionReadTestServices, observationData } from './test-remote.ts'
 
 const SESSION = SessionId('history-small-window')
 /** Documented small-artifact threshold: strictly below it a window is skipped. */
@@ -110,6 +112,7 @@ function observationOf(
     events: [...events],
     cursor: SessionSeq(events.at(-1)?.seq ?? -1),
     ...projections === undefined ? {} : { projections },
+    ...observationData(meta),
     retain: () => observation,
     [Symbol.dispose]: () => {},
   }
@@ -117,6 +120,11 @@ function observationOf(
 }
 
 type WindowRead = (id: SessionId, request?: SessionWindowRequest) => Promise<SessionWindow | undefined>
+
+/** The projection block a history frame carries: an exact host snapshot without its state metadata. */
+function wireBlock(snapshot: ProjectionSnapshot): Pick<ProjectionSnapshot, 'asOfSeq' | 'values'> {
+  return { asOfSeq: snapshot.asOfSeq, values: snapshot.values }
+}
 
 /** One stored-generation double: tail windows, plus backwards windows when enabled. */
 function windowBackend(
@@ -158,6 +166,7 @@ interface FixtureOptions {
 async function fixture(options: FixtureOptions = {}) {
   const ctx = new Context()
   await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
   installSessionReadTestServices(ctx)
   const readWindow = vi.fn(options.readWindow ?? (async () => undefined))
   const stat = vi.fn(async (id: SessionId): Promise<SessionPersistenceSnapshot | undefined> => {
@@ -226,7 +235,7 @@ function frameSeqs(frame: Extract<SessionFollowFrame, { readonly type: 'snapshot
 describe('Session history for a small stored source', () => {
   it('opens the complete observation without reading a window', async () => {
     const events = conversation()
-    const exact: ProjectionSnapshot = { asOfSeq: SessionSeq(events.length - 1), values: { title: 'exact' } }
+    const exact: ProjectionSnapshot = { asOfSeq: SessionSeq(events.length - 1), values: { title: 'exact' }, meta: {} }
     const small = await fixture({ sizeBytes: 4_096, observation: observationOf(events, exact) })
     const complete = await fixture({ probe: 'absent', observation: observationOf(events, exact) })
 
@@ -239,7 +248,7 @@ describe('Session history for a small stored source', () => {
     expect(frame.cursor).toBe(events.length - 1)
     expect(frame.hasMore).toBe(reference.hasMore)
     expect(frame.hasMore).toBe(false)
-    expect(frame.projections).toEqual(exact)
+    expect(frame.projections).toEqual(wireBlock(exact))
     expect(frame.projections?.asOfSeq).toBe(frame.cursor)
     expect(small.readWindow).not.toHaveBeenCalled()
     expect(small.observeSession).toHaveBeenCalledOnce()
@@ -274,7 +283,7 @@ describe('Session history for a small stored source', () => {
   it('reports an interrupted tail turn exactly like the complete source', async () => {
     const events = interruptedConversation()
     const cursor = events.at(-1)?.seq ?? -1
-    const exact: ProjectionSnapshot = { asOfSeq: SessionSeq(cursor), values: {} }
+    const exact: ProjectionSnapshot = { asOfSeq: SessionSeq(cursor), values: {}, meta: {} }
     const small = await fixture({ sizeBytes: 8_192, observation: observationOf(events, exact) })
     const complete = await fixture({ probe: 'absent', observation: observationOf(events, exact) })
 
@@ -289,7 +298,7 @@ describe('Session history for a small stored source', () => {
     expect(events.at(-1)?.data).toEqual({ turn: 3, reason: { kind: 'interrupted' } })
     expect(frame.records.at(-1)?.event.type).toBe('turn/end')
     expect(frame.hasMore).toBe(false)
-    expect(frame.projections).toEqual(exact)
+    expect(frame.projections).toEqual(wireBlock(exact))
     expect(small.readWindow).not.toHaveBeenCalled()
   })
 })
@@ -301,6 +310,7 @@ describe('Session history for a large stored source', () => {
       asOfSeq: SessionSeq(1),
       // A stored block seeds clients only when it carries every registered client-visible key.
       values: { title: 'checkpointed', sessionListMetadata: { blank: true, lastPromptAt: null } },
+      meta: {},
     }
     const readWindow = vi.fn(windowBackend(header(), events, { beforeSeq: true }))
     const large = await fixture({ sizeBytes: 8 * 1024 * 1024, readWindow, checkpoint })
@@ -309,7 +319,7 @@ describe('Session history for a large stored source', () => {
     expect(readWindow).toHaveBeenCalledOnce()
     expect(large.stat).toHaveBeenCalledOnce()
     expect(large.observeSession).not.toHaveBeenCalled()
-    expect(frame.projections).toEqual(checkpoint)
+    expect(frame.projections).toEqual(wireBlock(checkpoint))
     expect(frameSeqs(frame)).toEqual(events.map(event => event.seq))
 
     const page = await loadPage(large.history, { throughSeq: 5, beforeSeq: 6 })
@@ -327,16 +337,16 @@ describe('Session history for a large stored source', () => {
     const stored = balanced.slice(0, -1)
     expect(balanced.at(-1)?.seq).toBe(stored.length)
     const readWindow = vi.fn(windowBackend(header(), stored, { beforeSeq: true }))
-    const checkpoint: ProjectionSnapshot = { asOfSeq: SessionSeq(6), values: {} }
+    const checkpoint: ProjectionSnapshot = { asOfSeq: SessionSeq(6), values: {}, meta: {} }
     const windowed = await fixture({
       sizeBytes: 8 * 1024 * 1024,
       readWindow,
       checkpoint,
-      observation: observationOf(balanced, { asOfSeq: SessionSeq(balanced.length - 1), values: {} }),
+      observation: observationOf(balanced, { asOfSeq: SessionSeq(balanced.length - 1), values: {}, meta: {} }),
     })
     const complete = await fixture({
       probe: 'absent',
-      observation: observationOf(balanced, { asOfSeq: SessionSeq(balanced.length - 1), values: {} }),
+      observation: observationOf(balanced, { asOfSeq: SessionSeq(balanced.length - 1), values: {}, meta: {} }),
     })
 
     const frame = await openSnapshot(windowed.history)
@@ -393,7 +403,7 @@ describe('Session history for a large stored source', () => {
 describe('Session history size probe scope', () => {
   it('never probes a live Session', async () => {
     const live = await fixture({ sizeBytes: 4_096 })
-    const session = live.ctx.sessions.create(undefined, { meta: { cwd: '/workspace' } })
+    const session = await createLiveSession(live.ctx, { id: SessionId('history-small-window-live'), meta: { cwd: '/workspace' } })
 
     const page = await live.history.page(
       { address: { kind: 'session', sessionId: session.id }, throughSeq: -1 },

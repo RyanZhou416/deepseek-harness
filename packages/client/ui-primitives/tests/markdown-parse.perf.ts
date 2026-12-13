@@ -17,11 +17,9 @@
 
 import { fromMarkdown } from 'mdast-util-from-markdown'
 import { gfmFromMarkdown } from 'mdast-util-gfm'
-import { mathFromMarkdown } from 'mdast-util-math'
 import { gfm } from 'micromark-extension-gfm'
-import { math } from 'micromark-extension-math'
 import { cjkFriendlyStrong } from '../src/client/markdown/cjkFriendlyStrong.ts'
-import { mathCompatibility } from '../src/client/markdown/mathCompatibility.ts'
+import { math, mathFromMarkdown } from '../src/client/markdown/math.ts'
 
 /** Target source sizes in code units; generation rounds each up to a whole cycle. */
 const TARGET_SIZES = [100_000, 1_000_000, 4_000_000] as const
@@ -70,7 +68,7 @@ interface SizeResult {
 /** Parse one block with the renderer's settled grammar; the result is discarded. */
 function parseSettled(text: string): void {
   void fromMarkdown(text, {
-    extensions: [gfm(), cjkFriendlyStrong(), mathCompatibility(), math()],
+    extensions: [gfm(), cjkFriendlyStrong(), math(text)],
     mdastExtensions: [gfmFromMarkdown(), mathFromMarkdown()],
   })
 }

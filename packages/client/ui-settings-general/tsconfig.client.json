@@ -22,6 +22,7 @@
     { "path": "../locale/tsconfig.client.json" },
     { "path": "../connection/tsconfig.client.json" },
     { "path": "../../api/remotes/tsconfig.client.json" },
+    { "path": "../../api/settings-controller" },
     { "path": "../ui-sidebar" },
     { "path": "../shortcuts/tsconfig.client.json" },
     { "path": "../modules" },

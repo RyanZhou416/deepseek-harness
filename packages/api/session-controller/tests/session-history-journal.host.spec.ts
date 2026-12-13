@@ -117,7 +117,10 @@ function pageEvents(page: SessionPage): SessionWireEvent[] {
 describe('Session history raw journal', () => {
   it('releases the complete opening observation while its follow remains active', async () => {
     const { ctx } = await harness()
-    const session = ctx.sessions.create(undefined, { meta: { cwd: '/workspace' } })
+    const session = await createLiveSession(ctx, {
+      id: brandString<SessionId>('journal-released-opening'),
+      meta: { cwd: '/workspace' },
+    })
     const originalObserve = ctx.sessionQuery.observeSession.bind(ctx.sessionQuery)
     const disposed = vi.fn()
     vi.spyOn(ctx.sessionQuery, 'observeSession').mockImplementation(async (...args) => {
@@ -145,7 +148,10 @@ describe('Session history raw journal', () => {
 
   it('releases Agent opening retention after delivering the first follow frame', async () => {
     const { ctx } = await harness()
-    const session = ctx.sessions.create(undefined, { meta: { cwd: '/workspace' } })
+    const session = await createLiveSession(ctx, {
+      id: brandString<SessionId>('journal-retention-release'),
+      meta: { cwd: '/workspace' },
+    })
     const release = vi.fn()
     const retain = vi.fn(() => release)
     const history = new WebController(ctx, new HistoryController(ctx), (observation) => { observation[Symbol.dispose]() }, 0, retain)

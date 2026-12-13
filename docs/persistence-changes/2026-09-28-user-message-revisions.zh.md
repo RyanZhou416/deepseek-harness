@@ -27,24 +27,24 @@ id: 2026-09-28-user-message-revisions
 baseline: false
 changes:
   - root: "event:agent/inbox/spliced"
-    previous: "2026-11-24-todo-reminder-source"
-    after: "54d67cc93cfaaad4c5297ada2c7fe4ea43e11a8333d86142ac3c19cd26f8d728"
+    previous: "2026-11-25-latest-reminder-source"
+    after: "46d5cf9bb9d393cf132009c5b88a13300597c577ed7a74a29afd73713e578437"
     decision: same-version
   - root: "event:developer/message"
-    previous: "2026-11-24-todo-reminder-source"
-    after: "5c7141680a932a4178523f28ee0eda8af3f038ce9ac1636bf0cf9297d386444a"
+    previous: "2026-11-25-latest-reminder-source"
+    after: "0374ffb654e21a303d07330a7ce2b2b4c393af01cecc669eee83f78858266e26"
     decision: same-version
   - root: "event:llm/request-record"
     previous: "2026-10-15-claude-request-record-and-retry-disposition"
     after: "07a2d3cebb38b31956542cb5da3004c8ee5965bde94558a4a3b160882c753ea5"
     decision: same-version
   - root: "event:session/title-llm-request"
-    previous: "2026-11-24-todo-reminder-source"
-    after: "01a819a06dfa377fc2f960add75fb7bf30d270906ac6e2a572d25914c63a86fb"
+    previous: "2026-11-25-latest-reminder-source"
+    after: "dc2adc37de7c33454b8a8e6d737b485857b4e2d497f36f7f81faed89903407b1"
     decision: same-version
   - root: "event:user/message"
-    previous: "2026-11-24-todo-reminder-source"
-    after: "71f1404c544be0de6c4250e0864637c0d03a6b2052b58ac1c24f1fb23dee556b"
+    previous: "2026-11-25-latest-reminder-source"
+    after: "aaaa44ccd414bc2e406fe0b8303637fd82857b31e1afd764ce48f1665252fa91"
     decision: same-version
 ```
 

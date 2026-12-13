@@ -10,6 +10,7 @@ import Include from '@deepseek-ai/cordis-plugin-include'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import * as sessionDataPlugin from '@deepseek-ai/dsh-session-data-persisted'
 import * as sessionProjectionPlugin from '@deepseek-ai/dsh-session-projection'
 import * as systemPromptPlugin from '@deepseek-ai/dsh-system-prompt'
 import * as toolsPlugin from '@deepseek-ai/dsh-tools'
@@ -35,6 +36,8 @@ describe('ask_user_question real Loader composition', () => {
     await writeFile(configPath, [
       // The system prompt registers as a projection provider over this seam,
       // so the composition mounts it before the prompt and tool rows.
+      '- id: session-data',
+      '  name: cordis:sessionData',
       '- id: session-projection',
       '  name: cordis:sessionProjections',
       '- id: system-prompt',
@@ -58,6 +61,7 @@ describe('ask_user_question real Loader composition', () => {
     await ctx.plugin(Loader)
     Object.assign(ctx.loader.builtins, {
       include: Include,
+      sessionData: sessionDataPlugin,
       sessionProjections: sessionProjectionPlugin,
       systemPrompt: systemPromptPlugin,
       tools: toolsPlugin,

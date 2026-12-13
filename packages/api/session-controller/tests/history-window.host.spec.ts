@@ -1,8 +1,9 @@
 /** Independent coverage of the stored-history window fast path and its exact fallbacks. */
 
 import { Context } from '@deepseek-ai/cordis'
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, {
+import {
   SESSION_FORMAT_VERSION,
   SessionId,
   SessionLogOffset,
@@ -12,6 +13,7 @@ import type { Session, SessionEvent, SessionHeader } from '@deepseek-ai/dsh-sess
 import type { SessionWindow, SessionWindowRequest } from '@deepseek-ai/dsh-session-persistence'
 import type { ProjectionSnapshot } from '@deepseek-ai/dsh-session-projection'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { SessionHistoryController } from './history-test-controller.ts'
 import type {
@@ -20,7 +22,7 @@ import type {
   SessionPage,
   SessionPageRequest,
 } from '../src/types.ts'
-import { installSessionReadTestServices } from './test-remote.ts'
+import { installSessionReadTestServices, observationData } from './test-remote.ts'
 
 const SESSION = SessionId('history-window-integration')
 
@@ -104,6 +106,7 @@ function observationOf(
     events: [...events],
     cursor: SessionSeq(events.at(-1)?.seq ?? -1),
     ...projections === undefined ? {} : { projections },
+    ...observationData(meta),
     retain: () => observation,
     [Symbol.dispose]: () => {},
   }
@@ -111,6 +114,11 @@ function observationOf(
 }
 
 type WindowRead = (id: SessionId, request?: SessionWindowRequest) => Promise<SessionWindow | undefined>
+
+/** The projection block a history frame carries: an exact host snapshot without its state metadata. */
+function wireBlock(snapshot: ProjectionSnapshot): Pick<ProjectionSnapshot, 'asOfSeq' | 'values'> {
+  return { asOfSeq: snapshot.asOfSeq, values: snapshot.values }
+}
 
 interface WindowBackendOptions {
   /** Whether this backend can end a window at a caller-supplied `beforeSeq`. */
@@ -225,11 +233,12 @@ describe('Session history follow from a stored window', () => {
       asOfSeq: SessionSeq(1),
       // A stored block seeds clients only when it carries every registered client-visible key.
       values: { title: 'checkpointed', sessionListMetadata: { blank: true, lastPromptAt: null } },
+      meta: {},
     }
     const readWindow = vi.fn(windowBackend(header(), events))
     const windowed = await fixture({ readWindow, checkpoint })
     const complete = await fixture({
-      observation: observationOf(events, { asOfSeq: SessionSeq(events.length - 1), values: {} }),
+      observation: observationOf(events, { asOfSeq: SessionSeq(events.length - 1), values: {}, meta: {} }),
     })
 
     const fromWindow = await openSnapshot(windowed.history, request)
@@ -240,7 +249,7 @@ describe('Session history follow from a stored window', () => {
     expect(fromWindow.hasMore).toBe(fromObservation.hasMore)
     expect(fromWindow.header.id).toBe(SESSION)
     // The checkpoint keeps its stored watermark instead of the opening cursor.
-    expect(fromWindow.projections).toEqual(checkpoint)
+    expect(fromWindow.projections).toEqual(wireBlock(checkpoint))
     expect(fromWindow.projections?.asOfSeq).toBe(1)
     expect(fromWindow.projections?.asOfSeq).not.toBe(fromWindow.cursor)
     expect(windowed.observeSession).not.toHaveBeenCalled()
@@ -255,7 +264,7 @@ describe('Session history follow from a stored window', () => {
   it('falls back to the exact observation when the stored tail cannot cover the page', async () => {
     const events = conversation()
     const readWindow = vi.fn(windowBackend(header(), events, { maxEvents: 4 }))
-    const exact: ProjectionSnapshot = { asOfSeq: SessionSeq(events.length - 1), values: { title: 'exact' } }
+    const exact: ProjectionSnapshot = { asOfSeq: SessionSeq(events.length - 1), values: { title: 'exact' }, meta: {} }
     const windowed = await fixture({ readWindow, observation: observationOf(events, exact) })
 
     const frame = await openSnapshot(windowed.history)
@@ -265,7 +274,7 @@ describe('Session history follow from a stored window', () => {
     expect(windowed.observeSession).toHaveBeenCalledOnce()
     expect(frameSeqs(frame)).toEqual(events.map(event => event.seq))
     expect(frame.hasMore).toBe(false)
-    expect(frame.projections).toEqual(exact)
+    expect(frame.projections).toEqual(wireBlock(exact))
     expect(frame.projections?.asOfSeq).toBe(frame.cursor)
   })
 
@@ -382,7 +391,7 @@ describe('Session history page from a stored window', () => {
   it('opens the cold follow from the window without a projection block, while pages stay windowed', async () => {
     const events = conversation()
     const readWindow = vi.fn(windowBackend(header(), events, { beforeSeq: true }))
-    const exact: ProjectionSnapshot = { asOfSeq: SessionSeq(11), values: { title: 'exact' } }
+    const exact: ProjectionSnapshot = { asOfSeq: SessionSeq(11), values: { title: 'exact' }, meta: {} }
     const windowed = await fixture({ readWindow, observation: observationOf(events, exact) })
 
     // Negative control: the bounded window answers the opening, so the
@@ -457,11 +466,12 @@ describe('Session history live Sessions', () => {
     )
     const ctx = new Context()
     await ctx.plugin(SessionStore)
+    await ctx.plugin(MemorySessionDataService)
     installSessionReadTestServices(ctx)
     ctx.provide('sessionPersistence', { readWindow } as never)
     const history = new SessionHistoryController(ctx, (observation) => { observation[Symbol.dispose]() })
     onTestFinished(() => ctx.fiber.dispose())
-    const session = ctx.sessions.create(undefined, { meta: { cwd: '/workspace' } })
+    const session = await createLiveSession(ctx, { id: SESSION, meta: { cwd: '/workspace' } })
     const events = appendConversation(session)
     const cold = await fixture({ observation: observationOf(events, undefined, session.header) })
     const pageRequest = { throughSeq: events.length - 1, beforeSeq: events.length, maxMessages: 3 }

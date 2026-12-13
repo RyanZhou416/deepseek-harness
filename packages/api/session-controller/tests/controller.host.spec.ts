@@ -4,12 +4,18 @@ import { Context } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createDetachedSession, createLiveSession, mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import {
+  createLiveSession,
+  MemorySessionDataService,
+  mountAgentLoopTestDependencies,
+  mountAgentLoopTestHarness,
+} from '@deepseek-ai/dsh-agent-loop-testkit'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { type LlmAttemptId, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type TypertGatewayService from '@deepseek-ai/dsh-api-gateway'
 import { SESSION_FORMAT_VERSION, type SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
-import SessionStore from '@deepseek-ai/dsh-session-store'
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
+import SessionStore, { Session as SessionClass } from '@deepseek-ai/dsh-session-store'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
@@ -303,9 +309,16 @@ describe('SessionController facade', () => {
     })
     const apiError = vi.fn()
     ctx.on('api-session/error', apiError)
-    const scratch = await createDetachedSession(ctx, {
-      id: brandString<SessionId>('window-events'), meta: { cwd: '/workspace' },
-    })
+    // A scratch Session over independent memory data appends the window events;
+    // the fixture's persistence double serves stored reads only.
+    const scratchCtx = new Context()
+    onTestFinished(() => scratchCtx.fiber.dispose())
+    new MemorySessionDataService(scratchCtx)
+    const scratch = SessionClass.fromData(new ArraySessionData({
+      header: { ...header, id: brandString<SessionId>('window-events') },
+      inheritedEventCount: SessionLogOffset(0),
+      events: [],
+    }, scratchCtx.sessionData), { mode: 'create' })
     const events = [scratch.append('turn/start', { turn: 1 }), scratch.append('turn/end', { turn: 1, reason: { kind: 'completed' } })]
     const readWindow = vi.spyOn(ctx.sessionQuery, 'readWindow').mockResolvedValue({
       window: { header, inheritedEventCount: SessionLogOffset(0), events, cursor: 1, hasMore: false },
@@ -387,7 +400,7 @@ describe('SessionController facade', () => {
     } as never)
     vi.spyOn(ctx.sessionQuery, 'observeSessionMetadata').mockResolvedValue({
       header,
-      projections: { asOfSeq: SessionSeq(5), values: { agentPreset: 'standard' } },
+      projections: { asOfSeq: SessionSeq(5), values: { agentPreset: 'standard' }, meta: {} },
     })
     const tailEvents: SessionEvent[] = [
       { type: 'turn/end', seq: SessionSeq(6), time: 1, data: { turn: 1, reason: { kind: 'completed' } } },
@@ -439,7 +452,7 @@ describe('SessionController facade', () => {
       } as never)
       vi.spyOn(ctx.sessionQuery, 'observeSessionMetadata').mockResolvedValue({
         header,
-        projections: { asOfSeq: SessionSeq(10), values: { agentPreset: null } },
+        projections: { asOfSeq: SessionSeq(10), values: { agentPreset: null }, meta: {} },
       })
       const cursor = scenario === 'too-far' ? 1_000 : scenario === 'shrunk' ? 3 : 10
       vi.spyOn(ctx.sessionQuery, 'readWindow').mockResolvedValue({

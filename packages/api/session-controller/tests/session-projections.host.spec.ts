@@ -17,7 +17,7 @@ import AgentRegistry from '@deepseek-ai/dsh-agent'
 import { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { agentPresetProjectionDefinition } from '@deepseek-ai/dsh-agent-preset-registry'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { buildForkSeed, SESSION_FORMAT_VERSION, type SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
+import { buildForkSeed, SESSION_FORMAT_VERSION, SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import type { Session, SessionEvent, SessionHeader, UserMessage } from '@deepseek-ai/dsh-session'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
@@ -716,21 +716,23 @@ describe('session.list projections column', () => {
       open: load,
     }) as never)
     let seenKeys: unknown
-    // The carrier hands the listed header through as the identity witness.
-    vi.spyOn(ctx.sessionProjections, 'getProjectionsFromCache').mockImplementation((meta, keys) => {
-      seenKeys = keys
-      return meta.id === coldId && meta.createdAt === 5
-        ? {
-          asOfSeq: SessionSeq(7),
-          values: {
-            'test/last-user': { text: 'cached' },
-            sessionListMetadata: { blank: false, lastPromptAt: 6 },
-            title: 'Cached title',
-          },
-          meta: {},
-        }
-        : undefined
-    })
+    ctx.provide('sessionProjectionCache', {
+      // The carrier hands the listed header through as the identity witness.
+      cachedSnapshot: (meta: { id: unknown; createdAt: number }, keys: unknown) => {
+        seenKeys = keys
+        return meta.id === coldId && meta.createdAt === 5
+          ? {
+            asOfSeq: SessionSeq(7),
+            values: {
+              'test/last-user': { text: 'cached' },
+              sessionListMetadata: { blank: false, lastPromptAt: 6 },
+              title: 'Cached title',
+            },
+            meta: {},
+          }
+          : undefined
+      },
+    } as never)
     const response = await (await remote(ctx)).list(request({}))
     if (!response.ok) throw new Error('unreachable')
     const row = response.value.items.find(item => item.sessionId === coldId)

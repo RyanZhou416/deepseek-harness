@@ -26,8 +26,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionRequestRecordProvider, {
   reconstructRequestSystem,
@@ -71,11 +73,12 @@ describe('request-record JSONL restart read-back', () => {
 
     const first = new Context()
     try {
+      await first.plugin(MemorySessionDataService)
       await first.plugin(SessionStore)
       await first.plugin(JsonlSessionPersistence, { root, compression: 'none' })
       await first.plugin(SessionRequestRecordProvider, { flushTimeoutMs: 2_000 })
 
-      const session = first.sessions.create(SESSION_ID)
+      const session = await createLiveSession(first, { id: SESSION_ID })
       // The backend's own write handle for this session is what routes the
       // service's appends; without it a flush would have no durability listener.
       const writer = await first.sessionPersistence.create(session.header)

@@ -8,7 +8,10 @@ import { Context, FiberState, Service } from '@deepseek-ai/cordis'
 import type { ZodType } from 'zod'
 import { HarnessError } from '@deepseek-ai/dsh-error'
 import { buildForkSeed, buildSessionHeader, SessionForkError, SessionLogOffset } from '@deepseek-ai/dsh-session'
-import type { Session, SessionEvent, SessionHeader, SessionHeaderMeta, SessionId, SessionSeq, SessionSeqCursor } from '@deepseek-ai/dsh-session'
+import type {
+  Session, SessionEvent, SessionHeader, SessionHeaderMeta, SessionId, SessionPrefix, SessionResumeState,
+  SessionSeq, SessionSeqCursor,
+} from '@deepseek-ai/dsh-session'
 import { SessionStateRegistry, viewOf } from './state.ts'
 import type { StateEntry } from './state.ts'
 
@@ -156,6 +159,18 @@ export interface SessionForkOptions {
   readonly meta?: SessionForkMeta
 }
 
+/** Window-restore initialization for a trailing-window SessionData instance. */
+export interface SessionDataWindow {
+  /** First sequence resident in memory; events below it load on demand through {@link loadPrefix}. */
+  readonly base: SessionLogOffset
+  /** Persisted resume state describing the prefix through `resume.throughSeq`. */
+  readonly resume: SessionResumeState
+  /** Synchronous reader returning the exact stored events `[0..base)` when prefix materialization is needed. */
+  readonly loadPrefix: () => SessionPrefix
+  /** Persisted checkpoint rows validated with this window open, used to hydrate extension rows after prepare. */
+  readonly checkpointRows?: SessionStoredStateRows | undefined
+}
+
 /** Read-only access to one Session's header, inherited cut, and events. */
 export interface ReadonlySessionData {
   /** Validated, deeply frozen header. */
@@ -166,6 +181,14 @@ export interface ReadonlySessionData {
   readonly seq: SessionLogOffset
   /** Whether the data holds no event, that is, {@link seq} is 0. */
   readonly isEmpty: boolean
+  /** First sequence currently resident in memory (0 for complete data, positive for windowed data until materialized). */
+  readonly firstResidentSeq?: SessionLogOffset | undefined
+  /** Persisted resume state carried by a windowed open until consumed by Session construction. */
+  readonly windowResume?: SessionResumeState | undefined
+  /** Persisted checkpoint rows validated by a windowed open for hydrating checkpoint extensions. */
+  readonly windowCheckpointRows?: SessionStoredStateRows | undefined
+  /** Subscribe to prefix materialization so an owning Session can rebase its resident log and surface. */
+  onMaterializePrefix?(listener: (prefix: readonly SessionEvent[]) => void): () => void
   /** Events read from storage, excluding in-memory interrupted-turn closers; only data opened for reading has it. */
   readonly persistedEventCount?: SessionLogOffset
   /**
@@ -355,6 +378,11 @@ export interface SessionDataWriteOptions {
   readonly mode: 'write'
   /** Cancellation forwarded to storage open, read, and repair write. */
   readonly signal?: AbortSignal
+  /**
+   * Minimum event count for attempting a trailing-window open from the projection cache.
+   * `0` or omitted always reads the complete log.
+   */
+  readonly windowMinEvents?: number | undefined
 }
 
 /** Options for opening stored Session data for reading. */

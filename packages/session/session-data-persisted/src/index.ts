@@ -13,7 +13,9 @@
  */
 
 import { HarnessError } from '@deepseek-ai/dsh-error'
-import { checkSessionLog, interruptedTurnClosers, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import {
+  adoptSessionEvent, checkSessionLog, interruptedTurnClosers, SessionLogOffset, windowResumeMismatch,
+} from '@deepseek-ai/dsh-session'
 import type { CheckSessionLogResult, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import { appendInheritedSeedMarker, SESSION_DATA_CORRUPT, SessionDataService } from '@deepseek-ai/dsh-session-data'
 import type {
@@ -60,7 +62,9 @@ export class PersistedSessionDataService extends SessionDataService {
   async open(id: SessionId, options: SessionDataWriteOptions | SessionDataReadOptions): Promise<ReadonlySessionData> {
     // Checked before the handle opens so that an expired service touches no storage.
     this.assertLive(id)
-    return options.mode === 'write' ? await this.openWrite(id, options.signal) : await this.openRead(id, options.signal)
+    return options.mode === 'write'
+      ? await this.openWrite(id, options.signal, options.windowMinEvents)
+      : await this.openRead(id, options.signal)
   }
 
   /** Open a stored Session through the persistence backend mounted in this service's domain; the caller owns the handle. */
@@ -70,7 +74,15 @@ export class PersistedSessionDataService extends SessionDataService {
     return persistence.open(id, access, signal === undefined ? {} : { signal })
   }
 
-  private async openWrite(id: SessionId, signal: AbortSignal | undefined): Promise<SessionData> {
+  private async openWrite(
+    id: SessionId,
+    signal: AbortSignal | undefined,
+    windowMinEvents?: number,
+  ): Promise<SessionData> {
+    if (windowMinEvents !== undefined && windowMinEvents > 0) {
+      const windowed = await this.tryOpenWindow(id, signal, windowMinEvents)
+      if (windowed !== undefined) return windowed
+    }
     const handle = await this.openHandle(id, 'write', signal)
     try {
       // The read, crash repair, and closer write of the agent loop's resume
@@ -84,12 +96,114 @@ export class PersistedSessionDataService extends SessionDataService {
         id, structuredClone(handle.header), [...read.events, ...closers], handle.inheritedEventCount, read.eventState,
       )
       if (closers.length > 0) await handle.append(closers)
-      return new PersistedSessionData(log, this, { handle, storedCount: log.events.length })
+      const data = new PersistedSessionData(log, this, { handle, storedCount: log.events.length })
+      const cache = this.ctx.get('sessionProjectionCache')
+      if (typeof cache?.checkpointRowsFor === 'function') {
+        this.states.restoreFromCheckpoint(data, cache.checkpointRowsFor(data) ?? {})
+      }
+      return data
     } catch (error: unknown) {
       await handle.close().catch((_closeError: unknown) => {
         // The open failure remains primary when releasing the write handle fails.
       })
       throw error
+    }
+  }
+
+  /**
+   * Attempt a trailing-window write open backed by the projection cache's resume
+   * state, returning `undefined` whenever any precondition fails so {@link openWrite}
+   * falls back cleanly to a complete-log open.
+   */
+  private async tryOpenWindow(
+    id: SessionId,
+    signal: AbortSignal | undefined,
+    minEvents: number,
+  ): Promise<SessionData | undefined> {
+    const persistence = this.ctx.get('sessionPersistence')
+    const cache = this.ctx.get('sessionProjectionCache')
+    const openWindow = persistence?.openWindow?.bind(persistence)
+    const plan = cache === undefined || openWindow === undefined ? undefined : cache.windowResume(id)
+    if (cache === undefined || plan === undefined || openWindow === undefined) return undefined
+    const endHint = plan.resume.throughSeq + 1
+    if (endHint < minEvents || plan.floor * 2 < endHint) return undefined
+    const opened = await openWindow(id, { fromSeq: plan.floor, endHint }, signal === undefined ? {} : { signal })
+    if (opened === undefined) return undefined
+    let acceptedData: SessionData | undefined
+    try {
+      signal?.throwIfAborted()
+      const { handle, window: windowRead, readPrefix } = opened
+      const first = windowRead.events[0]
+      if (!plan.matches(handle.header, handle.inheritedEventCount) || first === undefined || first.seq > plan.floor) {
+        return undefined
+      }
+      const base = SessionLogOffset(first.seq)
+      const accepted = windowRead.events.map((source, offset) => {
+        const event = adoptSessionEvent(source)
+        if (event.seq !== base + offset) {
+          throw new Error(`session "${id}" window event at offset ${offset} has seq ${event.seq}; expected ${base + offset}`)
+        }
+        return event
+      })
+      const mismatch = windowResumeMismatch(plan.resume.throughSeq, plan.resume.surface.nodes, accepted, plan.resume.pinnedEvents)
+      if (mismatch !== undefined) {
+        return undefined
+      }
+      const registeredProjections: ReadonlySet<string> = new Set((this.ctx.get('sessions')?.messageProjections ?? []).map(p => p.type))
+      if (!plan.resume.surface.projectionTypes.every(type => registeredProjections.has(type))) {
+        return undefined
+      }
+      const closers = interruptedTurnClosers(accepted)
+      const combined = closers.length === 0 ? accepted : [...accepted, ...closers]
+      const last = combined.at(-1)
+      if (last === undefined) return undefined
+      const endSeq = last.seq
+      const checkpointRows = cache.checkpointRowsForHeader(handle.header)
+      const kernelKeys = new Set(['requestHeader', 'requestContext', 'toolHistory'])
+      if (checkpointRows === undefined || !this.states.coversWindowFloor(checkpointRows, base, endSeq, kernelKeys)) {
+        return undefined
+      }
+      if (closers.length > 0) await handle.append(closers)
+      const log: CheckSessionLogResult = {
+        header: structuredClone(handle.header),
+        events: combined,
+        inheritedEventCount: handle.inheritedEventCount,
+      }
+      const data = new PersistedSessionData(log, this, {
+        handle,
+        storedCount: base + combined.length,
+        window: {
+          base,
+          resume: plan.resume,
+          loadPrefix: () => {
+            const prefix = readPrefix()
+            return { events: prefix.events, eventState: prefix.eventState }
+          },
+          checkpointRows,
+        },
+      })
+      this.states.restoreFromCheckpoint(data, checkpointRows)
+      const headerOk = this.states.seedWindowState(data, 'requestHeader', plan.resume.requestHeader ?? null, plan.resume.throughSeq)
+      const contextOk = this.states.seedWindowState(data, 'requestContext', plan.resume.requestContext ?? null, plan.resume.throughSeq)
+      const toolFloor = SessionLogOffset(plan.resume.toolSeriesSeq ?? 0)
+      const toolsOk = toolFloor >= base
+        ? this.states.seedWindowFromFloor(data, 'toolHistory', toolFloor)
+        : false
+      if (!headerOk || !contextOk || !toolsOk) {
+        return undefined
+      }
+      acceptedData = data
+      return data
+    } catch (windowError: unknown) {
+      if (signal?.aborted) throw windowError
+      // Any window-open mismatch or decode failure falls back cleanly to a complete-log open.
+      return undefined
+    } finally {
+      if (acceptedData === undefined) {
+        await opened.handle.close().catch((_closeError: unknown) => {
+          // The complete-log fallback re-opens the handle; a close failure on the declined window is secondary.
+        })
+      }
     }
   }
 

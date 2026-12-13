@@ -2,10 +2,11 @@
 
 import { Context } from '@deepseek-ai/cordis'
 import { createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SESSION_FORMAT_VERSION, SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import type { SessionWindow, SessionWindowRequest } from '@deepseek-ai/dsh-session-persistence'
 import type { ProjectionSnapshot } from '@deepseek-ai/dsh-session-projection'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import { describe, expect, it, vi } from 'vitest'
 import { SessionHistoryController } from './history-test-controller.ts'
 import type {
@@ -145,6 +146,11 @@ function seqs(page: SessionPage): number[] {
   return page.records.map(record => record.event.seq)
 }
 
+/** The projection block a history frame carries: an exact host snapshot without its state metadata. */
+function wireBlock(snapshot: ProjectionSnapshot): Pick<ProjectionSnapshot, 'asOfSeq' | 'values'> {
+  return { asOfSeq: snapshot.asOfSeq, values: snapshot.values }
+}
+
 describe('Session history stored window path', () => {
   it('opens follow from a bounded tail window and sends the checkpoint unchanged', async () => {
     const events = conversation()
@@ -152,6 +158,7 @@ describe('Session history stored window path', () => {
       asOfSeq: SessionSeq(2),
       // A stored block seeds clients only when it carries every registered client-visible key.
       values: { title: 'checkpointed', sessionListMetadata: { blank: true, lastPromptAt: null } },
+      meta: {},
     }
     const readWindow = vi.fn(storedWindowReader(header(), events))
     const windowed = await fixture({ readWindow, checkpoint })
@@ -168,7 +175,7 @@ describe('Session history stored window path', () => {
         .toEqual(complete.records.map(record => record.event.seq))
       expect(frame.hasMore).toBe(complete.hasMore)
       // The stored watermark is passed through, never rewritten to the window cursor.
-      expect(frame.projections).toEqual({ asOfSeq: 2, values: { title: 'checkpointed', sessionListMetadata: { blank: true, lastPromptAt: null } } })
+      expect(frame.projections).toEqual(wireBlock(checkpoint))
       expect(observe).not.toHaveBeenCalled()
       expect(readWindow).toHaveBeenCalledOnce()
       expect(readWindow.mock.calls[0]?.[1]).not.toHaveProperty('beforeSeq')

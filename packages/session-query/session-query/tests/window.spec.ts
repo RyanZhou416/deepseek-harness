@@ -1,7 +1,8 @@
 import { Context } from '@deepseek-ai/cordis'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionLogOffset, SessionSeq, SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionLogOffset, SessionSeq, SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import type { SessionWindow } from '@deepseek-ai/dsh-session-persistence'
 import type { ProjectionSnapshot } from '@deepseek-ai/dsh-session-projection'
 import { describe, expect, it, vi } from 'vitest'
@@ -91,7 +92,7 @@ describe('SessionQueryEngine.readWindow', () => {
     const meta = header('window-baseline')
     const expected = storedWindow(meta)
     ctx.provide('sessionPersistence', { readWindow: () => Promise.resolve(expected) } as never)
-    const baseline: ProjectionSnapshot = { asOfSeq: SessionSeq(0), values: { title: 'checkpointed' } }
+    const baseline: ProjectionSnapshot = { asOfSeq: SessionSeq(0), values: { title: 'checkpointed' }, meta: {} }
     const cachedSnapshot = vi.fn().mockReturnValue(baseline)
     ctx.provide('sessionProjectionCache', { cachedSnapshot } as never)
 

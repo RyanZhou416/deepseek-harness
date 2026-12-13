@@ -328,7 +328,9 @@ export function installConnection(ctx: Context, options: ConnectionInstallOption
       }, { ...recovery, ...config })
       const current = {
         token, source, controller,
-        stopNetworkWatch: controller.followsBrowserNetwork ? watchBrowserNetwork(controller) : () => {},
+        stopNetworkWatch: !handle.isLoopback && controller.followsBrowserNetwork
+          ? watchBrowserNetwork(controller)
+          : () => {},
       }
       owner = current
       controller.start()

@@ -7,7 +7,7 @@
 
 import { Context } from '@deepseek-ai/cordis'
 import { createMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
-import SessionStore, {
+import {
   interruptedTurnClosers,
   SESSION_FORMAT_VERSION,
   SessionId,
@@ -18,11 +18,12 @@ import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import type { SessionWindow, SessionWindowRequest } from '@deepseek-ai/dsh-session-persistence'
 import type { ProjectionSnapshot } from '@deepseek-ai/dsh-session-projection'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import { titleProjectionDefinition } from '@deepseek-ai/dsh-session-title'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { SessionHistoryController } from './history-test-controller.ts'
 import type { SessionFollowFrame, SessionFollowRequest, SessionPage, SessionPageRequest } from '../src/types.ts'
-import { installSessionReadTestServices, testSessionPersistence } from './test-remote.ts'
+import { installSessionReadTestServices, observationData, testSessionPersistence } from './test-remote.ts'
 
 const SESSION = SessionId('history-window-edge')
 
@@ -99,6 +100,11 @@ function lastSeq(events: readonly SessionEvent[]): number {
 
 type WindowRead = (id: SessionId, request?: SessionWindowRequest) => Promise<SessionWindow | undefined>
 
+/** The projection block a history frame carries: an exact host snapshot without its state metadata. */
+function wireBlock(snapshot: ProjectionSnapshot): Pick<ProjectionSnapshot, 'asOfSeq' | 'values'> {
+  return { asOfSeq: snapshot.asOfSeq, values: snapshot.values }
+}
+
 interface WindowBackendOptions {
   /** Whether this backend can end a window at a caller-supplied `beforeSeq`. */
   readonly beforeSeq?: boolean
@@ -142,6 +148,9 @@ function observationOf(
     events: [...events],
     cursor: SessionSeq(lastSeq(events)),
     ...projections === undefined ? {} : { projections },
+    // Detached data only serves in-memory state folds; the inherited cut belongs
+    // to the observation it is attached to.
+    ...observationData({ ...meta, isSeeded: false }),
     retain: () => observation,
     [Symbol.dispose]: () => {},
   }
@@ -228,11 +237,12 @@ describe('Session history window tail ending mid-turn', () => {
       asOfSeq: SessionSeq(6),
       // A stored block seeds clients only when it carries every registered client-visible key.
       values: { title: 'checkpointed', sessionListMetadata: { blank: true, lastPromptAt: null } },
+      meta: {},
     }
     const readWindow = vi.fn(windowBackend(events))
     const windowed = await fixture({ readWindow, checkpoint })
     const complete = await fixture({
-      observation: observationOf(balancedEvents, { asOfSeq: SessionSeq(lastSeq(balancedEvents)), values: {} }),
+      observation: observationOf(balancedEvents, { asOfSeq: SessionSeq(lastSeq(balancedEvents)), values: {}, meta: {} }),
     })
 
     const frame = await openSnapshot(windowed.history)
@@ -260,7 +270,7 @@ describe('Session history window tail ending mid-turn', () => {
     expect(frameSeqs(frame)).toEqual(frameSeqs(fromComplete))
     expect(frame.cursor).toBe(fromComplete.cursor)
     expect(frame.hasMore).toBe(fromComplete.hasMore)
-    expect(frame.projections).toEqual(checkpoint)
+    expect(frame.projections).toEqual(wireBlock(checkpoint))
     expect(frame.projections?.asOfSeq).toBe(6)
     expect(frame.projections?.asOfSeq).not.toBe(frame.cursor)
     expect(windowed.observeSession).not.toHaveBeenCalled()
@@ -278,11 +288,11 @@ describe('Session history window tail ending mid-turn', () => {
     const readWindow = vi.fn(windowBackend(events, { beforeSeq: true }))
     const windowed = await fixture({
       readWindow,
-      checkpoint: { asOfSeq: SessionSeq(6), values: {} },
-      observation: observationOf(balancedEvents, { asOfSeq: SessionSeq(lastSeq(balancedEvents)), values: {} }),
+      checkpoint: { asOfSeq: SessionSeq(6), values: {}, meta: {} },
+      observation: observationOf(balancedEvents, { asOfSeq: SessionSeq(lastSeq(balancedEvents)), values: {}, meta: {} }),
     })
     const complete = await fixture({
-      observation: observationOf(balancedEvents, { asOfSeq: SessionSeq(lastSeq(balancedEvents)), values: {} }),
+      observation: observationOf(balancedEvents, { asOfSeq: SessionSeq(lastSeq(balancedEvents)), values: {}, meta: {} }),
     })
     const frame = await openSnapshot(windowed.history)
     const request = { throughSeq: frame.cursor, beforeSeq: frame.cursor + 1, maxMessages: 2 }
@@ -304,11 +314,11 @@ describe('Session history window tail ending mid-turn', () => {
     const readWindow = vi.fn(windowBackend(events, { beforeSeq: true }))
     const windowed = await fixture({
       readWindow,
-      checkpoint: { asOfSeq: SessionSeq(6), values: {} },
-      observation: observationOf(balancedEvents, { asOfSeq: SessionSeq(lastSeq(balancedEvents)), values: {} }),
+      checkpoint: { asOfSeq: SessionSeq(6), values: {}, meta: {} },
+      observation: observationOf(balancedEvents, { asOfSeq: SessionSeq(lastSeq(balancedEvents)), values: {}, meta: {} }),
     })
     const complete = await fixture({
-      observation: observationOf(balancedEvents, { asOfSeq: SessionSeq(lastSeq(balancedEvents)), values: {} }),
+      observation: observationOf(balancedEvents, { asOfSeq: SessionSeq(lastSeq(balancedEvents)), values: {}, meta: {} }),
     })
     // The stored cut keeps the page inside the validated window events.
     const request = { throughSeq: lastSeq(events), beforeSeq: lastSeq(events) + 1, maxMessages: 2 }
@@ -329,11 +339,11 @@ describe('Session history window projection checkpoint completeness', () => {
     const events = interruptedTurn()
     const balancedEvents = balanced(events)
     const readWindow = vi.fn(windowBackend(events))
-    const exact: ProjectionSnapshot = { asOfSeq: SessionSeq(lastSeq(balancedEvents)), values: { title: 'exact' } }
+    const exact: ProjectionSnapshot = { asOfSeq: SessionSeq(lastSeq(balancedEvents)), values: { title: 'exact' }, meta: {} }
     const windowed = await fixture({
       readWindow,
       wireTitle: true,
-      checkpoint: { asOfSeq: SessionSeq(6), values: {} },
+      checkpoint: { asOfSeq: SessionSeq(6), values: {}, meta: {} },
       observation: observationOf(balancedEvents, exact),
     })
 
@@ -352,10 +362,10 @@ describe('Session history window projection checkpoint completeness', () => {
     const events = interruptedTurn()
     const balancedEvents = balanced(events)
     const readWindow = vi.fn(windowBackend(events))
-    const exact: ProjectionSnapshot = { asOfSeq: SessionSeq(lastSeq(balancedEvents)), values: { title: 'exact' } }
+    const exact: ProjectionSnapshot = { asOfSeq: SessionSeq(lastSeq(balancedEvents)), values: { title: 'exact' }, meta: {} }
     const windowed = await fixture({
       readWindow,
-      checkpoint: { asOfSeq: SessionSeq(lastSeq(events) + 1), values: { title: 'ahead' } },
+      checkpoint: { asOfSeq: SessionSeq(lastSeq(events) + 1), values: { title: 'ahead' }, meta: {} },
       observation: observationOf(balancedEvents, exact),
     })
 
@@ -376,8 +386,8 @@ describe('Session history window projection checkpoint completeness', () => {
     const windowed = await fixture({
       readWindow,
       wireTitle: true,
-      checkpoint: { asOfSeq: SessionSeq(6), values: {} },
-      observation: observationOf(balanced(events), { asOfSeq: SessionSeq(lastSeq(events)), values: {} }),
+      checkpoint: { asOfSeq: SessionSeq(6), values: {}, meta: {} },
+      observation: observationOf(balanced(events), { asOfSeq: SessionSeq(lastSeq(events)), values: {}, meta: {} }),
     })
 
     // Pages carry no projection block, so checkpoint completeness never
@@ -395,14 +405,14 @@ describe('Session history seeded and historical fallbacks', () => {
   it('uses the complete source for a seeded generation and never windows an anchored page', async () => {
     const seeded = header({ isSeeded: true, parentSession: SessionId('ancestor') })
     const balancedEvents = balanced(interruptedTurn())
-    const exact: ProjectionSnapshot = { asOfSeq: SessionSeq(lastSeq(balancedEvents)), values: { title: 'seeded' } }
+    const exact: ProjectionSnapshot = { asOfSeq: SessionSeq(lastSeq(balancedEvents)), values: { title: 'seeded' }, meta: {} }
     // The production backend declines a window whose inherited cut lives in the
     // omitted prefix; this double reports that same decision.
     const readWindow = vi.fn(windowBackend(interruptedTurn(), { decline: true }))
     const windowed = await fixture({
       meta: seeded,
       readWindow,
-      checkpoint: { asOfSeq: SessionSeq(6), values: { title: 'checkpointed' } },
+      checkpoint: { asOfSeq: SessionSeq(6), values: { title: 'checkpointed' }, meta: {} },
       observation: observationOf(balancedEvents, exact, seeded, SessionLogOffset(3)),
     })
 
@@ -412,7 +422,7 @@ describe('Session history seeded and historical fallbacks', () => {
     expect(frame.header).toMatchObject({ id: SESSION, isSeeded: true, parentSession: 'ancestor' })
     expect(frame.cursor).toBe(lastSeq(balancedEvents))
     expect(frameSeqs(frame)).toEqual(balancedEvents.map(event => event.seq))
-    expect(frame.projections).toEqual(exact)
+    expect(frame.projections).toEqual(wireBlock(exact))
 
     // A historical anchored page without a `beforeSeq` cut keeps the exact
     // source path, so the seeded fallback costs exactly one window attempt.
