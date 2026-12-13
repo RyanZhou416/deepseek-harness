@@ -6,7 +6,8 @@ import LlmRuntime, { LlmAdapter, type ReasoningEffortId } from '@deepseek-ai/dsh
 import type {
   GenerateOptions, LlmModelInfo, LlmModelReasoningInfo, LlmProviderInfo, LlmResolvedModelInfo, StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import { ModelController } from '../src/models.ts'
+import { ModelController, ModelControllerConfigSchema } from '../src/models.ts'
+import SettingsController from '../src/index.ts'
 import { configurationFixture } from '../../../settings/settings/tests/configuration-fixture.ts'
 import type { ModelCatalogSelection } from '../src/types.ts'
 
@@ -58,6 +59,7 @@ const REASONING: LlmModelReasoningInfo = {
 async function boot(options: {
   readonly settings?: object
   readonly credentials?: object
+  readonly catalogProviderTimeoutMs?: number
 } = {}) {
   const ctx = new Context()
   let selection: ModelCatalogSelection = { provider: 'deepseek-official', model: 'deepseek-chat' }
@@ -68,7 +70,9 @@ async function boot(options: {
   } as never)
   if (options.settings !== undefined) ctx.provide('settings', options.settings as never)
   if (options.credentials !== undefined) ctx.provide('credentials', options.credentials as never)
-  await ctx.plugin(ModelController)
+  await ctx.plugin(ModelController, options.catalogProviderTimeoutMs === undefined
+    ? undefined
+    : { catalogProviderTimeoutMs: options.catalogProviderTimeoutMs })
   return { ctx, models: ctx.modelController }
 }
 
@@ -162,6 +166,69 @@ describe('models catalog', () => {
       ])
       expect(catalog.failures).toEqual([
         { id: 'string-failure', name: 'String Failure', message: 'string catalog failure' },
+      ])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('isolates hanging listModels and resolveModel providers at catalogProviderTimeoutMs without starving healthy providers', async () => {
+    const { ctx, models } = await boot({ catalogProviderTimeoutMs: 40 })
+    let abortedResolve = false
+    const lateReject = Promise.withResolvers<readonly LlmModelInfo[]>()
+    ctx.llm.registerAdapter(['healthy'], new CatalogAdapter('Healthy', [
+      { provider: 'healthy', id: 'fast-model', name: 'Fast Model' },
+    ]))
+    ctx.llm.registerAdapter(['stalled-list'], new class extends CatalogAdapter {
+      override listModels(): Promise<readonly LlmModelInfo[]> {
+        return lateReject.promise
+      }
+    }('Stalled List', []))
+    ctx.llm.registerAdapter(['stalled-resolve'], new class extends CatalogAdapter {
+      override resolveModel(_provider: string, _model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            abortedResolve = true
+            reject(signal.reason instanceof Error ? signal.reason : new Error('aborted'))
+          }, { once: true })
+        })
+      }
+    }('Stalled Resolve', [{ provider: 'stalled-resolve', id: 'slow-meta', name: 'Slow Meta' }]))
+    try {
+      const catalog = await models.catalog()
+      expect(catalog.groups).toEqual([
+        { id: 'healthy', name: 'Healthy', models: [{ id: 'fast-model', name: 'Fast Model' }] },
+      ])
+      expect(catalog.failures).toEqual([
+        { id: 'stalled-list', name: 'Stalled List', message: 'model catalog load timed out after 40ms' },
+        { id: 'stalled-resolve', name: 'Stalled Resolve', message: 'model catalog load timed out after 40ms' },
+      ])
+      expect(abortedResolve).toBe(true)
+      // Late rejection after timeout settles cleanly without unhandled rejection.
+      lateReject.reject(new Error('late transport failure'))
+      await Promise.resolve()
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('validates catalogProviderTimeoutMs and forwards it through SettingsController', async () => {
+    expect(() => ModelControllerConfigSchema({ catalogProviderTimeoutMs: 0 })).toThrow()
+    expect(() => ModelControllerConfigSchema({ catalogProviderTimeoutMs: 1.5 })).toThrow()
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    ctx.provide('agentDefaultModel', {
+      currentSelection: () => ({ provider: 'healthy', model: 'fast-model' }),
+      saveSelection: () => Promise.resolve(),
+    } as never)
+    await ctx.plugin(SettingsController, { catalogProviderTimeoutMs: 30 })
+    ctx.llm.registerAdapter(['healthy'], new CatalogAdapter('Healthy', [
+      { provider: 'healthy', id: 'fast-model', name: 'Fast Model' },
+    ]))
+    ctx.llm.registerAdapter(['hung'], new class extends CatalogAdapter {
+      override listModels(): Promise<readonly LlmModelInfo[]> { return new Promise(() => {}) }
+    }('Hung', []))
+    try {
+      const catalog = await ctx.modelController.catalog()
+      expect(catalog.groups).toHaveLength(1)
+      expect(catalog.failures).toEqual([
+        { id: 'hung', name: 'Hung', message: 'model catalog load timed out after 30ms' },
       ])
     } finally { await ctx.fiber.dispose() }
   })

@@ -51,6 +51,10 @@ export const EXTRA_PEER_SESSIONS = 7
 export const STREAM_START_MARKER = 'E2E_STREAM_START'
 /** Marker emitted in the final chunk of the offline replay stream. */
 export const STREAM_DONE_MARKER = 'E2E_STREAM_DONE'
+/** Marker emitted in the first chunk of the stop-cancellation replay stream. */
+export const CANCEL_START_MARKER = 'E2E_CANCEL_START'
+/** Marker emitted in the final chunk of the stop-cancellation replay stream (must never appear after Stop). */
+export const CANCEL_DONE_MARKER = 'E2E_CANCEL_DONE'
 
 /** Seeded session catalog returned to the E2E runner. */
 export interface SeededCorpus {
@@ -65,14 +69,18 @@ export interface SeededCorpus {
 }
 
 /**
- * Build a deterministic paced offline replay reply used to verify live streaming + concurrent user typing.
+ * Build a deterministic paced offline replay reply used to verify live streaming, concurrent typing, or Stop cancellation.
  * @param deltaCount - Number of text deltas emitted during the simulated reply.
+ * @param markers - Optional start/done marker overrides for multi-turn replay sequences.
  * @returns Stream chunks accepted by `launchWebScaffold({ replayOverride })`.
  */
-export function buildOfflineReplayReply(deltaCount = 24): StreamChunk[] {
+export function buildOfflineReplayReply(
+  deltaCount = 24,
+  markers: { readonly start: string; readonly done: string } = { start: STREAM_START_MARKER, done: STREAM_DONE_MARKER },
+): StreamChunk[] {
   const deltas = Array.from({ length: deltaCount }, (_, idx) => {
-    if (idx === 0) return `${STREAM_START_MARKER} `
-    if (idx === deltaCount - 1) return ` ${STREAM_DONE_MARKER}`
+    if (idx === 0) return `${markers.start} `
+    if (idx === deltaCount - 1) return ` ${markers.done}`
     return `streaming-token-${idx} `
   })
   return [

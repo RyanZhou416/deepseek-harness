@@ -65,16 +65,22 @@ export class ModelCatalogDirectory {
   /**
    * Return the current generation's catalog. A complete retained catalog
    * answers immediately, including while a refresh of it is in flight: opening
-   * a menu must not wait on provider discovery a refresh already started. Only
-   * an unloaded or superseded generation awaits the authority read, and its
-   * one in-flight read is shared.
+   * a menu must not wait on provider discovery a refresh already started. An
+   * unloaded, superseded, empty, or partially failed catalog re-reads from the
+   * Host (sharing any in-flight read) so reopening the picker or clicking Retry
+   * recovers after transient provider errors.
    * @returns the loaded global catalog.
    * @throws After {@link dispose}, which starts no read and serves no value.
    */
   load(): Promise<ModelCatalog> {
     if (this.disposed) return Promise.reject(new Error('the model catalog was disposed'))
     const state = this.store.getSnapshot()
-    if (state.value !== null && (state.status === 'ready' || state.status === 'refreshing')) {
+    if (
+      state.value !== null
+      && state.value.groups.length > 0
+      && state.value.failures.length === 0
+      && (state.status === 'ready' || state.status === 'refreshing')
+    ) {
       return Promise.resolve(state.value)
     }
     if (this.inflight !== undefined) return this.inflight

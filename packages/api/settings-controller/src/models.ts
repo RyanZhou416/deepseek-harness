@@ -7,45 +7,97 @@ import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typer
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-settings'
 import type { Context } from '@deepseek-ai/cordis'
+import Schema from '@deepseek-ai/schemastery'
 import type {
   ModelCatalog,
   ModelReasoning,
 } from './types.ts'
 
+/** Default per-provider deadline in milliseconds for `models.catalog()`. */
+export const DEFAULT_CATALOG_PROVIDER_TIMEOUT_MS = 10_000
+
+const MAX_TIMER_DELAY_MS = 2_147_483_647
+
+/** Deployment configuration for {@link ModelController}. */
+export interface ModelControllerConfig {
+  /** Maximum time in milliseconds a single provider may take in `models.catalog()` before failing in isolation. */
+  catalogProviderTimeoutMs: number
+}
+
+/** Validated configuration schema for {@link ModelController}. */
+export const ModelControllerConfigSchema: Schema<Partial<ModelControllerConfig>, ModelControllerConfig> = Schema.object({
+  catalogProviderTimeoutMs: Schema.number()
+    .step(1)
+    .min(1)
+    .max(MAX_TIMER_DELAY_MS)
+    .default(DEFAULT_CATALOG_PROVIDER_TIMEOUT_MS),
+})
+
+/**
+ * Bound one provider's catalog discovery so a hanging adapter fails in isolation
+ * without stalling healthy providers or leaking unhandled late rejections.
+ */
+async function withProviderTimeout<T>(
+  timeoutMs: number,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const task = run(controller.signal)
+  // Suppress an unhandled rejection if the slow provider fails after the deadline has already reported a timeout.
+  void task.catch(() => undefined)
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error(`model catalog load timed out after ${timeoutMs}ms`)
+      controller.abort(error)
+      reject(error)
+    }, timeoutMs)
+    timer.unref()
+  })
+  try {
+    return await Promise.race([task, timeoutPromise])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /**
  * Build the browser model catalog without requiring a Session.
  * @param ctx - Host context carrying the live LLM registry.
+ * @param providerTimeoutMs - per-provider deadline in milliseconds.
  * @returns successful non-empty provider groups and isolated provider failures.
  */
-async function buildModelCatalog(ctx: Context): Promise<ModelCatalog> {
+async function buildModelCatalog(ctx: Context, providerTimeoutMs: number): Promise<ModelCatalog> {
   const defaultSelection = ctx.agentDefaultModel.currentSelection()
   const providers = ctx.llm.listProviders()
   const catalog = await Promise.all(providers.map(async (provider) => {
     try {
-      const models = await ctx.llm.listModels(provider.id)
-      const entries = await Promise.all(models.map(async (model) => {
-        const resolved = await ctx.llm.resolveModelInfo(provider.id, model.id)
-        let reasoning: ModelReasoning | undefined
-        if (resolved.reasoning !== undefined) {
-          reasoning = {
-            efforts: resolved.reasoning.efforts.map(effort => ({
-              id: effort.id,
-              name: effort.name,
-              ...(effort.description === undefined ? {} : { description: effort.description }),
-            })),
-            ...(resolved.reasoning.defaultEffort === undefined
-              ? {}
-              : { defaultEffort: resolved.reasoning.defaultEffort }),
+      const entries = await withProviderTimeout(providerTimeoutMs, async (signal) => {
+        const models = await ctx.llm.listModels(provider.id)
+        return Promise.all(models.map(async (model) => {
+          const resolved = await ctx.llm.resolveModelInfo(provider.id, model.id, signal)
+          let reasoning: ModelReasoning | undefined
+          if (resolved.reasoning !== undefined) {
+            reasoning = {
+              efforts: resolved.reasoning.efforts.map(effort => ({
+                id: effort.id,
+                name: effort.name,
+                ...(effort.description === undefined ? {} : { description: effort.description }),
+              })),
+              ...(resolved.reasoning.defaultEffort === undefined
+                ? {}
+                : { defaultEffort: resolved.reasoning.defaultEffort }),
+            }
           }
-        }
-        return {
-          id: model.id,
-          name: model.name,
-          ...(model.description === undefined ? {} : { description: model.description }),
-          ...(reasoning === undefined ? {} : { reasoning }),
-          ...(model.badge === undefined ? {} : { badge: model.badge }),
-        }
-      }))
+          return {
+            id: model.id,
+            name: model.name,
+            ...(model.description === undefined ? {} : { description: model.description }),
+            ...(reasoning === undefined ? {} : { reasoning }),
+            ...(model.badge === undefined ? {} : { badge: model.badge }),
+          }
+        }))
+      })
       return {
         kind: 'group' as const,
         group: { id: provider.id, name: provider.name, models: entries },
@@ -107,10 +159,16 @@ declare module '@deepseek-ai/cordis' {
 /** Global model selection API over the LLM registry and the configured Agent default. */
 export class ModelController extends TypertRemoteService {
   static inject = ['llm', 'agentDefaultModel']
+  static Config = ModelControllerConfigSchema
+  private readonly providerTimeoutMs: number
 
-  /** @param ctx - Host context containing the model and configuration services. */
-  constructor(ctx: Context) {
+  /**
+   * @param ctx - Host context containing the model and configuration services.
+   * @param config - validated deployment timing options.
+   */
+  constructor(ctx: Context, config: Partial<ModelControllerConfig> = {}) {
     super(ctx, 'modelController', { namespace: 'models' })
+    this.providerTimeoutMs = ModelControllerConfigSchema(config).catalogProviderTimeoutMs
   }
 
   /**
@@ -122,7 +180,7 @@ export class ModelController extends TypertRemoteService {
   async initializeDefaultModel(): Promise<void> {
     const provider = 'deepseek-account'
     if (await hasProviderApiKey(this.ctx)) return
-    const catalog = await buildModelCatalog(this.ctx)
+    const catalog = await buildModelCatalog(this.ctx, this.providerTimeoutMs)
     const models = catalog.groups.find(group => group.id === provider)?.models ?? []
     const model = models[0]
     if (model === undefined) throw new RemoteError('models/provider-models-unavailable',
@@ -142,6 +200,6 @@ export class ModelController extends TypertRemoteService {
    */
   @Remote
   catalog(): Promise<ModelCatalog> {
-    return buildModelCatalog(this.ctx)
+    return buildModelCatalog(this.ctx, this.providerTimeoutMs)
   }
 }

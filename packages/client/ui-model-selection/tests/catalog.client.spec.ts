@@ -303,4 +303,53 @@ describe('ModelCatalogDirectory', () => {
     await expect(deferred.subject.load()).rejects.toThrow('disposed')
     expect(deferred.reads()).toBe(0)
   })
+
+  it('retries from the Host when the retained catalog has provider failures or zero groups', async () => {
+    const partial: ModelCatalog = {
+      default: { provider: 'fixture', model: 'm1' },
+      routableProviders: ['fixture'],
+      groups: [{ id: 'fixture', name: 'Fixture', models: [{ id: 'm1', name: 'm1' }] }],
+      failures: [{ id: 'slow', name: 'Slow Provider', message: 'timed out' }],
+    }
+    const empty: ModelCatalog = {
+      default: { provider: 'fixture', model: 'm1' },
+      routableProviders: [],
+      groups: [],
+      failures: [],
+    }
+    const models = vi.fn()
+      .mockResolvedValueOnce({ ok: true, value: empty })
+      .mockResolvedValueOnce({ ok: true, value: partial })
+      .mockResolvedValueOnce({ ok: true, value: catalog('recovered') })
+    const subject = directory(models)
+
+    await expect(subject.load()).resolves.toEqual(empty)
+    // Reopening or retrying an empty catalog re-reads instead of serving the empty cache forever.
+    await expect(subject.load()).resolves.toEqual(partial)
+    // Clicking Retry on a partially failed catalog re-reads and clears failures once recovered.
+    await expect(subject.load()).resolves.toEqual(catalog('recovered'))
+    // Once healthy (non-empty groups and zero failures), subsequent opens reuse the retained catalog.
+    await expect(subject.load()).resolves.toEqual(catalog('recovered'))
+    expect(models).toHaveBeenCalledTimes(3)
+  })
+
+  it('joins an in-flight refresh on load when the retained catalog is degraded', async () => {
+    const partial: ModelCatalog = {
+      default: { provider: 'fixture', model: 'm1' },
+      routableProviders: ['fixture'],
+      groups: [{ id: 'fixture', name: 'Fixture', models: [{ id: 'm1', name: 'm1' }] }],
+      failures: [{ id: 'slow', name: 'Slow Provider', message: 'timed out' }],
+    }
+    const deferred = deferredDirectory()
+    const first = deferred.subject.load()
+    deferred.release(0, { ok: true, value: partial })
+    await first
+
+    deferred.subject.refresh()
+    expect(deferred.reads()).toBe(2)
+    const retry = deferred.subject.load()
+    expect(deferred.reads()).toBe(2)
+    deferred.release(1, ok('recovered'))
+    await expect(retry).resolves.toEqual(catalog('recovered'))
+  })
 })

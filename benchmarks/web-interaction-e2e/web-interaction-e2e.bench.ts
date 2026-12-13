@@ -33,6 +33,8 @@ import {
 } from './surface-audit.ts'
 import {
   buildOfflineReplayReply,
+  CANCEL_DONE_MARKER,
+  CANCEL_START_MARKER,
   cloneReadOnlyCorpus,
   seedSyntheticInteractionCorpus,
   STREAM_DONE_MARKER,
@@ -60,6 +62,9 @@ const BUDGETS = {
   olderPageReadyMs: 1_500,
   tabColdReadyMs: 1_500,
   tabWarmReadyMs: 300,
+  modelListReadyMs: 600,
+  sendToStopReadyMs: 800,
+  stopToCancelReadyMs: 800,
   streamFirstChunkReadyMs: 1_500,
   streamConcurrentInputMs: 300,
   controlReadyMs: 400,
@@ -117,7 +122,10 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
 
   try {
     const replayOverride = join(replayTmpDir, 'reply.json')
-    await writeFile(replayOverride, JSON.stringify([{ kind: 'chunks', chunks: buildOfflineReplayReply(24) }]), 'utf8')
+    await writeFile(replayOverride, JSON.stringify([
+      { kind: 'chunks', chunks: buildOfflineReplayReply(24) },
+      { kind: 'chunks', chunks: buildOfflineReplayReply(80, { start: CANCEL_START_MARKER, done: CANCEL_DONE_MARKER }) },
+    ]), 'utf8')
     const hasContextPlugin = existsSync(join(DSH_CONTEXT_DIR, 'lib', 'client.js'))
     const [bootedScaffold, launchedBrowser] = await Promise.all([
       launchWebScaffold({
@@ -361,13 +369,23 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
         )
         for (const label of navLabels.slice(1)) {
           const navBtn = page.locator('[data-shortcut-modal="settings"] nav button', { hasText: label }).first()
+          const isModelsTab = /^Models$|^模型$/i.test(label)
           push(await measureLayeredStep(page, probe, {
             group: '3-Settings',
-            name: `Settings tab: ${label.slice(0, 18)}`,
+            name: isModelsTab ? 'Settings tab: Models (list ready)' : `Settings tab: ${label.slice(0, 18)}`,
             trigger: () => navBtn.click(),
-            feedbackExpr: l => [...document.querySelectorAll('[data-shortcut-modal="settings"] nav button')].some(b => (b.textContent ?? '').includes(l) && b.getAttribute('aria-current') === 'true'),
-            readyExpr: l => [...document.querySelectorAll('[data-shortcut-modal="settings"] nav button')].some(b => (b.textContent ?? '').includes(l) && b.getAttribute('aria-current') === 'true'),
-            arg: label,
+            feedbackExpr: ({ l }) => [...document.querySelectorAll('[data-shortcut-modal="settings"] nav button')].some(b => (b.textContent ?? '').includes(l) && b.getAttribute('aria-current') === 'true'),
+            readyExpr: ({ l, models }) => {
+              const modal = document.querySelector<HTMLElement>('[data-shortcut-modal="settings"]')
+              const active = [...(modal?.querySelectorAll('nav button') ?? [])].some(b => (b.textContent ?? '').includes(l) && b.getAttribute('aria-current') === 'true')
+              if (!active || modal === null) return false
+              if (!models) return true
+              const busy = modal.querySelector('[aria-busy="true"]')
+              const buttons = modal.querySelectorAll('section button, main button, [role="tabpanel"] button, button').length
+              const text = modal.innerText
+              return busy === null && buttons > 5 && /DeepSeek|Anthropic|OpenAI|Replay|Provider|模型|Add/i.test(text)
+            },
+            arg: { l: label, models: isModelsTab },
           }))
         }
         push(await measureLayeredStep(page, probe, {
@@ -568,6 +586,47 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
         timeoutMs: 3_000,
       }))
       await page.keyboard.press('Escape')
+    }
+
+    // Explicitly verify Composer Model Picker drills into the actual model list and loads real selectable models
+    // (never stuck on loading, empty, or error state).
+    const modelTrigger = page.locator(
+      '[data-composer-card] button[aria-haspopup="menu"][aria-label*="model" i], [data-composer-card] button[aria-haspopup="menu"][aria-label*="模型"]',
+    ).first()
+    if (await modelTrigger.count() > 0) {
+      push(await measureLayeredStep(page, probe, {
+        group: '5-Composer',
+        name: 'Composer: model list ready',
+        trigger: async () => {
+          await modelTrigger.click()
+          await page.waitForSelector('[data-model-menu]', { timeout: 3_000 })
+          // If the picker opens on the root menu (Model / Effort), drill into the Model list pane.
+          const hasRadioOptions = await page.locator('[data-model-menu] button[role="menuitemradio"]').count()
+          if (hasRadioOptions === 0) {
+            const modelRow = page.locator('[data-model-menu] button[role="menuitem"]').first()
+            if (await modelRow.count() > 0) await modelRow.click()
+          }
+        },
+        feedbackExpr: () => document.querySelector('[data-model-menu]') !== null,
+        readyExpr: () => {
+          const menu = document.querySelector<HTMLElement>('[data-model-menu]')
+          if (menu === null || menu.getAttribute('aria-busy') === 'true') return false
+          const options = [...menu.querySelectorAll<HTMLButtonElement>('button[role="menuitemradio"]:not([disabled])')]
+          return options.length >= 1
+        },
+        timeoutMs: 3_000,
+      }))
+      const listedModels = await page.evaluate(() =>
+        [...document.querySelectorAll<HTMLButtonElement>('[data-model-menu] button[role="menuitemradio"]:not([disabled])')]
+          .map(btn => (btn.textContent ?? '').trim())
+          .filter(Boolean),
+      )
+      expect(listedModels.length, 'Composer model list must render at least one selectable model').toBeGreaterThanOrEqual(1)
+      // Dismiss drilled pane + root menu cleanly.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (await page.locator('[data-model-menu]').count() === 0) break
+        await page.keyboard.press('Escape')
+      }
     }
     await scanVisibleSurface(page)
 
@@ -913,6 +972,71 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
         STREAM_DONE_MARKER,
       )
       await settledPromise
+
+      // Clear the concurrent draft left from Turn 1, then measure:
+      // 1) Send (Enter) -> Stop button visible & enabled
+      // 2) Stop button click -> stream genuinely cancelled & Stop button reverts to Send/idle
+      await streamEditor.click()
+      await page.keyboard.press('ControlOrMeta+A')
+      await page.keyboard.press('Backspace')
+      await page.keyboard.type('Run offline stop latency check')
+      const cancelTurnSettled = scaffold.whenTurnSettled(15_000)
+      push(await measureLayeredStep(page, probe, {
+        group: '8-LiveStream',
+        name: 'Stream: Send -> Stop button ready',
+        trigger: () => page.keyboard.press('Enter'),
+        feedbackExpr: () => {
+          const card = document.querySelector('[data-composer-card]')
+          if (card === null) return false
+          return card.querySelector('[data-sending], [aria-busy="true"], button[aria-label*="Stop" i], button[aria-label*="停止"]') !== null
+        },
+        readyExpr: () => {
+          const stopBtn = document.querySelector<HTMLButtonElement>(
+            '[data-composer-card] button[aria-label*="Stop" i]:not([disabled]), [data-composer-card] button[aria-label*="停止"]:not([disabled])',
+          )
+          return stopBtn !== null && stopBtn.getBoundingClientRect().width > 0
+        },
+        triggerEvent: 'keydown',
+        quietMs: 0,
+      }))
+      // Wait for the first chunk so cancellation runs mid-stream rather than before emission starts.
+      await page.waitForFunction(
+        marker => (document.querySelector<HTMLElement>('[data-conversation-view-active]')?.innerText ?? '').includes(marker),
+        CANCEL_START_MARKER,
+        { timeout: 3_000 },
+      )
+      const beforeStopFinished = await page.evaluate(
+        done => (document.querySelector<HTMLElement>('[data-conversation-view-active]')?.innerText ?? '').includes(done),
+        CANCEL_DONE_MARKER,
+      )
+      expect(beforeStopFinished, 'Turn 2 must still be streaming before clicking Stop').toBe(false)
+
+      const stopBtn = page.locator(
+        '[data-composer-card] button[aria-label*="Stop" i]:not([disabled]), [data-composer-card] button[aria-label*="停止"]:not([disabled])',
+      ).first()
+      push(await measureLayeredStep(page, probe, {
+        group: '8-LiveStream',
+        name: 'Stream: Stop click -> cancelled',
+        trigger: () => stopBtn.click(),
+        feedbackExpr: () => document.querySelector(
+          '[data-composer-card] button[aria-label*="Stop" i]:not([disabled]), [data-composer-card] button[aria-label*="停止"]:not([disabled])',
+        ) === null,
+        readyExpr: () => {
+          const card = document.querySelector('[data-composer-card]')
+          if (card === null) return false
+          const stopStillVisible = card.querySelector('button[aria-label*="Stop" i], button[aria-label*="停止"]') !== null
+          const sendRestored = card.querySelector('button[aria-label*="Send" i], button[aria-label*="发送"]') !== null
+          return !stopStillVisible && sendRestored
+        },
+        quietMs: 40,
+      }))
+      await cancelTurnSettled
+      await page.waitForTimeout(150)
+      const afterStopFinished = await page.evaluate(
+        done => (document.querySelector<HTMLElement>('[data-conversation-view-active]')?.innerText ?? '').includes(done),
+        CANCEL_DONE_MARKER,
+      )
+      expect(afterStopFinished, 'Stream must halt after clicking Stop and never emit the final done marker').toBe(false)
     }
 
     const surfaceAudit: SurfaceAuditReport = await collectSurfaceAudit(page)
@@ -957,6 +1081,12 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
     if (fleetCold !== undefined) timingMap.fleetCold = { ms: fleetCold.readyMs, ioShare: 0.2 }
     const warmTabs = results.filter(r => r.group === '6-TabsWarm' && r.ok)
     if (warmTabs.length > 0) timingMap.warmTabMax = { ms: Math.max(...warmTabs.map(r => r.readyMs)), ioShare: 0.05 }
+    const modelList = results.find(r => r.name === 'Composer: model list ready')
+    if (modelList !== undefined) timingMap.modelListReady = { ms: modelList.readyMs, ioShare: 0.1 }
+    const sendToStop = results.find(r => r.name === 'Stream: Send -> Stop button ready')
+    if (sendToStop !== undefined) timingMap.sendToStop = { ms: sendToStop.readyMs, ioShare: 0.15 }
+    const stopToCancel = results.find(r => r.name === 'Stream: Stop click -> cancelled')
+    if (stopToCancel !== undefined) timingMap.stopToCancel = { ms: stopToCancel.readyMs, ioShare: 0.15 }
     const streamFirst = results.find(r => r.name === 'Stream: Enter -> first chunk visible')
     if (streamFirst !== undefined) timingMap.streamFirstChunk = { ms: streamFirst.readyMs, ioShare: 0.1 }
     const streamInput = results.find(r => r.name === 'Stream: concurrent draft typing')
@@ -968,6 +1098,9 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
       contextCold: BUDGETS.tabColdReadyMs,
       fleetCold: BUDGETS.tabColdReadyMs,
       warmTabMax: BUDGETS.tabWarmReadyMs,
+      modelListReady: BUDGETS.modelListReadyMs,
+      sendToStop: BUDGETS.sendToStopReadyMs,
+      stopToCancel: BUDGETS.stopToCancelReadyMs,
       streamFirstChunk: BUDGETS.streamFirstChunkReadyMs,
       streamConcurrentInput: BUDGETS.streamConcurrentInputMs,
     })
@@ -1017,6 +1150,9 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
       if (ctxCold !== undefined) expect(ctxCold.readyMs).toBeLessThanOrEqual(BUDGETS.tabColdReadyMs)
       if (fleetCold !== undefined) expect(fleetCold.readyMs).toBeLessThanOrEqual(BUDGETS.tabColdReadyMs)
       for (const warm of warmTabs) expect(warm.readyMs).toBeLessThanOrEqual(BUDGETS.tabWarmReadyMs)
+      if (modelList !== undefined) expect(modelList.readyMs).toBeLessThanOrEqual(BUDGETS.modelListReadyMs)
+      if (sendToStop !== undefined) expect(sendToStop.readyMs).toBeLessThanOrEqual(BUDGETS.sendToStopReadyMs)
+      if (stopToCancel !== undefined) expect(stopToCancel.readyMs).toBeLessThanOrEqual(BUDGETS.stopToCancelReadyMs)
       if (streamFirst !== undefined) expect(streamFirst.readyMs).toBeLessThanOrEqual(BUDGETS.streamFirstChunkReadyMs)
       if (streamInput !== undefined) expect(streamInput.readyMs).toBeLessThanOrEqual(BUDGETS.streamConcurrentInputMs)
       expect(totalWallMs).toBeLessThanOrEqual(SUITE_WALL_BUDGET_MS)
