@@ -3,10 +3,9 @@
 /**
  * Collapse the model text only when the expanded controls cannot share a line.
  * The model seat consumes the row's inherited display variables; wrapping remains
- * available when even the icon cannot fit. Mutations and font loads are measured
- * synchronously; a size notification is measured in the next animation frame, because
- * the toggle resizes the observed row and the browser reports a loop when that happens
- * inside the notification.
+ * available when even the icon cannot fit. Initial mount and font loads are measured
+ * synchronously; size and DOM mutations coalesce into one measurement on the next
+ * animation frame so clicks and session-switch commits never force layout mid-turn.
  * @param row - Composer control row with its leading and trailing groups.
  * @returns Disconnect the layout observers and font listener.
  */
@@ -24,15 +23,16 @@ export function observeControlRow(row: HTMLElement): () => void {
     row.toggleAttribute('data-model-compact', needed > available)
   }
   let frame: number | undefined
-  const resize = new ResizeObserver(() => {
+  const schedule = (): void => {
     frame ??= requestAnimationFrame(() => {
       frame = undefined
       measure()
     })
-  })
+  }
+  const resize = new ResizeObserver(schedule)
   resize.observe(row)
   for (const child of row.children) resize.observe(child)
-  const mutation = new MutationObserver(measure)
+  const mutation = new MutationObserver(schedule)
   mutation.observe(row, {
     subtree: true, childList: true, characterData: true,
     attributes: true, attributeFilter: ['hidden'],

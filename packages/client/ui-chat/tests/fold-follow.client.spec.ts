@@ -304,6 +304,15 @@ it('skips ResizeObserver work while the chat view pane is hidden', () => {
     pane.hidden = false
     onResizeObserver?.([], {} as ResizeObserver)
     expect(onResize).toHaveBeenCalledTimes(1)
+    // After a landing commits at identical geometry, an initial ResizeObserver callback skips redundant resize work.
+    onResize.mockClear()
+    h.viewport.scrollToBottom(h.follow, 'instant')
+    onResizeObserver?.([], {} as ResizeObserver)
+    expect(onResize).not.toHaveBeenCalled()
+    // Once content height actually changes, resize fires normally.
+    h.grow(3_000)
+    onResizeObserver?.([], {} as ResizeObserver)
+    expect(onResize).toHaveBeenCalledTimes(1)
   } finally {
     document.body.append(h.list)
     pane.remove()

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /** Keyboard navigation and pointer focus use distinct tooltip and ring policies. */
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { INPUT_MODALITY, INPUT_MODALITY_ATTRIBUTE, pointerModality } from '../src/client/input-modality.ts'
 
 const press = (key: string, init: KeyboardEventInit = {}): void => {
@@ -95,5 +95,21 @@ describe('input modality', () => {
     expect(published()).toBe(INPUT_MODALITY.pointer)
     button().focus()
     expect(published()).toBe(INPUT_MODALITY.pointer)
+  })
+
+  it('skips redundant setAttribute writes when modality is already published', () => {
+    click()
+    expect(published()).toBe(INPUT_MODALITY.pointer)
+    const setAttr = vi.spyOn(document.documentElement, 'setAttribute')
+    try {
+      click()
+      expect(setAttr).not.toHaveBeenCalled()
+      press('Tab')
+      expect(setAttr).toHaveBeenCalledTimes(1)
+      press('ArrowDown')
+      expect(setAttr).toHaveBeenCalledTimes(1)
+    } finally {
+      setAttr.mockRestore()
+    }
   })
 })

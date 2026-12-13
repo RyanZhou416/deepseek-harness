@@ -139,8 +139,22 @@ export class ChatViewport {
         if (elements.list.closest('[hidden]') !== null) return
         // Read while layout is still clean, before this callback writes room or scroll positions. Those writes
         // leave the content height unchanged, so it is also the content this frame paints.
-        if (entries.some(entry => entry.target === elements.scroller)) this.historyHeight = elements.scroller.clientHeight
-        this.settledContent = elements.scroller.scrollHeight - this.spacerHeight()
+        const clientHeight = entries.some(entry => entry.target === elements.scroller)
+          ? elements.scroller.clientHeight
+          : undefined
+        if (clientHeight !== undefined) this.historyHeight = clientHeight
+        const scrollHeight = elements.scroller.scrollHeight
+        const spacer = this.spacerHeight()
+        this.settledContent = scrollHeight - spacer
+        // Skip redundant initial-observation resize cascades when a landing was just committed at identical geometry.
+        const landing = this.observation.landing
+        if (landing !== null && this.closing === null && this.paging === null && spacer === 0 && !this.motion.foldActive()) {
+          const height = clientHeight ?? elements.scroller.clientHeight
+          if (height === landing.metrics.height && Math.max(0, scrollHeight - height) === landing.metrics.floor) {
+            this.pruneHistoryScrolling()
+            return
+          }
+        }
         this.keepAboveClosing()
         this.reclaimBelow()
         this.invalidate()
