@@ -13,7 +13,7 @@
 export function observeControlRow(row: HTMLElement): () => void {
   const measure = (): void => {
     // Always measure expanded demand, including text changed while collapsed.
-    row.removeAttribute('data-model-compact')
+    if (row.hasAttribute('data-model-compact')) row.removeAttribute('data-model-compact')
     const style = getComputedStyle(row)
     const available = row.getBoundingClientRect().width
       - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)

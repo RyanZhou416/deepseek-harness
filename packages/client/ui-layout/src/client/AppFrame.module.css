@@ -301,6 +301,7 @@
   position: relative;
   min-width: 0;
   overflow: visible;
+  contain: style;
 }
 
 .frame[data-sidebar-drawer] {

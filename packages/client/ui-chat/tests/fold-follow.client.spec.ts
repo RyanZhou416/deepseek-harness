@@ -282,3 +282,30 @@ it('does not measure geometry to interrupt an idle follow controller', () => {
   h.viewport.interruptFollow(h.follow)
   for (const read of reads) expect(read).not.toHaveBeenCalled()
 })
+
+it('skips ResizeObserver work while the chat view pane is hidden', () => {
+  let onResizeObserver: ResizeObserverCallback | undefined
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(callback: ResizeObserverCallback) { onResizeObserver = callback }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  })
+  const h = fixture(VISIBLE_ROW)
+  const onResize = vi.fn()
+  h.viewport.connect({ scroll: () => {}, scrollEnd: () => {}, resize: onResize, interact: () => {} })
+  const pane = document.createElement('div')
+  pane.hidden = true
+  document.body.append(pane)
+  pane.append(h.list)
+  try {
+    onResizeObserver?.([], {} as ResizeObserver)
+    expect(onResize).not.toHaveBeenCalled()
+    pane.hidden = false
+    onResizeObserver?.([], {} as ResizeObserver)
+    expect(onResize).toHaveBeenCalledTimes(1)
+  } finally {
+    document.body.append(h.list)
+    pane.remove()
+  }
+})

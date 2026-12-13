@@ -87,7 +87,7 @@
   display: none;
 }
 
-:global(html[data-windows-titlebar]:has([data-sidebar-collapsed='true'])) {
+:global(html[data-windows-titlebar][data-windows-sidebar-collapsed]) {
   --dsh-windows-menu-start: 84px;
 }
 

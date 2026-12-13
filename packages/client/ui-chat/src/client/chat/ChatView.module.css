@@ -141,12 +141,14 @@
    measurement/mount unit for a virtualizer without changing the column gap. */
 .flowItem {
   min-width: 0;
+  contain: style;
 }
 
 /* Bottom room: sized by the viewport owner while rows above the reader close,
    given back only as later content grows into it. */
 .turnSpacer {
   height: 0;
+  contain: layout style;
 }
 
 /* While a Turn folds, spacing changes share the closing rows' timing. */

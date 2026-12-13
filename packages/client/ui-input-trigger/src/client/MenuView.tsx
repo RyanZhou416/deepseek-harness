@@ -57,9 +57,9 @@ export function MenuView({ menu, headers, onPick, onCrumb, onHover, onDismiss, t
   const viewportRef = useRef<HTMLDivElement>(null)
   const [hasOverflowBelow, setHasOverflowBelow] = useState(false)
   // The list is bottom-anchored above the composer; clamp the design cap to
-  // the space above it, re-measured on every store update (the anchor moves
-  // when the composer grows).
-  const maxHeight = useAnchoredMaxHeight(listRef, MAX_HEIGHT, state, TOP_MARGIN)
+  // the space above it on open (resize/scroll listeners re-fit while open).
+  const layoutSignal = state.open ? state.groups : null
+  const maxHeight = useAnchoredMaxHeight(listRef, MAX_HEIGHT, state.open, TOP_MARGIN)
   const updateOverflowHint = useCallback(() => {
     const viewport = viewportRef.current
     setHasOverflowBelow(viewport !== null
@@ -67,12 +67,16 @@ export function MenuView({ menu, headers, onPick, onCrumb, onHover, onDismiss, t
   }, [])
   useLayoutEffect(() => {
     updateOverflowHint()
-  }, [state, maxHeight, updateOverflowHint])
+  }, [layoutSignal, maxHeight, updateOverflowHint])
   const highlight = state.open ? state.highlight : null
+  const prevHighlight = useRef(highlight)
   // Focus stays in the textarea (combobox pattern), so the browser never
   // scrolls the active option into view on keyboard moves — do it here.
+  // Skip the initial open when option 0 is already at the top of the fresh listbox.
   useEffect(() => {
-    if (highlight === null) return
+    const previous = prevHighlight.current
+    prevHighlight.current = highlight
+    if (highlight === null || (previous === null && highlight.index === 0)) return
     document.getElementById(optionId(highlight.source, highlight.index))
       ?.scrollIntoView({ block: 'nearest' })
   }, [highlight])
