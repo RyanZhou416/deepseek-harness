@@ -29,6 +29,9 @@ export const SERIAL_BENCH_FILES = [
   'benchmarks/first-request/first-request.bench.ts',
   // Built-CLI launch case: it budgets the startup difference between two homes.
   'benchmarks/web-startup/web-startup.bench.ts',
+  // Full-surface 4-layer offline Web interactive E2E benchmark: drives a real
+  // Chromium page and in-process Web scaffold across every interactive control.
+  'benchmarks/web-interaction-e2e/web-interaction-e2e.bench.ts',
 ] as const
 
 const CONFIG = ['--config', 'vitest.bench.config.ts'] as const
