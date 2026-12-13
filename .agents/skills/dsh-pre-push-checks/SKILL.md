@@ -75,6 +75,8 @@ pnpm exec vitest related packages/<group>/<package>/src/<changed>.ts \
 
 `vitest related` cannot discover behavior reached only through configuration, dynamic loading, subprocesses, workers, built artifacts, or external providers; select those owning tests explicitly. Do not use `--passWithNoTests`, lower coverage thresholds, or narrow `--coverage.include` merely to hide an uncovered affected file. If a selected package scope fails because one focused test does not cover it, add its other relevant owning tests or narrow the source scope only when the excluded modules cannot be affected by the change.
 
+For changes touching Web UI interactions, layout, built client bundles, or `fork-plugins/dsh-context`, run `pnpm run test:bench:e2e-interactive` after `pnpm run build:artifacts` (see [dsh-web-e2e-interactive](../dsh-web-e2e-interactive/SKILL.md)) to verify 4-layer end-to-end latency, live streaming responsiveness, and offline isolation.
+
 ## Full local rehearsal
 
 Run the complete local approximation only when the user explicitly requests it, while diagnosing a CI failure, or when the change spans the repository so broadly that no narrower set is credible. Use the current workflow and package scripts as the inventory; do not recreate the removed `check:pre-push` aggregate.

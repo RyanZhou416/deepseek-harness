@@ -21,21 +21,67 @@ import type {} from '@deepseek-ai/dsh-subagent'
 export const LARGE_SESSION_ID = brandString<SessionId>('e2e-large-session')
 /** Peer session used for real SPA sidebar session switching. */
 export const PEER_SESSION_ID = brandString<SessionId>('e2e-peer-session')
-/** Number of turns in the primary heavy session (triggers paging, overview charts, and virtualization). */
+/** Supported workload profiles (`fast` targets <=20s CI/local loop; `heavy` stresses dense multi-hundred-turn corpora). */
+export type CorpusProfile = 'fast' | 'heavy'
+
+/** Workload dimensions for one synthetic corpus profile. */
+export interface CorpusScale {
+  readonly profile: CorpusProfile
+  readonly largeTurns: number
+  readonly subagents: number
+  readonly extraPeers: number
+  readonly nestedSubagents: number
+}
+
+/** Resolve scale constants for the chosen profile. */
+export function corpusScaleFor(profile: CorpusProfile): CorpusScale {
+  if (profile === 'heavy') {
+    return { profile: 'heavy', largeTurns: 200, subagents: 24, extraPeers: 20, nestedSubagents: 2 }
+  }
+  return { profile: 'fast', largeTurns: 64, subagents: 10, extraPeers: 7, nestedSubagents: 0 }
+}
+
+/** Default fast-profile turn count in the primary heavy session. */
 export const LARGE_SESSION_TURNS = 64
-/** Number of child subagent sessions attached to the primary heavy session. */
+/** Default fast-profile child subagent count attached to the primary heavy session. */
 export const SUBAGENT_COUNT = 10
-/** Number of extra sidebar sessions so sidebar overflow and Context Insights multi-session views populate. */
+/** Default fast-profile extra sidebar sessions for overflow and Context Insights. */
 export const EXTRA_PEER_SESSIONS = 7
+/** Marker emitted in the first chunk of the offline replay stream. */
+export const STREAM_START_MARKER = 'E2E_STREAM_START'
+/** Marker emitted in the final chunk of the offline replay stream. */
+export const STREAM_DONE_MARKER = 'E2E_STREAM_DONE'
 
 /** Seeded session catalog returned to the E2E runner. */
 export interface SeededCorpus {
+  readonly profile: CorpusProfile
+  readonly largeTurns: number
   readonly largeSessionId: SessionId
   readonly largeSessionTitle: string
   readonly peerSessionId: SessionId
   readonly peerSessionTitle: string
   readonly subagentIds: readonly SessionId[]
   readonly totalSessions: number
+}
+
+/**
+ * Build a deterministic paced offline replay reply used to verify live streaming + concurrent user typing.
+ * @param deltaCount - Number of text deltas emitted during the simulated reply.
+ * @returns Stream chunks accepted by `launchWebScaffold({ replayOverride })`.
+ */
+export function buildOfflineReplayReply(deltaCount = 24): StreamChunk[] {
+  const deltas = Array.from({ length: deltaCount }, (_, idx) => {
+    if (idx === 0) return `${STREAM_START_MARKER} `
+    if (idx === deltaCount - 1) return ` ${STREAM_DONE_MARKER}`
+    return `streaming-token-${idx} `
+  })
+  return [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    ...deltas.map(text => ({ type: 'text-delta' as const, index: 0, text })),
+    { type: 'block-end', index: 0, block: { type: 'text', text: deltas.join('') } },
+    { type: 'usage', usage: { inputTokens: 2_400, outputTokens: 260, cacheReadTokens: 1_800 } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ]
 }
 
 const TOOL_SPECS = [
@@ -92,8 +138,11 @@ async function buildTurnEvents(
       const code = turn % 8 === 0
         ? `\n\n\`\`\`ts\nexport function metric${turn}(x: number): number {\n  return x * ${turn}\n}\n\`\`\``
         : ''
+      const table = turn === turns
+        ? '\n\n| Metric | Value | Status |\n| --- | ---: | --- |\n| Feedback | 24ms | ok |\n| Ready | 110ms | ok |\n'
+        : ''
       const reasoning = `Inspecting turn ${turn} state and checking latency budget.`
-      const text = `Completed turn ${turn} for ${title}. Verified layout stability and data projection.${code}`
+      const text = `Completed turn ${turn} for ${title}. Verified layout stability and data projection.${code}${table}`
       const stream = new AssistantStreamAccumulator()
       const push = (chunk: StreamChunk): void => { stream.push({ time: clock++, chunk }) }
       push({ type: 'block-start', index: 0, blockType: 'reasoning' })
@@ -176,12 +225,15 @@ async function persistSession(
  * Never reads or mutates any user session directory.
  * @param persistenceRoot - Ephemeral `mkdtemp` persistence root owned by the test scaffold.
  * @param workspaceCwd - Ephemeral workspace path owned by the test scaffold.
+ * @param profile - Workload scale (`fast` for <=20s gate, `heavy` for dense stress profiling).
  * @returns Metadata identifying the seeded sessions for interactive verification.
  */
 export async function seedSyntheticInteractionCorpus(
   persistenceRoot: string,
   workspaceCwd: string,
+  profile: CorpusProfile = 'fast',
 ): Promise<SeededCorpus> {
+  const scale = corpusScaleFor(profile)
   const now = Date.now()
   const largeTitle = 'E2E_LARGE_INTERACTIVE_SESSION'
   const peerTitle = 'E2E_PEER_SWITCH_SESSION'
@@ -192,7 +244,7 @@ export async function seedSyntheticInteractionCorpus(
   await seeder.plugin(MemorySessionDataService)
   await seeder.plugin(JsonlSessionPersistence, { root: persistenceRoot })
   try {
-    const subagentSeeds: SubagentCatalogSeed[] = Array.from({ length: SUBAGENT_COUNT }, (_, idx) => {
+    const subagentSeeds: SubagentCatalogSeed[] = Array.from({ length: scale.subagents }, (_, idx) => {
       const i = idx + 1
       return {
         id: brandString<SessionId>(`e2e-subagent-${i}`),
@@ -201,9 +253,18 @@ export async function seedSyntheticInteractionCorpus(
         name: `worker-${i}`,
       }
     })
+    const nestedSeeds: SubagentCatalogSeed[] = Array.from({ length: scale.nestedSubagents }, (_, idx) => {
+      const i = idx + 1
+      return {
+        id: brandString<SessionId>(`e2e-subagent-nested-${i}`),
+        createdAt: largeCreatedAt + (scale.subagents + i) * 20_000,
+        label: `E2E_NESTED_SUBAGENT_${i}`,
+        name: `nested-${i}`,
+      }
+    })
 
     const [largeEvents, peerEvents] = await Promise.all([
-      buildTurnEvents(seeder, LARGE_SESSION_ID, largeTitle, LARGE_SESSION_TURNS, largeCreatedAt, true, subagentSeeds),
+      buildTurnEvents(seeder, LARGE_SESSION_ID, largeTitle, scale.largeTurns, largeCreatedAt, true, subagentSeeds),
       buildTurnEvents(seeder, PEER_SESSION_ID, peerTitle, 6, peerCreatedAt, true),
     ])
 
@@ -224,8 +285,9 @@ export async function seedSyntheticInteractionCorpus(
         cwd: workspaceCwd,
         delegationDepth: 0,
       }, peerEvents, 48),
-      ...subagentSeeds.map(async (sub) => {
-        const events = await buildTurnEvents(seeder, sub.id, sub.label, 2, sub.createdAt, true)
+      ...subagentSeeds.map(async (sub, idx) => {
+        const children = idx === 0 ? nestedSeeds : []
+        const events = await buildTurnEvents(seeder, sub.id, sub.label, 2, sub.createdAt, true, children)
         await persistSession(seeder, {
           version: SESSION_FORMAT_VERSION,
           id: sub.id,
@@ -237,7 +299,20 @@ export async function seedSyntheticInteractionCorpus(
           delegationDepth: 1,
         }, events, 48)
       }),
-      ...Array.from({ length: EXTRA_PEER_SESSIONS }, async (_, idx) => {
+      ...nestedSeeds.map(async (nested) => {
+        const events = await buildTurnEvents(seeder, nested.id, nested.label, 2, nested.createdAt, true)
+        await persistSession(seeder, {
+          version: SESSION_FORMAT_VERSION,
+          id: nested.id,
+          createdAt: nested.createdAt,
+          isSeeded: false,
+          cwd: workspaceCwd,
+          parentSession: subagentSeeds[0]!.id,
+          origin: 'subagent',
+          delegationDepth: 2,
+        }, events, 48)
+      }),
+      ...Array.from({ length: scale.extraPeers }, async (_, idx) => {
         const i = idx + 1
         const extraId = brandString<SessionId>(`e2e-extra-session-${i}`)
         const createdAt = now - (i + 3) * 120_000
@@ -254,12 +329,14 @@ export async function seedSyntheticInteractionCorpus(
     ])
 
     return {
+      profile: scale.profile,
+      largeTurns: scale.largeTurns,
       largeSessionId: LARGE_SESSION_ID,
       largeSessionTitle: largeTitle,
       peerSessionId: PEER_SESSION_ID,
       peerSessionTitle: peerTitle,
       subagentIds: subagentSeeds.map(s => s.id),
-      totalSessions: 2 + SUBAGENT_COUNT + EXTRA_PEER_SESSIONS,
+      totalSessions: 2 + scale.subagents + scale.nestedSubagents + scale.extraPeers,
     }
   } finally {
     await seeder.fiber.dispose()

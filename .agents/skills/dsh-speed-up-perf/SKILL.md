@@ -32,6 +32,8 @@ Rank candidates by observed user latency, CPU/allocations, retained memory, occu
 
 Follow [benchmarks/AGENTS.md](../../../benchmarks/AGENTS.md) and the [performance-gate decision](../../notes/implemented/testing/2026-09-04-session-open-performance-gate.md). Extend the existing required lane rather than creating competing calibration or reporting infrastructure. Package-local diagnostics remain beside their owner; cross-package required cases live under the measured user path in `benchmarks/`.
 
+For Web interactive responsiveness, use the offline 4-layer full-surface benchmark (`pnpm run test:bench:e2e-interactive`; guide in [dsh-web-e2e-interactive](../dsh-web-e2e-interactive/SKILL.md)) to measure `feedback`, `ready`, `settled`, and main-thread `freeze` / `TBT` across all built Web controls and fork plugins without touching user data or external networks.
+
 If the user authorizes local corpus inspection, extract only aggregate workload characteristics. Never copy prompts, outputs, paths, identities, IDs, credentials, recordings, or recognizable snippets into fixtures, logs, screenshots, PRs, or artifacts. Generate fixed inputs from reviewed constants; no benchmark depends on the user’s home, ambient repository, network service, or private data.
 
 Before implementation, record a measurement card:

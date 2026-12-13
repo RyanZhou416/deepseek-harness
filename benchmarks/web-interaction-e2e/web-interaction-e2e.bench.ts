@@ -26,9 +26,18 @@ import {
 } from './layered-probe.ts'
 import { installBrowserLoopbackGuard, installHostLoopbackGuard } from './network-guard.ts'
 import {
+  collectSurfaceAudit,
+  installSurfaceAudit,
+  scanVisibleSurface,
+  type SurfaceAuditReport,
+} from './surface-audit.ts'
+import {
+  buildOfflineReplayReply,
   cloneReadOnlyCorpus,
-  LARGE_SESSION_TURNS,
   seedSyntheticInteractionCorpus,
+  STREAM_DONE_MARKER,
+  STREAM_START_MARKER,
+  type CorpusProfile,
 } from './synthetic-corpus.ts'
 
 const BENCH_CASE: BenchmarkCase = {
@@ -41,8 +50,8 @@ const REPORT_DIR = resolve('benchmarks/.dsh-report')
 const REPORT_FILE = join(REPORT_DIR, 'web-interaction-e2e.json')
 const DSH_CONTEXT_DIR = resolve('fork-plugins/dsh-context')
 
-/** Upper wall-clock budget for the complete interactive benchmark loop (ms). */
-const SUITE_WALL_BUDGET_MS = 25_000
+/** Upper wall-clock budget for the default fast interactive benchmark loop (ms). */
+const SUITE_WALL_BUDGET_MS = 26_000
 
 /** Reviewed per-step ready-time budgets (ms) for regression gating on the synthetic offline corpus. */
 const BUDGETS = {
@@ -51,6 +60,8 @@ const BUDGETS = {
   olderPageReadyMs: 1_500,
   tabColdReadyMs: 1_500,
   tabWarmReadyMs: 300,
+  streamFirstChunkReadyMs: 1_500,
+  streamConcurrentInputMs: 300,
   controlReadyMs: 400,
 } as const
 
@@ -87,9 +98,16 @@ it('blocks external host network calls and clones corpus read-only', async () =>
 
 it('exercises every interactive Web surface end-to-end offline without mutating real data', async () => {
   const suiteStart = performance.now()
+  const profile: CorpusProfile = process.env.DSH_E2E_PROFILE === 'heavy' ? 'heavy' : 'fast'
+  const rawThrottle = Number(process.env.DSH_E2E_CPU_THROTTLE ?? '1')
+  const cpuThrottleRate = Number.isFinite(rawThrottle) && rawThrottle >= 1 ? rawThrottle : 1
+  const externalCorpusDir = process.env.DSH_E2E_CORPUS_DIR
+  const isDefaultGate = profile === 'fast' && cpuThrottleRate === 1 && (externalCorpusDir === undefined || externalCorpusDir === '')
+
   const hostNetGuard = installHostLoopbackGuard()
   let browser: import('playwright').Browser | null = null
   let scaffold: Awaited<ReturnType<typeof launchWebScaffold>> | null = null
+  const replayTmpDir = await mkdtemp(join(tmpdir(), 'dsh-e2e-replay-'))
   const results: LayeredInteractionResult[] = []
   const push = (row: LayeredInteractionResult): LayeredInteractionResult => {
     results.push(row)
@@ -98,6 +116,8 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
   }
 
   try {
+    const replayOverride = join(replayTmpDir, 'reply.json')
+    await writeFile(replayOverride, JSON.stringify([{ kind: 'chunks', chunks: buildOfflineReplayReply(24) }]), 'utf8')
     const hasContextPlugin = existsSync(join(DSH_CONTEXT_DIR, 'lib', 'client.js'))
     const [bootedScaffold, launchedBrowser] = await Promise.all([
       launchWebScaffold({
@@ -105,14 +125,10 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
           hmr: false,
           packages: hasContextPlugin ? [{ dir: DSH_CONTEXT_DIR, enabled: true }] : [],
         },
-        replayProviders: [{
-          id: 'deepseek-official',
-          name: 'DeepSeek',
-          models: [
-            { id: 'deepseek-v4-flash', name: 'DeepSeek-V4-Flash', contextWindow: 128_000 },
-            { id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro', contextWindow: 256_000 },
-          ],
-        }],
+        replayFixture: join(replayTmpDir, 'override-only.jsonl'),
+        replayOverride,
+        paceMs: Math.round(16 * cpuThrottleRate),
+        replayContextWindow: 128_000,
       }),
       chromium.launch({ headless: true }),
     ])
@@ -125,25 +141,29 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
     expect(scaffold.workspaceCwd.toLowerCase().startsWith(tempRoot)).toBe(true)
     expect(scaffold.harnessHome.toLowerCase().startsWith(tempRoot)).toBe(true)
 
-    const externalCorpusDir = process.env.DSH_E2E_CORPUS_DIR
     const corpus = externalCorpusDir !== undefined && externalCorpusDir !== ''
       ? (await cloneReadOnlyCorpus(externalCorpusDir, scaffold.persistenceRoot), null)
-      : await seedSyntheticInteractionCorpus(scaffold.persistenceRoot, scaffold.workspaceCwd)
+      : await seedSyntheticInteractionCorpus(scaffold.persistenceRoot, scaffold.workspaceCwd, profile)
 
     const scaffoldBootMs = Math.round(performance.now() - suiteStart)
     console.log(`\n=== Web Interaction E2E (4-Layer Offline Suite) ===`)
-    console.log(`Scaffold + Corpus ready in ${scaffoldBootMs}ms | dsh-context=${hasContextPlugin ? 'mounted' : 'absent'} | sessions=${corpus?.totalSessions ?? 'cloned'}`)
+    console.log(`Scaffold + Corpus ready in ${scaffoldBootMs}ms | profile=${profile} | cpuThrottle=${cpuThrottleRate}x | dsh-context=${hasContextPlugin ? 'mounted' : 'absent'} | sessions=${corpus?.totalSessions ?? 'cloned'}`)
 
     const context = await browser.newContext({
       viewport: { width: 1440, height: 820 },
       locale: 'en-US',
+      permissions: ['clipboard-read', 'clipboard-write'],
     })
     const browserNetGuard = await installBrowserLoopbackGuard(context)
     const page = await context.newPage()
     page.setDefaultTimeout(5_000)
     const cdp = await context.newCDPSession(page)
+    if (cpuThrottleRate > 1) {
+      await cdp.send('Emulation.setCPUThrottlingRate', { rate: cpuThrottleRate })
+    }
     const origin = new URL(scaffold.baseUrl).origin
     const probe = await installLayeredProbes(page, cdp, origin)
+    await installSurfaceAudit(page)
 
     // -------------------------------------------------------------------------
     // [1] Cold App Load & Sidebar Controls
@@ -178,6 +198,7 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
       hostRssMB: Math.round((process.memoryUsage().rss / 1_048_576) * 10) / 10,
     }
     push(coldRow)
+    await scanVisibleSurface(page)
 
     // Sidebar overflow expand ("Show X more" / "展开其余")
     const expandOverflowBtn = page.getByRole('button', { name: /Show .* more|展开其余/i }).first()
@@ -228,10 +249,13 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
         readyExpr: () => {
           const p = document.querySelector<HTMLElement>('[data-main-panel-active]')
           if (p === null) return false
-          const txt = p.innerText
-          return txt.length > 80 && !/Loading\.\.\.|加载中/.test(txt) && p.querySelectorAll('button, [role="switch"]').length >= 1
+          const loading = p.querySelector('[data-plugin-loading], [data-plugin-panel][aria-busy="true"]')
+          const cards = p.querySelectorAll('[data-plugin-package], [data-plugin-item], [data-plugin-row]').length
+          return loading === null && cards >= 1
         },
+        timeoutMs: 12_000,
       }))
+      await scanVisibleSurface(page)
     }
 
     const automationsBtn = page.getByRole('button', { name: /^Automation tasks$|^Automations$|^Scheduled|^自动化任务$/i }).first()
@@ -380,11 +404,11 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
         arg: corpus.peerSessionId,
       }))
 
-      // Click Large Session (72 turns + 10 subagents) in sidebar
+      // Click Large Session (64/200 turns + subagents) in sidebar
       const largeBtn = page.getByText(corpus.largeSessionTitle).first()
       push(await measureLayeredStep(page, probe, {
         group: '4-SessionSwitch',
-        name: `SPA switch -> Large (${LARGE_SESSION_TURNS}t+10sub)`,
+        name: `SPA switch -> Large (${corpus.largeTurns}t+${corpus.subagentIds.length}sub)`,
         trigger: () => largeBtn.click(),
         feedbackExpr: spec => document.querySelector('[data-conversation-session]')?.getAttribute('data-conversation-session') === spec.sid,
         readyExpr: spec => {
@@ -395,8 +419,42 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
             && pane !== null
             && pane.innerText.includes(spec.expectedText)
         },
-        arg: { sid: corpus.largeSessionId, expectedText: `Completed turn ${LARGE_SESSION_TURNS}` },
+        arg: { sid: corpus.largeSessionId, expectedText: `Completed turn ${corpus.largeTurns}` },
       }))
+      await scanVisibleSurface(page)
+
+      // Dismiss first-run preset onboarding popover early so it never intercepts clicks near the lower chat viewport.
+      const noticeCloseEarly = page.locator('[data-composer-card] button[aria-label="Close"], [data-composer-card] button[aria-label="关闭"]').first()
+      if (await noticeCloseEarly.count() > 0 && await noticeCloseEarly.isVisible()) {
+        await noticeCloseEarly.click()
+      }
+
+      // Transcript message-area interactions: expand collapsed tool/process card + copy fenced code block
+      const collapsedCard = page.locator('[data-conversation-view-active] button[aria-expanded="false"][aria-controls]:visible').last()
+      if (await collapsedCard.count() > 0) {
+        await collapsedCard.scrollIntoViewIfNeeded()
+        const expandedBefore = await page.locator('[data-conversation-view-active] button[aria-expanded="true"][aria-controls]').count()
+        push(await measureLayeredStep(page, probe, {
+          group: '4-MessageArea',
+          name: 'Chat: expand tool/process card',
+          trigger: () => collapsedCard.click(),
+          feedbackExpr: prev => document.querySelectorAll('[data-conversation-view-active] button[aria-expanded="true"][aria-controls]').length > prev,
+          readyExpr: prev => document.querySelectorAll('[data-conversation-view-active] button[aria-expanded="true"][aria-controls]').length > prev,
+          arg: expandedBefore,
+        }))
+      }
+      const copyCodeBtn = page.locator('[data-conversation-view-active] button[aria-label*="Copy" i], [data-conversation-view-active] button:has-text("Copy")').last()
+      if (await copyCodeBtn.count() > 0) {
+        await copyCodeBtn.scrollIntoViewIfNeeded()
+        push(await measureLayeredStep(page, probe, {
+          group: '4-MessageArea',
+          name: 'Chat: copy code block',
+          trigger: () => copyCodeBtn.click(),
+          feedbackExpr: () => [...document.querySelectorAll('[data-conversation-view-active] button')].some(b => /Copied|已复制/i.test((b.getAttribute('aria-label') ?? '') + ' ' + (b.textContent ?? ''))),
+          readyExpr: () => [...document.querySelectorAll('[data-conversation-view-active] button')].some(b => /Copied|已复制/i.test((b.getAttribute('aria-label') ?? '') + ' ' + (b.textContent ?? ''))),
+          timeoutMs: 3_000,
+        }))
+      }
 
       // Older history pagination ("Load earlier" / "加载更早")
       const olderBtn = page.getByRole('button', { name: /Load earlier|加载更早/i }).first()
@@ -462,6 +520,21 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
       }))
       await page.keyboard.press('Escape')
       await page.keyboard.press('Backspace')
+
+      // @ reference menu (files/sessions completion popup)
+      const prevRefMenus = await page.evaluate(() => document.querySelectorAll('[role="listbox"], [role="menu"], [data-menu-popup]').length)
+      push(await measureLayeredStep(page, probe, {
+        group: '5-Composer',
+        name: 'Composer: @ reference menu',
+        trigger: () => page.keyboard.type('@'),
+        feedbackExpr: prev => document.querySelectorAll('[role="listbox"], [role="menu"], [data-menu-popup]').length > prev,
+        readyExpr: prev => document.querySelectorAll('[role="listbox"], [role="menu"], [data-menu-popup]').length > prev,
+        arg: prevRefMenus,
+        triggerEvent: 'keydown',
+        timeoutMs: 3_000,
+      }))
+      await page.keyboard.press('Escape')
+      await page.keyboard.press('Backspace')
     }
 
     // Exercise interactive composer buttons (model picker, preset/tools buttons)
@@ -496,6 +569,7 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
       }))
       await page.keyboard.press('Escape')
     }
+    await scanVisibleSurface(page)
 
     // Verify real displayed numeric readouts in Composer Dock (ActivityPill, UsagePill, ContextMeter)
     const dockMetricsText = await page.evaluate(() => (document.querySelector<HTMLElement>('[data-composer-dock]')?.innerText ?? '').trim())
@@ -550,6 +624,7 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
           return table !== null && table !== undefined && rows >= 5
         },
       }))
+      await scanVisibleSurface(page)
 
       // Click a row to open Trajectory detail inspector
       const trajRow = page.locator('[data-conversation-view-active] tbody tr[data-trajectory-row-key]').last()
@@ -608,6 +683,7 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
           return cards >= 3 && hasChart && hasNumbers && pane.querySelector('.lc-head .lc-loading-lane') === null
         },
       }))
+      await scanVisibleSurface(page)
 
       // Scroll Context down to trigger lazy-mounted below-fold cards (Browser / Events / Files / Commands)
       push(await measureLayeredStep(page, probe, {
@@ -659,6 +735,7 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
           return busy === null && hasPulse && /[1-9]\d*/u.test(pane.innerText)
         },
       }))
+      await scanVisibleSurface(page)
 
       // Interactive Fleet work filter button
       const fleetFilterBtn = page.locator('[data-conversation-view-active] .lc-pulse-work-filters button').nth(1)
@@ -785,21 +862,82 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
         timeoutMs: 3_000,
       }))
     }
+    await scanVisibleSurface(page)
 
+    // -------------------------------------------------------------------------
+    // [8] Live Offline Replay Streaming + Concurrent User Typing Overlap
+    // -------------------------------------------------------------------------
+    console.log('\n--- [8] Live Offline Streaming + Concurrent Typing ---')
+    if (corpus !== null) {
+      // Switch back to Peer session so streaming appends cleanly to a short persisted conversation.
+      const peerBtnAgain = page.getByText(corpus.peerSessionTitle).first()
+      await peerBtnAgain.click()
+      await page.waitForFunction(
+        sid => document.querySelector('[data-conversation-content]')?.getAttribute('data-conversation-session') === sid
+          && document.querySelector('[data-conversation-content]')?.getAttribute('data-content-phase') === 'active',
+        corpus.peerSessionId,
+      )
+      const streamEditor = page.locator('[data-composer-input][contenteditable="true"]:visible').last()
+      await streamEditor.click()
+      await page.keyboard.type('Run offline streaming overlap check')
+      const settledPromise = scaffold.whenTurnSettled(15_000)
+      push(await measureLayeredStep(page, probe, {
+        group: '8-LiveStream',
+        name: 'Stream: Enter -> first chunk visible',
+        trigger: () => page.keyboard.press('Enter'),
+        feedbackExpr: marker => (document.querySelector<HTMLElement>('[data-conversation-view-active]')?.innerText ?? '').includes(marker)
+          || document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="停止"]').length > 0,
+        readyExpr: marker => (document.querySelector<HTMLElement>('[data-conversation-view-active]')?.innerText ?? '').includes(marker),
+        arg: STREAM_START_MARKER,
+        triggerEvent: 'keydown',
+        quietMs: 0,
+      }))
+
+      // While the reply is actively streaming, verify concurrent composer input does not freeze.
+      const overlapDuringStream = await page.evaluate(
+        done => !(document.querySelector<HTMLElement>('[data-conversation-view-active]')?.innerText ?? '').includes(done),
+        STREAM_DONE_MARKER,
+      )
+      push(await measureLayeredStep(page, probe, {
+        group: '8-LiveStream',
+        name: 'Stream: concurrent draft typing',
+        trigger: () => page.keyboard.type('draft while streaming'),
+        feedbackExpr: () => (document.querySelector<HTMLElement>('[data-composer-input][contenteditable="true"]')?.textContent ?? '').includes('draft'),
+        readyExpr: () => (document.querySelector<HTMLElement>('[data-composer-input][contenteditable="true"]')?.textContent ?? '').includes('draft while streaming'),
+        triggerEvent: 'keydown',
+        quietMs: 40,
+      }))
+      expect(overlapDuringStream, 'Concurrent typing must start while replay stream is still in-flight').toBe(true)
+      await page.waitForFunction(
+        done => (document.querySelector<HTMLElement>('[data-conversation-view-active]')?.innerText ?? '').includes(done),
+        STREAM_DONE_MARKER,
+      )
+      await settledPromise
+    }
+
+    const surfaceAudit: SurfaceAuditReport = await collectSurfaceAudit(page)
     const totalWallMs = Math.round(performance.now() - suiteStart)
     const peakRssBytes = process.memoryUsage().rss
     await mkdir(REPORT_DIR, { recursive: true })
     await writeFile(REPORT_FILE, JSON.stringify({
       timestamp: new Date().toISOString(),
+      profile,
+      cpuThrottleRate,
       totalWallMs,
       scaffoldBootMs,
+      surfaceAudit,
       blockedBrowserRequests: browserNetGuard.blocked,
       blockedHostRequests: hostNetGuard.blocked,
       results,
     }, null, 2), 'utf8')
 
     console.log(`\n=== SUMMARY ===`)
-    console.log(`Total wall=${totalWallMs}ms | Steps=${results.length} | Passed=${results.filter(r => r.ok).length} | Failed=${results.filter(r => !r.ok).length}`)
+    console.log(`Total wall=${totalWallMs}ms | Profile=${profile} (${cpuThrottleRate}x CPU) | Steps=${results.length} | Passed=${results.filter(r => r.ok).length} | Failed=${results.filter(r => !r.ok).length}`)
+    console.log(`Interactive surface audit: ${surfaceAudit.totalTouched}/${surfaceAudit.totalDiscovered} visible controls exercised (${surfaceAudit.coveragePct}%)`)
+    for (const region of surfaceAudit.byRegion) {
+      const uncovered = region.uncoveredSample.length > 0 ? ` | uncovered sample: ${region.uncoveredSample.slice(0, 4).join(', ')}` : ''
+      console.log(`  region=${region.region.padEnd(9)} ${String(region.touched).padStart(2)}/${String(region.discovered).padStart(2)}${uncovered}`)
+    }
     console.log(`External network blocked: browser=${browserNetGuard.blocked.length}, host=${hostNetGuard.blocked.length}`)
     if (hostNetGuard.blocked.length > 0) {
       console.log(`  (Host attempted & blocked offline: ${hostNetGuard.blocked.map(b => `${b.api} ${b.target}`).join(', ')})`)
@@ -819,6 +957,10 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
     if (fleetCold !== undefined) timingMap.fleetCold = { ms: fleetCold.readyMs, ioShare: 0.2 }
     const warmTabs = results.filter(r => r.group === '6-TabsWarm' && r.ok)
     if (warmTabs.length > 0) timingMap.warmTabMax = { ms: Math.max(...warmTabs.map(r => r.readyMs)), ioShare: 0.05 }
+    const streamFirst = results.find(r => r.name === 'Stream: Enter -> first chunk visible')
+    if (streamFirst !== undefined) timingMap.streamFirstChunk = { ms: streamFirst.readyMs, ioShare: 0.1 }
+    const streamInput = results.find(r => r.name === 'Stream: concurrent draft typing')
+    if (streamInput !== undefined) timingMap.streamConcurrentInput = { ms: streamInput.readyMs, ioShare: 0.05 }
     recordTimings(BENCH_CASE, timingMap, {
       coldLoad: BUDGETS.coldLoadReadyMs,
       sessionSwitch: BUDGETS.sessionSwitchReadyMs,
@@ -826,6 +968,8 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
       contextCold: BUDGETS.tabColdReadyMs,
       fleetCold: BUDGETS.tabColdReadyMs,
       warmTabMax: BUDGETS.tabWarmReadyMs,
+      streamFirstChunk: BUDGETS.streamFirstChunkReadyMs,
+      streamConcurrentInput: BUDGETS.streamConcurrentInputMs,
     })
     recordPeakMemory(BENCH_CASE, { hostPeakRss: Math.round((peakRssBytes / 1_048_576) * 10) / 10 })
 
@@ -836,11 +980,12 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
     const failedSteps = results.filter(r => !r.ok)
     expect(failedSteps, `Failed interactive steps: ${JSON.stringify(failedSteps)}`).toEqual([])
     // 2. Surface coverage guard: ensure all major interactive groups actually ran (no silent skips).
-    expect(results.length, 'Interactive E2E suite must exercise at least 35 steps').toBeGreaterThanOrEqual(35)
+    expect(results.length, 'Interactive E2E suite must exercise at least 42 steps').toBeGreaterThanOrEqual(42)
     const executedGroups = new Set(results.map(r => r.group))
-    for (const requiredGroup of ['1-Boot', '1-Sidebar', '2-GlobalPanels', '3-Settings', '4-SessionSwitch', '5-Composer', '6-TabsCold', '6-TabsWarm', '7-RightSidebar']) {
+    for (const requiredGroup of ['1-Boot', '1-Sidebar', '2-GlobalPanels', '3-Settings', '4-SessionSwitch', '5-Composer', '6-TabsCold', '6-TabsWarm', '7-RightSidebar', '8-LiveStream']) {
       expect(executedGroups.has(requiredGroup), `Missing coverage for group ${requiredGroup}`).toBe(true)
     }
+    expect(surfaceAudit.totalTouched).toBeGreaterThanOrEqual(25)
     // 3. Offline network isolation: every non-loopback attempt was synchronously blocked (0 external egress),
     //    and no unexpected external host (e.g. LLM API / telemetry) was ever targeted.
     const KNOWN_BLOCKED_OFFLINE_HOSTS = new Set([
@@ -853,24 +998,33 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
     ])
     const unexpectedExternal = [...browserNetGuard.blocked, ...hostNetGuard.blocked].filter((attempt) => {
       try {
-        const host = new URL(attempt.target).hostname.toLowerCase()
-        return !KNOWN_BLOCKED_OFFLINE_HOSTS.has(host)
+        const parsed = new URL(attempt.target)
+        const host = parsed.hostname.toLowerCase()
+        if (KNOWN_BLOCKED_OFFLINE_HOSTS.has(host)) return false
+        // Post-turn balance refresh probe is safely aborted offline; LLM completion routes remain strictly forbidden.
+        if (host === 'api.deepseek.com' && parsed.pathname === '/user/balance') return false
+        return true
       } catch {
         return true
       }
     })
     expect(unexpectedExternal, `Unexpected external network attempts: ${JSON.stringify(unexpectedExternal)}`).toEqual([])
-    // 3. Headline latency & total runtime budgets.
-    expect(coldLoadMs).toBeLessThanOrEqual(BUDGETS.coldLoadReadyMs)
-    if (largeSwitch !== undefined) expect(largeSwitch.readyMs).toBeLessThanOrEqual(BUDGETS.sessionSwitchReadyMs)
-    if (trajCold !== undefined) expect(trajCold.readyMs).toBeLessThanOrEqual(BUDGETS.tabColdReadyMs)
-    if (ctxCold !== undefined) expect(ctxCold.readyMs).toBeLessThanOrEqual(BUDGETS.tabColdReadyMs)
-    if (fleetCold !== undefined) expect(fleetCold.readyMs).toBeLessThanOrEqual(BUDGETS.tabColdReadyMs)
-    for (const warm of warmTabs) expect(warm.readyMs).toBeLessThanOrEqual(BUDGETS.tabWarmReadyMs)
-    expect(totalWallMs).toBeLessThanOrEqual(SUITE_WALL_BUDGET_MS)
+    // 4. Headline latency & total runtime budgets (enforced on the reviewed default fast profile).
+    if (isDefaultGate) {
+      expect(coldLoadMs).toBeLessThanOrEqual(BUDGETS.coldLoadReadyMs)
+      if (largeSwitch !== undefined) expect(largeSwitch.readyMs).toBeLessThanOrEqual(BUDGETS.sessionSwitchReadyMs)
+      if (trajCold !== undefined) expect(trajCold.readyMs).toBeLessThanOrEqual(BUDGETS.tabColdReadyMs)
+      if (ctxCold !== undefined) expect(ctxCold.readyMs).toBeLessThanOrEqual(BUDGETS.tabColdReadyMs)
+      if (fleetCold !== undefined) expect(fleetCold.readyMs).toBeLessThanOrEqual(BUDGETS.tabColdReadyMs)
+      for (const warm of warmTabs) expect(warm.readyMs).toBeLessThanOrEqual(BUDGETS.tabWarmReadyMs)
+      if (streamFirst !== undefined) expect(streamFirst.readyMs).toBeLessThanOrEqual(BUDGETS.streamFirstChunkReadyMs)
+      if (streamInput !== undefined) expect(streamInput.readyMs).toBeLessThanOrEqual(BUDGETS.streamConcurrentInputMs)
+      expect(totalWallMs).toBeLessThanOrEqual(SUITE_WALL_BUDGET_MS)
+    }
   } finally {
     await browser?.close()
     await scaffold?.close()
+    await rm(replayTmpDir, { recursive: true, force: true })
     hostNetGuard.dispose()
   }
-}, 60_000)
+}, 120_000)
