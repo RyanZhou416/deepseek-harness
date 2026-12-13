@@ -16,7 +16,7 @@ import { BAR_GAP, BAR_W, TIMELINE_WINDOW_MIN, WINDOW_HYSTERESIS_BARS, WINDOW_OVE
 import type { BarWindow } from './timelineWindow'
 import { preprocessTimeline, riseKeyOf, TURN_FILLS, timelineMaxima, timelineTipRows, turnStepsOf } from './timelineModel'
 import { clampTipLeft } from './tip'
-import { useElementSize } from './useElementMetrics'
+import { hasNativeResizeObserver, useElementSize } from './useElementMetrics'
 
 export const RISE_CAP = 200
 
@@ -461,50 +461,60 @@ export function makeTimelineChart(kit: ViewKit): (props: TimelineChartProps) => 
         label.style.visibility = vis
       }
     }
-    useLayoutEffect(() => {
+    useEffect(() => {
       const el = scrollRef.current
       /* v8 ignore next 1 */
-      if (el === null) return
-      const newestSeq = requests.length === 0 ? 0 : requests[requests.length - 1].seq
-      const grew = newestSeq !== lastSeqRef.current
-      const widthBeforeAppend = prevScrollWidthRef.current
-      if (props.granularity !== lastGranRef.current) {
-        lastGranRef.current = props.granularity
-        scrolledOnce.current = false
-      }
-      if (props.focusSeq !== null) {
-        const idx = requests.findIndex(r => r.seq === props.focusSeq)
-        if (idx >= 0) {
-          scrolledOnce.current = true
-          centerBar(el, idx)
+      if (el === null) return undefined
+      const applyScroll = (): void => {
+        const newestSeq = requests.length === 0 ? 0 : requests[requests.length - 1].seq
+        const grew = newestSeq !== lastSeqRef.current
+        const widthBeforeAppend = prevScrollWidthRef.current
+        if (props.granularity !== lastGranRef.current) {
+          lastGranRef.current = props.granularity
+          scrolledOnce.current = false
         }
-        props.onFocusSeqHandled()
-      } else if (props.focusTurn !== null) {
-        const gi = groups.findIndex(g => g.turn === props.focusTurn)
-        if (gi >= 0) {
+        if (props.focusSeq !== null) {
+          const idx = requests.findIndex(r => r.seq === props.focusSeq)
+          if (idx >= 0) {
+            scrolledOnce.current = true
+            centerBar(el, idx)
+          }
+          props.onFocusSeqHandled()
+        } else if (props.focusTurn !== null) {
+          const gi = groups.findIndex(g => g.turn === props.focusTurn)
+          if (gi >= 0) {
+            scrolledOnce.current = true
+            centerBar(el, gi)
+          }
+          props.onFocusTurnHandled()
+        } else if (!scrolledOnce.current) {
           scrolledOnce.current = true
-          centerBar(el, gi)
+          el.scrollLeft = el.scrollWidth
+        } else if (grew && el.scrollLeft + el.clientWidth >= widthBeforeAppend - 24) {
+          el.scrollLeft = el.scrollWidth
         }
-        props.onFocusTurnHandled()
-      } else if (!scrolledOnce.current) {
-        scrolledOnce.current = true
-        el.scrollLeft = el.scrollWidth
-      } else if (grew && el.scrollLeft + el.clientWidth >= widthBeforeAppend - 24) {
-        el.scrollLeft = el.scrollWidth
+        lastSeqRef.current = newestSeq
+        prevScrollWidthRef.current = el.scrollWidth
+        slRef.current = el.scrollLeft
+        cwRef.current = el.clientWidth
+        updateTurnLabels(el)
+        syncTip(el)
+        measureVisible(el)
+        syncWindowRef.current(el)
       }
-      lastSeqRef.current = newestSeq
-      prevScrollWidthRef.current = el.scrollWidth
-      slRef.current = el.scrollLeft
-      cwRef.current = el.clientWidth
-      updateTurnLabels(el)
-      syncTip(el)
-      measureVisible(el)
-      syncWindowRef.current(el)
+      /* v8 ignore start */
+      if (!hasNativeResizeObserver()) {
+        applyScroll()
+        return undefined
+      }
+      const frame = requestAnimationFrame(applyScroll)
+      return () => { cancelAnimationFrame(frame) }
+      /* v8 ignore stop */
     }, [props.granularity, props.focusTurn, props.focusSeq, requests, adaptive, dnaDeltaOn])
 
     const measureRef = useRef(measureVisible)
     useLayoutEffect(() => { measureRef.current = measureVisible })
-    useLayoutEffect(() => {
+    useEffect(() => {
       const el = scrollRef.current
       /* v8 ignore next 1 */
       if (el === null) return
@@ -616,11 +626,12 @@ export function makeTimelineChart(kit: ViewKit): (props: TimelineChartProps) => 
     }
 
     useLayoutEffect(() => {
+      if (msItem === null && hoveredIdx < 0) return
       /* v8 ignore next 1 */
       if (scrollRef.current === null) return
       tipColRef.current = msItem !== null
         ? msItem.x
-        : hoveredIdx >= 0 ? hoveredIdx * (BAR_W + BAR_GAP) + BAR_W / 2 : 0
+        : hoveredIdx * (BAR_W + BAR_GAP) + BAR_W / 2
       syncTip(scrollRef.current)
     }, [hoveredIdx, dnaHit, msItem])
 

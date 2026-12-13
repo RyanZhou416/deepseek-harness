@@ -23,6 +23,12 @@
   min-width: 0;
 }
 
+/* Skip offscreen layout and text shaping for below-fold groups on initial open. */
+.group:nth-of-type(n + 4) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 180px;
+}
+
 .card {
   min-width: 0;
   padding: 0 16px;

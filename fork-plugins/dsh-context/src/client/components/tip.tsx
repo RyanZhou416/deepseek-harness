@@ -28,10 +28,14 @@ export function useTipShift(
 ): number {
   const [shift, setShift] = useState(0)
   useLayoutEffect(() => {
+    if (anchor === null) {
+      setShift(prev => (prev === 0 ? prev : 0))
+      return
+    }
     const wrapW = wrapRef.current?.getBoundingClientRect().width ?? 0
     const tipW = tipRef.current?.getBoundingClientRect().width ?? 0
     setShift((prev) => {
-      if (anchor === null || wrapW <= 0 || tipW <= 0) return prev === 0 ? prev : 0
+      if (wrapW <= 0 || tipW <= 0) return prev === 0 ? prev : 0
       const next = tipShiftOf(anchor.unit === 'pct' ? anchor.value / 100 * wrapW : anchor.value, tipW, wrapW)
       return next === prev ? prev : next
     })

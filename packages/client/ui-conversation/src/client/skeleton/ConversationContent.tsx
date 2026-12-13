@@ -71,18 +71,22 @@ export function ConversationContent(props: ConversationContentProps) {
     let seatHeight: number | undefined
     let viewportHeight: number | undefined
     seatObserver.current = new ResizeObserver(() => {
-      if (seat.offsetHeight !== seatHeight) {
-        seatHeight = seat.offsetHeight
+      // Read every box measurement before writing any custom property so one write never forces a style pass for the next read.
+      const nextSeatHeight = seat.offsetHeight
+      const nextViewportHeight = scroller.clientHeight
+      const nextWidth = scroller.clientWidth
+      if ((nextSeatHeight > 0 || seatHeight === undefined) && nextSeatHeight !== seatHeight) {
+        seatHeight = nextSeatHeight
         scroller.style.setProperty('--dsh-composer-height', `${seatHeight}px`)
       }
-      if (scroller.clientHeight !== viewportHeight) {
-        viewportHeight = scroller.clientHeight
+      if (nextViewportHeight !== viewportHeight) {
+        viewportHeight = nextViewportHeight
         scroller.style.setProperty('--dsh-conversation-viewport-height', `${viewportHeight}px`)
       }
       // The body is an ancestor of the whole transcript: write its property only when the width changes,
       // not on every report of the composer's height.
-      if (scroller.clientWidth === width) return
-      width = scroller.clientWidth
+      if (nextWidth === width) return
+      width = nextWidth
       content.style.setProperty('--dsh-conversation-viewport-width', `${width}px`)
     })
     seatObserver.current.observe(seat)

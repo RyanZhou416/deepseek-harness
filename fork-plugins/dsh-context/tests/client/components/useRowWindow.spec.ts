@@ -765,6 +765,21 @@ describe('useConversationSurface', () => {
     assert.equal(bare.container.querySelector('[data-conversation-scroll]'), null)
     await bare.unmount()
   })
+
+  test('keeps the surface mark uninterrupted when one surface swaps to another in the same commit', async () => {
+    const SwapScene = (props: { which: string }) =>
+      h('div', { 'data-conversation-scroll': '' }, h(Probe, { key: props.which }))
+    const m = await mount(h(SwapScene, { which: 'a' }))
+    const host = query(m.container, '[data-conversation-scroll]')
+    const removeSpy = vi.spyOn(host, 'removeAttribute')
+    assert.equal(host.hasAttribute(PANE_ATTR), true)
+    await m.update(h(SwapScene, { which: 'b' }))
+    await Promise.resolve()
+    assert.equal(host.hasAttribute(PANE_ATTR), true)
+    assert.equal(removeSpy.mock.calls.length, 0, 'swapping pane surfaces does not remove and re-add the attribute')
+    await m.unmount()
+    assert.equal(host.hasAttribute(PANE_ATTR), false)
+  })
 })
 })
 

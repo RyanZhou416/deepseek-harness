@@ -1,5 +1,5 @@
 // DeepSeek Harness fork modification: verified reference prices and the long-context tier.
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactElement, type ReactNode } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactElement, type ReactNode } from 'react'
 import type {
   CostPriceFace, CostPriceMiss, SessionCostRead,
   SessionCostUsage, TimelineCounts,
@@ -16,7 +16,7 @@ import { REFERENCE_PRICE_DATE } from '../../shared/modelPricing'
 import type { ViewKit } from '../viewkit'
 import { isDeepSeekProvider } from '../../shared/providers'
 import { IconAgentPreset, IconApi, IconCompareSplit, IconData, IconSparkle } from '../primitives'
-import { useElementSize } from './useElementMetrics'
+import { hasNativeResizeObserver, useElementSize } from './useElementMetrics'
 
 interface PriceRow { key: string; face: CostPriceFace }
 interface PriceMissRow { key: string; provider: string; model: string; miss: CostPriceMiss }
@@ -194,17 +194,36 @@ const TOOL_SHADE = (rank: number): string =>
 const TOOL_REST = 'color-mix(in srgb, var(--color-neutral-500) 40%, transparent)'
 
 const CHIP_GAP = 3
+const MAX_FITTED_CHIPS = 24
+
+function moreSamplesOf(count: number): number[] {
+  if (count <= 12) return Array.from({ length: count }, (_, k) => k + 1)
+  const samples: number[] = []
+  for (let probe = 9; probe < count; probe = probe * 10 + 9) samples.push(probe)
+  samples.push(count)
+  return samples
+}
+
+function moreWidthFor(hidden: number, samples: readonly number[], widths: readonly number[]): number {
+  const digits = String(hidden).length
+  const index = samples.findIndex(sample => sample === hidden || String(sample).length === digits)
+  /* v8 ignore next 1 */
+  return widths[index >= 0 ? index : widths.length - 1] ?? 0
+}
 
 function useFittedChips(tally: readonly unknown[]) {
   const count = tally.length
+  const fitLimit = Math.min(count, MAX_FITTED_CHIPS)
+  const moreSamples = useMemo(() => moreSamplesOf(count), [count])
   const rowRef = useRef<HTMLDivElement | null>(null)
   const gaugeRef = useRef<HTMLDivElement | null>(null)
   const chipGaugeRef = useRef<HTMLDivElement | null>(null)
   const widthsRef = useRef<{ tally: readonly unknown[]; widths: number[]; moreWidths: number[] } | null>(null)
-  const [shown, setShown] = useState(count)
+  const [shown, setShown] = useState(fitLimit)
 
   const fit = useCallback(() => {
     const count = tally.length
+    const limit = Math.min(count, MAX_FITTED_CHIPS)
     const row = rowRef.current
     const gauge = gaugeRef.current
     const chipGauge = chipGaugeRef.current
@@ -212,7 +231,7 @@ function useFittedChips(tally: readonly unknown[]) {
     if (row === null || gauge === null || chipGauge === null) return
     const width = row.getBoundingClientRect().width
     if (!(width > 0)) {
-      setShown(count)
+      setShown(limit)
       return
     }
     let cached = widthsRef.current
@@ -231,15 +250,17 @@ function useFittedChips(tally: readonly unknown[]) {
       widthsRef.current = cached
     }
     const { widths, moreWidths } = cached
-    let whole = 0
-    for (let i = 0; i < count; i++) whole += widths[i] + (i === 0 ? 0 : CHIP_GAP)
-    if (whole <= width) {
-      setShown(count)
-      return
+    if (limit === count) {
+      let whole = 0
+      for (let i = 0; i < count; i++) whole += widths[i] + (i === 0 ? 0 : CHIP_GAP)
+      if (whole <= width) {
+        setShown(count)
+        return
+      }
     }
     let pills = 0
-    for (let n = count - 1; n >= 0; n--) {
-      let used = moreWidths[count - n - 1] + n * CHIP_GAP
+    for (let n = limit === count ? count - 1 : limit; n >= 0; n--) {
+      let used = moreWidthFor(count - n, moreSamples, moreWidths) + n * CHIP_GAP
       for (let i = 0; i < n; i++) used += widths[i]
       if (used <= width) {
         pills = n
@@ -247,11 +268,14 @@ function useFittedChips(tally: readonly unknown[]) {
       }
     }
     setShown(prev => (prev === pills ? prev : pills))
-  }, [tally])
+  }, [moreSamples, tally])
 
   const rowSize = useElementSize(rowRef)
-  useLayoutEffect(fit, [fit, rowSize.width])
-  return { shown, rowRef, gaugeRef, chipGaugeRef }
+  useEffect(() => {
+    /* v8 ignore next 1 */
+    if (rowSize.width > 0 || !hasNativeResizeObserver()) fit()
+  }, [fit, rowSize.width])
+  return { shown, fitLimit, moreSamples, rowRef, gaugeRef, chipGaugeRef }
 }
 
 interface ChipLaneProps {
@@ -269,7 +293,7 @@ interface ChipLaneProps {
 
 function ChipLane(props: ChipLaneProps): ReactElement {
   const { items, rowClass, color, jumpTip, onPick, onMore, moreTip, zeroWhenEmpty, t, fmt } = props
-  const { shown, rowRef, gaugeRef, chipGaugeRef } = useFittedChips(items)
+  const { shown, fitLimit, moreSamples, rowRef, gaugeRef, chipGaugeRef } = useFittedChips(items)
 
   const chip = (name: string, n: number, rank: number, hint = false): ReactElement => {
     const wire = hint && onPick !== undefined ? pickWire(t(jumpTip), () => { onPick(name) }) : undefined
@@ -311,9 +335,9 @@ function ChipLane(props: ChipLaneProps): ReactElement {
       {empty && zeroWhenEmpty !== true ? none() : null}
       {folds > 0 || (empty && zeroWhenEmpty === true) ? more(folds, undefined, true) : null}
       <span className="lc-ledger-gauge" aria-hidden="true">
-        <div className="lc-ledger-chips" ref={gaugeRef}>{items.map(([name, n], i) => chip(name, n, i))}</div>
+        <div className="lc-ledger-chips" ref={gaugeRef}>{items.slice(0, fitLimit).map(([name, n], i) => chip(name, n, i))}</div>
         <div className="lc-ledger-chips" ref={chipGaugeRef}>
-          {Array.from({ length: items.length }, (_, k) => more(k + 1, String(k + 1)))}
+          {moreSamples.map(n => more(n, String(n)))}
         </div>
       </span>
     </div>

@@ -400,7 +400,7 @@
 
 /* Views that elect a composer overlay (trajectory etc.) own their full-bleed
    scrollers; the strips would sit over their content and steal clicks. */
-.root:has([data-conversation-composer-overlay]) .widthHandle {
+.root:has([data-conversation-view-active] [data-conversation-composer-overlay]) .widthHandle {
   display: none;
 }
 
@@ -629,11 +629,11 @@
 
 /* A View turns off the scrollport's overscroll or its scroll anchoring by
    marking one of its own elements inside it. */
-.scrollBody:has([data-conversation-overscroll='none']) {
+.scrollBody:has([data-conversation-view-active] [data-conversation-overscroll='none']) {
   overscroll-behavior-y: none;
 }
 
-.scrollBody:has([data-conversation-scroll-anchor='none']) {
+.scrollBody:has([data-conversation-view-active] [data-conversation-scroll-anchor='none']) {
   overflow-anchor: none;
 }
 
@@ -696,7 +696,11 @@
 
 /* Views may opt into a composer overlay while ConversationRoot retains
    ownership of the seat geometry and its active-phase precedence. */
-.scrollBody:has([data-conversation-composer-overlay]) {
+.viewPane:not([hidden]) {
+  display: contents;
+}
+
+.scrollBody:has([data-conversation-view-active] [data-conversation-composer-overlay]) {
   position: relative;
   /* A clipping box nothing scrolls out of, stated as a scroll container on both
      axes rather than `overflow: hidden`: a single-axis scroller computes the
@@ -712,14 +716,14 @@
   scrollbar-gutter: auto;
 }
 
-.scrollBody:has([data-conversation-composer-overlay]) > :global([data-slot='conversation.session']) > .viewArea,
-.scrollBody > :where([data-slot-factory-children='conversation.content:views']) > :global([data-slot='conversation.session']):where(:scope, *) > .viewArea:has([data-conversation-composer-overlay]) {
+.scrollBody:has([data-conversation-view-active] [data-conversation-composer-overlay]) > :global([data-slot='conversation.session']) > .viewArea,
+.scrollBody > :where([data-slot-factory-children='conversation.content:views']) > :global([data-slot='conversation.session']):where(:scope, *) > .viewArea:has([data-conversation-view-active] [data-conversation-composer-overlay]) {
   flex: 1 1 0;
   min-height: 0;
   overflow: hidden;
 }
 
-.scrollBody:has([data-conversation-composer-overlay]) > .composerSeat {
+.scrollBody:has([data-conversation-view-active] [data-conversation-composer-overlay]) > .composerSeat {
   position: absolute;
   /* Chat's seat rides this box's content box, which its own scrolling shortens
      by the bar's width; the overlay seat is against the padding box, so it

@@ -69,7 +69,7 @@ export function useModalLayer(dialog: RefObject<HTMLElement | null>, open: boole
     stack.push(layer)
     const initial = element.querySelector<HTMLElement>('[data-modal-autofocus]')
       ?? element.querySelector<HTMLElement>(focusable) ?? element
-    if (!element.contains(document.activeElement)) focusWithoutRing(initial)
+    if (!element.contains(document.activeElement)) focusWithoutRing(initial, { preventScroll: true })
     const keydown = (event: KeyboardEvent): void => {
       const composing = composition.guards(event)
       if (stack.at(-1) !== layer || event.defaultPrevented || composing
@@ -103,7 +103,7 @@ export function useModalLayer(dialog: RefObject<HTMLElement | null>, open: boole
         const target = previous instanceof HTMLElement && previous.isConnected ? previous : stack.at(-1)?.element
         if (target !== undefined) {
           pendingRestore.current = target
-          focusWithoutRing(target)
+          focusWithoutRing(target, { preventScroll: true })
         }
       }
     }

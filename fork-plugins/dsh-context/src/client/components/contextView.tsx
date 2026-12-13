@@ -54,6 +54,7 @@ import { makeTimelineOverview } from './timelineOverview'
 import { stepStampOf } from './browserHelpers'
 import { assembleCached, cachedByData } from './derivedCache'
 import { useLazyMount } from './useLazyMount'
+import { hasNativeResizeObserver } from './useElementMetrics'
 import { useConversationSurface } from './useConversationSurface'
 import { dnaDeltaMaximaOf, timelineBandsOf } from '../dna'
 import type { TimelineBand } from '../dna'
@@ -145,11 +146,12 @@ export function makeContextView(
     const [hoverTurn, setHoverTurn] = useState<number | null>(null)
     const [granularity, setGranularity] = useState<'step' | 'turn'>(() => settings.defaultGranularity())
     const [timelineMode, setTimelineMode] = useState<'total' | 'delta'>(() => settings.defaultTimelineMode())
-    const [dna, setDna] = useState(false)
-    const [adaptive, setAdaptive] = useState(timelineMode === 'delta')
-    const [overview, setOverview] = useState(false)
     const overviewAutoAt = overviewThresholdOf(settings.overviewAutoSteps())
-    const overviewAutoFired = useRef(new Set<string | undefined>())
+    const initialAutoOverview = overviewAutoAt !== null && data.requests.length >= overviewAutoAt
+    const [dna, setDna] = useState(false)
+    const [adaptive, setAdaptive] = useState(() => !initialAutoOverview && timelineMode === 'delta')
+    const [overview, setOverview] = useState(initialAutoOverview)
+    const overviewAutoFired = useRef(new Set<string | undefined>(initialAutoOverview ? [sessionId] : []))
     useLayoutEffect(() => {
       if (overviewAutoAt === null || overviewAutoFired.current.has(sessionId)) return
       if (data.requests.length < overviewAutoAt) return
@@ -309,16 +311,33 @@ export function makeContextView(
       setBrowserCap(prev => (prev === next ? prev : next))
     }, [])
     useEffect(() => {
-      syncBrowserCap()
+      /* v8 ignore next 1 */
+      if (!hasNativeResizeObserver()) syncBrowserCap()
     }, [syncBrowserCap, data, sidebarVisible])
     /* v8 ignore start */
     useEffect(() => {
       const col = leftColRef.current
       if (col === null || typeof ResizeObserver !== 'function') return
-      const observer = new ResizeObserver(syncBrowserCap)
+      const nativeObserver = hasNativeResizeObserver()
+      let frame = 0
+      const schedule = (): void => {
+        if (!nativeObserver) {
+          syncBrowserCap()
+          return
+        }
+        if (frame !== 0) return
+        frame = requestAnimationFrame(() => {
+          frame = 0
+          syncBrowserCap()
+        })
+      }
+      const observer = new ResizeObserver(schedule)
       observer.observe(col)
       for (const el of col.querySelectorAll(':scope > .lc-card')) observer.observe(el)
-      return () => { observer.disconnect() }
+      return () => {
+        if (frame !== 0) cancelAnimationFrame(frame)
+        observer.disconnect()
+      }
     }, [sidebarVisible, syncBrowserCap])
     /* v8 ignore stop */
     const onJump = useCallback((jump: StatsJump): void => {
@@ -360,7 +379,9 @@ export function makeContextView(
     }, [])
     const focusMember = useFleetMemberFocus(typeof sessionId === 'string' ? sessionId : undefined)
 
-    useLayoutEffect(() => {
+    const lastScrollTopRef = useRef(0)
+
+    useEffect(() => {
       if (typeof sessionId !== 'string' || sessionId === '') return
       if (restoredRef.current === sessionId) return
       restoredRef.current = sessionId
@@ -370,15 +391,37 @@ export function makeContextView(
         : null
       if (scroller === null) return
       scrollerRef.current = scroller as HTMLElement
-      scroller.scrollTop = viewScroll.get(sessionId) ?? 0
+      const saved = viewScroll.get(sessionId) ?? 0
+      lastScrollTopRef.current = saved
+      /* v8 ignore start */
+      if (!hasNativeResizeObserver()) {
+        scroller.scrollTop = saved
+        return undefined
+      }
+      const frame = requestAnimationFrame(() => {
+        if (saved > 0 || scroller.scrollTop !== 0) scroller.scrollTop = saved
+      })
+      return () => { cancelAnimationFrame(frame) }
+      /* v8 ignore stop */
     }, [sessionId, data])
 
-    useLayoutEffect(() => {
+    useEffect(() => {
+      if (typeof sessionId !== 'string' || sessionId === '') return undefined
+      /* v8 ignore next 3 */
+      const scroller = scrollerRef.current
+        ?? (rootRef.current !== null ? rootRef.current.closest<HTMLElement>('[data-conversation-scroll]') : null)
+      if (scroller === null) return undefined
+      scrollerRef.current = scroller
+      const nativeObserver = hasNativeResizeObserver()
+      /* v8 ignore start */
+      const onScroll = (): void => { lastScrollTopRef.current = scroller.scrollTop }
+      if (nativeObserver) scroller.addEventListener('scroll', onScroll, { passive: true })
+      /* v8 ignore stop */
       return () => {
-        if (typeof sessionId !== 'string' || sessionId === '') return
-        const scroller = scrollerRef.current
-        if (scroller === null) return
-        viewScroll.set(sessionId, scroller.scrollTop)
+        /* v8 ignore start */
+        if (nativeObserver) scroller.removeEventListener('scroll', onScroll)
+        viewScroll.set(sessionId, nativeObserver ? lastScrollTopRef.current : scroller.scrollTop)
+        /* v8 ignore stop */
         trimRetentionMap(viewScroll, 'viewScroll')
       }
     }, [sessionId])

@@ -1001,6 +1001,23 @@ describe('StatsContext chip width cache', () => {
       vi.unstubAllGlobals()
     }
   })
+
+  test('caps gauge chip DOM for long tool lists and folds with digit-bucketed more widths', async () => {
+    const tools: (readonly [string, number])[] = Array.from({ length: 30 }, (_, i) => [`tool${i + 1}`, 30 - i])
+    const restore = stubLane(100, 40, 260)
+    try {
+      const m = await mount(h(StatsContext, { counts: NO_COUNTS, files: NO_FILES, locale: 'en', tools }))
+      const row = query(m.container, '.lc-ledger-out-chips') as HTMLElement
+      assert.deepEqual(chipsOf(row), ['tool130', 'tool229', '+28 more'])
+      const gauge = query(row, '.lc-ledger-gauge')
+      const [chipGauge, moreGauge] = Array.from(gauge.children)
+      assert.equal(chipGauge.children.length, 24, 'chip gauge caps at 24 candidates')
+      assert.equal(moreGauge.children.length, 2, 'more gauge samples one width per digit count')
+      await m.unmount()
+    } finally {
+      restore()
+    }
+  })
 })
 describe('StatsContext — reference prices', () => {
   test('a long-context reference face tags the band and discloses the dated source', async () => {

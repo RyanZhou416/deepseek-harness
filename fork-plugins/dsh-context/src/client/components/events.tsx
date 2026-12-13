@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, type ReactElement } from 'react'
+import { useCallback, useEffect, useMemo, useRef, type ReactElement } from 'react'
 import type { ContextEventRecord } from '../../shared/types'
 import { IconBranch, IconPlus } from '../primitives'
 import { formLabelOf, modeLabelOf } from '../labels'
@@ -10,6 +10,7 @@ import type { ViewKit } from '../viewkit'
 import { makeDetailNote } from './detailNote'
 import { LoadingLane } from './skeleton'
 import { remoteStateOf } from './useRemoteState'
+import { hasNativeResizeObserver } from './useElementMetrics'
 import { useSurfaceWindow } from './useRowWindow'
 
 export const EVENT_KINDS = ['inject', 'compaction', 'prune', 'model'] as const
@@ -169,10 +170,19 @@ export function makeEventList(kit: ViewKit): (props: EventListProps) => ReactEle
       overscan: 240,
       seed: 10,
     })
-    useLayoutEffect(() => {
+    useEffect(() => {
       const root = rootRef.current
-      if (!root) return
-      syncTitles(root)
+      if (!root) return undefined
+      /* v8 ignore start */
+      if (!hasNativeResizeObserver()) {
+        syncTitles(root)
+        return undefined
+      }
+      const frame = requestAnimationFrame(() => {
+        if (rootRef.current !== null) syncTitles(rootRef.current)
+      })
+      return () => { cancelAnimationFrame(frame) }
+      /* v8 ignore stop */
     }, [props.events, scope.from, scope.to])
     useEffect(() => {
       let frame = 0

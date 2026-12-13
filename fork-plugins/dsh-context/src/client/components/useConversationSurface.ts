@@ -23,12 +23,15 @@ export function useConversationSurface(ref: RefObject<HTMLElement | null>, kind:
       surface.marks.set(scroller, mark)
     }
     mark.count++
-    scroller.setAttribute(surface.attr, '')
+    if (!scroller.hasAttribute(surface.attr)) scroller.setAttribute(surface.attr, '')
     return () => {
       mark.count--
       if (mark.count > 0) return
-      surface.marks.delete(scroller)
-      scroller.removeAttribute(surface.attr)
+      queueMicrotask(() => {
+        if (mark.count > 0) return
+        surface.marks.delete(scroller)
+        scroller.removeAttribute(surface.attr)
+      })
     }
   }, [ref, surface])
 }

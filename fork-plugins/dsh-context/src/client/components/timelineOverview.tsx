@@ -301,6 +301,7 @@ export function makeTimelineOverview(kit: ViewKit): (props: TimelineOverviewProp
     const milestoneLabelOf = (item: MilestoneBandItem): string =>
       milestoneLabel(kit, msTextOptions, item.group, requests[item.group.targetIdx])
     useLayoutEffect(() => {
+      if (msItem === null && hoveredIdx < 0) return
       const el = surfaceRef.current
       /* v8 ignore next 1 */
       if (el === null) return
@@ -310,7 +311,7 @@ export function makeTimelineOverview(kit: ViewKit): (props: TimelineOverviewProp
       const x = msItem !== null ? msItem.x : Math.max(0, hoveredIdx) / u * el.clientWidth
       const next = `translate(${clampTipLeft(x, tip.offsetWidth, el.clientWidth)}px, 0)`
       if (tip.style.transform !== next) tip.style.transform = next
-    })
+    }, [hoveredIdx, msItem, u])
     if (n === 0) return null
 
     const tipRows = msHoverKey !== null

@@ -1,4 +1,4 @@
-import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, type ReactElement } from 'react'
+import { createElement as h, useEffect, useMemo, useRef, type ReactElement } from 'react'
 import type { AgentHeads } from '../agentHeads'
 import { agentSelfOf } from '../agentTree'
 import { displayCurrencyOf } from '../cost'
@@ -20,6 +20,7 @@ import { makeRichText } from './richText'
 import { makeErrorBoundary } from './errorBoundary'
 import { MissionPulse, PulseHeader } from './missionPulse'
 import { makeUpgradeGate } from './upgradeGate'
+import { hasNativeResizeObserver } from './useElementMetrics'
 import { useConversationSurface } from './useConversationSurface'
 
 export function makeFleetView(
@@ -39,12 +40,22 @@ export function makeFleetView(
     const { source, data, pressure, breakdown, usage } = useContextSession(props)
     const rootRef = useRef<HTMLDivElement | null>(null)
     useConversationSurface(rootRef)
-    useLayoutEffect(() => {
+    useEffect(() => {
       /* v8 ignore next 3 */
       const scroller = rootRef.current !== null
         ? rootRef.current.closest('[data-conversation-scroll]')
         : null
-      if (scroller !== null) scroller.scrollTop = 0
+      if (scroller === null) return undefined
+      /* v8 ignore start */
+      if (!hasNativeResizeObserver()) {
+        scroller.scrollTop = 0
+        return undefined
+      }
+      const frame = requestAnimationFrame(() => {
+        if (scroller.scrollTop !== 0) scroller.scrollTop = 0
+      })
+      return () => { cancelAnimationFrame(frame) }
+      /* v8 ignore stop */
     }, [sessionId])
     const self = data !== null ? agentSelfOf(data, pressure, breakdown, usage) : undefined
     const { forest, team: rowTeam, titles } = useFleetModel(ctx, heads, sessionId, self, data !== null, 120)

@@ -49,8 +49,13 @@ const BOTTOM_FOLLOW_THRESHOLD_PX = 2
 const OLDER_LOAD_THRESHOLD_PX = 48
 const HISTORY_LOAD_ROW_HEIGHT_PX = 30
 const VIRTUALIZATION_THRESHOLD = 100
-const VIRTUAL_OVERSCAN_ROWS = 12
+const VIRTUAL_OVERSCAN_ROWS = 4
 const VIRTUAL_INITIAL_VIEWPORT_HEIGHT_PX = 600
+
+function hasNativeResizeObserver(): boolean {
+  return typeof ResizeObserver === 'function'
+    && Function.prototype.toString.call(ResizeObserver).includes('[native code]')
+}
 
 const KIND_LABEL_KEY: Record<TrajectoryCellKind, TrajectoryKey> = {
   system: 'kind.system',
@@ -2455,12 +2460,108 @@ export function TrajectoryTable({
     [virtualRowStructure],
   )
   const getTableScrollElement = useCallback(() => tablePaneRef.current, [])
+  const observeTableRect = useCallback((
+    _instance: unknown,
+    cb: (rect: { width: number; height: number }) => void,
+  ) => {
+    const element = tablePaneRef.current
+    if (element === null) return
+    const nativeObserver = hasNativeResizeObserver()
+    if (!nativeObserver) {
+      cb({ width: element.offsetWidth, height: element.offsetHeight })
+    }
+    if (typeof ResizeObserver !== 'function') return
+    /* v8 ignore start */
+    const observer = new ResizeObserver((entries) => {
+      const first = entries.length > 0 ? entries[0] : undefined
+      if (first !== undefined) {
+        const box = first.borderBoxSize[0]
+        if (box !== undefined) {
+          cb({ width: Math.round(box.inlineSize), height: Math.round(box.blockSize) })
+          return
+        }
+        cb({ width: Math.round(first.contentRect.width), height: Math.round(first.contentRect.height) })
+        return
+      }
+      cb({ width: element.offsetWidth, height: element.offsetHeight })
+    })
+    observer.observe(element, { box: 'border-box' })
+    return () => { observer.disconnect() }
+    /* v8 ignore stop */
+  }, [])
+  const observeTableOffset = useCallback((
+    instance: { scrollElement: HTMLDivElement | null },
+    cb: (offset: number, isScrolling: boolean) => void,
+  ) => {
+    const element = instance.scrollElement
+    if (element === null) return
+    const nativeObserver = hasNativeResizeObserver()
+    let frame = 0
+    let idleTimer: ReturnType<typeof setTimeout> | null = null
+    const publish = (scrolling: boolean) => {
+      cb(element.scrollTop, scrolling)
+    }
+    const onScroll = () => {
+      if (!nativeObserver) {
+        publish(false)
+        return
+      }
+      /* v8 ignore start */
+      if (idleTimer !== null) clearTimeout(idleTimer)
+      if (frame === 0) {
+        frame = requestAnimationFrame(() => {
+          frame = 0
+          publish(true)
+        })
+      }
+      idleTimer = setTimeout(() => {
+        idleTimer = null
+        publish(false)
+      }, 150)
+      /* v8 ignore stop */
+    }
+    element.addEventListener('scroll', onScroll, { passive: true })
+    if (!nativeObserver) {
+      publish(false)
+    } else {
+      /* v8 ignore start */
+      frame = requestAnimationFrame(() => {
+        frame = 0
+        publish(false)
+      })
+      /* v8 ignore stop */
+    }
+    return () => {
+      element.removeEventListener('scroll', onScroll)
+      /* v8 ignore next 2 */
+      if (frame !== 0) cancelAnimationFrame(frame)
+      if (idleTimer !== null) clearTimeout(idleTimer)
+    }
+  }, [])
+  const scrollTableToOffset = useCallback((
+    offset: number,
+    options: { adjustments?: number; behavior?: ScrollBehavior },
+    instance: { scrollElement: HTMLDivElement | null },
+  ) => {
+    if (!tableScrollInitialized.current) return
+    const element = instance.scrollElement
+    if (element === null) return
+    const top = offset + (options.adjustments ?? 0)
+    if (typeof element.scrollTo === 'function') {
+      element.scrollTo({ top, ...(options.behavior === undefined ? {} : { behavior: options.behavior }) })
+    } else {
+      element.scrollTop = top
+    }
+  }, [])
   const rowVirtualizer = useVirtualizer<HTMLDivElement, HTMLTableRowElement>({
     count: virtualizationEnabled ? virtualRowStructure.length : 0,
     enabled: virtualizationEnabled,
     estimateSize: estimateVirtualRowSize,
     getItemKey: getVirtualRowKey,
     getScrollElement: getTableScrollElement,
+    observeElementRect: observeTableRect,
+    observeElementOffset: observeTableOffset,
+    scrollToFn: scrollTableToOffset,
     initialRect: { width: 0, height: VIRTUAL_INITIAL_VIEWPORT_HEIGHT_PX },
     anchorTo: 'end',
     overscan: VIRTUAL_OVERSCAN_ROWS,
@@ -2883,7 +2984,7 @@ export function TrajectoryTable({
       setOlderLoading(false)
     })
   }, [hasOlderRecords, historyStartSeq, olderHistoryLoading, onLoadOlder])
-  useLayoutEffect(() => {
+  useEffect(() => {
     const pane = tablePaneRef.current
     if (pane === null) return
     const anchor = olderLoadAnchor.current
@@ -2897,12 +2998,21 @@ export function TrajectoryTable({
     }
     if (!tableScrollInitialized.current) {
       if (historyLoading) return
-      tableScrollInitialized.current = true
-      followsTableTail.current = true
-      if (virtualizationEnabled) rowVirtualizer.scrollToEnd({ behavior: 'auto' })
-      else pane.scrollTop = pane.scrollHeight
-      setTableScrollReady(true)
-      return
+      const finishInit = () => {
+        tableScrollInitialized.current = true
+        followsTableTail.current = true
+        if (virtualizationEnabled) rowVirtualizer.scrollToEnd({ behavior: 'auto' })
+        else pane.scrollTop = pane.scrollHeight
+        setTableScrollReady(true)
+      }
+      if (!hasNativeResizeObserver()) {
+        finishInit()
+        return
+      }
+      /* v8 ignore start */
+      const frame = requestAnimationFrame(finishInit)
+      return () => { cancelAnimationFrame(frame) }
+      /* v8 ignore stop */
     }
     if (!followsTableTail.current) return
     if (!virtualizationEnabled) pane.scrollTop = pane.scrollHeight

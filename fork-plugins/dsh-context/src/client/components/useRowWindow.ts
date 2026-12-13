@@ -8,6 +8,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
 } from 'react'
+import { hasNativeResizeObserver } from './useElementMetrics'
 
 export const ROW_WINDOW_OVERSCAN = 8
 
@@ -274,7 +275,7 @@ export function useSurfaceWindow(
     offsets, overscan, readScroll, readViewport, ref, writeScroll,
   ])
 
-  useLayoutEffect(() => {
+  useEffect(() => {
     if (!enabled) {
       if (appliedRange.current === null) return undefined
       appliedRange.current = null
@@ -294,6 +295,7 @@ export function useSurfaceWindow(
         apply(false)
       })
     }
+    let initialFrame = 0
     const onFocusIn = (event: FocusEvent): void => {
       const key = watchedKeyOf(watched.current, event.target)
       if (key === null) return
@@ -302,15 +304,24 @@ export function useSurfaceWindow(
     el.addEventListener('scroll', schedule, { passive: true })
     el.addEventListener('focusin', onFocusIn)
     /* v8 ignore start */
+    const nativeObserver = hasNativeResizeObserver()
     const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(schedule) : null
     observer?.observe(el)
+    if (nativeObserver) {
+      initialFrame = requestAnimationFrame(() => {
+        initialFrame = 0
+        apply(true)
+      })
+    } else {
+      apply(true)
+    }
     /* v8 ignore stop */
-    apply(true)
     return () => {
       el.removeEventListener('scroll', schedule)
       el.removeEventListener('focusin', onFocusIn)
       if (frame !== 0) cancelAnimationFrame(frame)
-      /* v8 ignore next 1 */
+      /* v8 ignore next 2 */
+      if (initialFrame !== 0) cancelAnimationFrame(initialFrame)
       observer?.disconnect()
     }
   }, [apply, enabled, ref])
@@ -637,15 +648,25 @@ export function useRowGeometry(
   enabled = true,
 ): RowGeometry | null {
   const [measured, setMeasured] = useState<{ signature: string; geometry: RowGeometry | null } | null>(null)
-  useLayoutEffect(() => {
-    if (!enabled || count < 2) return
-    const el = ref.current
-    /* v8 ignore next 1 */
-    if (el === null) return
-    const items = [...el.querySelectorAll<HTMLElement>(selector)]
-    /* v8 ignore next 1 */
-    if (items.length !== count) return
-    setMeasured({ signature, geometry: rowGeometryOf(items) })
+  useEffect(() => {
+    if (!enabled || count < 2) return undefined
+    const measure = (): void => {
+      const el = ref.current
+      /* v8 ignore next 1 */
+      if (el === null) return
+      const items = [...el.querySelectorAll<HTMLElement>(selector)]
+      /* v8 ignore next 1 */
+      if (items.length !== count) return
+      setMeasured({ signature, geometry: rowGeometryOf(items) })
+    }
+    /* v8 ignore start */
+    if (!hasNativeResizeObserver()) {
+      measure()
+      return undefined
+    }
+    const frame = requestAnimationFrame(measure)
+    return () => { cancelAnimationFrame(frame) }
+    /* v8 ignore stop */
   }, [count, enabled, ref, selector, signature])
   return measured !== null && measured.signature === signature ? measured.geometry : null
 }

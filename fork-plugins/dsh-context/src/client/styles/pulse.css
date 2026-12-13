@@ -72,6 +72,8 @@
 .lc-pulse-boards { container: pulse / inline-size; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .lc-pulse-main .lc-col-graph, .lc-pulse-boards > .lc-card { min-width: 0; }
 .lc-pulse-main .lc-col-graph > .lc-card, .lc-pulse-boards > .lc-card { margin-bottom: 0; }
+.lc-pulse-boards > .lc-card { content-visibility: auto; contain-intrinsic-size: auto 413px; }
+.lc-pulse-events { content-visibility: auto; contain-intrinsic-size: auto 480px; }
 
 .lc-pulse-timeline, .lc-pulse-tasks, .lc-pulse-events { min-width: 0; border-color: var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); }
 .lc-pulse-events { max-height: 620px; }

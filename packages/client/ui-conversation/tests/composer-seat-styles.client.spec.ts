@@ -34,7 +34,7 @@ describe('docked composer seat styles', () => {
   it('lets a forwarded Session View own its scroller when it contains a composer overlay', () => {
     const views = ":where([data-slot-factory-children='conversation.content:views'])"
     const session = ":global([data-slot='conversation.session'])"
-    const area = rule(conversationCss, `.scrollBody > ${views} > ${session}:where(:scope, *) > .viewArea:has([data-conversation-composer-overlay])`)
+    const area = rule(conversationCss, `.scrollBody > ${views} > ${session}:where(:scope, *) > .viewArea:has([data-conversation-view-active] [data-conversation-composer-overlay])`)
     expect(area).toMatch(/flex:\s*1 1 0;/)
     expect(area).toMatch(/min-height:\s*0;/)
     expect(area).toMatch(/overflow:\s*hidden;/)
@@ -71,8 +71,8 @@ describe('docked composer seat styles', () => {
   })
 
   it('turns off the scrollport overscroll and scroll anchoring that a View marks inside it', () => {
-    expect(rule(conversationCss, ".scrollBody:has([data-conversation-overscroll='none'])")).toMatch(/overscroll-behavior-y:\s*none;/)
-    expect(rule(conversationCss, ".scrollBody:has([data-conversation-scroll-anchor='none'])")).toMatch(/overflow-anchor:\s*none;/)
+    expect(rule(conversationCss, ".scrollBody:has([data-conversation-view-active] [data-conversation-overscroll='none'])")).toMatch(/overscroll-behavior-y:\s*none;/)
+    expect(rule(conversationCss, ".scrollBody:has([data-conversation-view-active] [data-conversation-scroll-anchor='none'])")).toMatch(/overflow-anchor:\s*none;/)
   })
 })
 
