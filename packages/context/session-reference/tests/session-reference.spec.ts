@@ -904,6 +904,55 @@ describe('session reference discovery and preparation', () => {
     })])
   })
 
+  it('reuses the session listing across remote keystroke refinements and invalidates on lifecycle changes', async () => {
+    const ctx = await harness()
+    const target = await createLiveSession(ctx, { id: brandString<SessionId>('target'), meta: { cwd: '/same', createdAt: 10 } })
+    const alpha = await createLiveSession(ctx, { id: brandString<SessionId>('alpha'), meta: { cwd: '/same', createdAt: 20 } })
+    alpha.append('session/title', { title: 'Alpha notes', messageSeqs: [], source: { kind: 'user' } })
+    const listSpy = vi.spyOn(ctx.sessionQuery, 'listSessions')
+    const signal = new AbortController().signal
+
+    // Opening `@` (`query === ''`) scans once and populates the remote listing cache.
+    await expect(ctx.sessionReferenceResolver.remoteExportCandidates(fakeAgent(target), '', signal))
+      .resolves.toHaveLength(1)
+    expect(listSpy).toHaveBeenCalledTimes(1)
+
+    // Subsequent non-empty keystrokes reuse the listing without re-scanning while reading live titles.
+    alpha.append('session/title', { title: 'Renamed alpha', messageSeqs: [], source: { kind: 'user' } })
+    await expect(ctx.sessionReferenceResolver.remoteExportCandidates(fakeAgent(target), 'renamed', signal))
+      .resolves.toEqual([expect.objectContaining({ sessionId: alpha.id, label: 'Renamed alpha' })])
+    expect(listSpy).toHaveBeenCalledTimes(1)
+
+    // Creating a new Session invalidates the cached listing immediately.
+    const beta = await createDetachedSession(ctx, { id: brandString<SessionId>('beta'), meta: { cwd: '/same', createdAt: 30 } })
+    const detachBeta = ctx.sessions.enter(beta)
+    ctx.sessions.announce(beta)
+    await expect(ctx.sessionReferenceResolver.remoteExportCandidates(fakeAgent(target), 'beta', signal))
+      .resolves.toEqual([expect.objectContaining({ sessionId: beta.id })])
+    expect(listSpy).toHaveBeenCalledTimes(2)
+
+    // Disposing a Session invalidates the cached listing immediately.
+    detachBeta()
+    await expect(ctx.sessionReferenceResolver.remoteExportCandidates(fakeAgent(target), 'beta', signal))
+      .resolves.toEqual([])
+    expect(listSpy).toHaveBeenCalledTimes(3)
+
+    // A concurrent lifecycle event during an in-flight scan prevents caching the stale result.
+    let releaseScan: (() => void) | undefined
+    listSpy.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => { releaseScan = resolve })
+      return []
+    })
+    const inflight = ctx.sessionReferenceResolver.remoteExportCandidates(fakeAgent(target), '', signal)
+    await vi.waitFor(() => { expect(releaseScan).toBeTypeOf('function') })
+    const gamma = await createLiveSession(ctx, { id: brandString<SessionId>('gamma'), meta: { cwd: '/same', createdAt: 40, origin: 'subagent' } })
+    releaseScan?.()
+    await inflight
+    await expect(ctx.sessionReferenceResolver.remoteExportCandidates(fakeAgent(target), 'gamma', signal))
+      .resolves.toEqual([expect.objectContaining({ sessionId: gamma.id })])
+    expect(listSpy).toHaveBeenCalledTimes(5)
+  })
+
   it('prepares direct mentions at pre-step and keeps ordinary and plugin messages unchanged', async () => {
     const ctx = await harness()
     const target = await createLiveSession(ctx, { id: brandString<SessionId>('target') })

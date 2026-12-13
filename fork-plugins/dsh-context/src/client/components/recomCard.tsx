@@ -14,6 +14,7 @@ const shapeOf = (value: RecomRead): string =>
     textKeyOf(value.recom.slogan), textKeyOf(value.recom.promotion), textKeyOf(value.recom.tooltip)].join('\u0001')
 
 const RECOM_TTL_MS = 30 * 60_000
+const DEGRADED_RETRY_MS = 60_000
 
 let latest: RecomRead | null = null
 let latestAt = 0
@@ -83,6 +84,7 @@ export function makeRecomCard(kit: ViewKit, ctx: ClientCtx): () => ReactElement 
       const cached = latest
       latest = state
       if (pool !== null && !state.degraded && Date.now() - latestAt < RECOM_TTL_MS) return
+      if (state.degraded && latestAt > 0 && Date.now() - latestAt < DEGRADED_RETRY_MS) return
       let active = true
       void loadRecom().then((next) => {
         if (!active) return

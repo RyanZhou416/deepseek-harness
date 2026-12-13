@@ -106,10 +106,21 @@ export function makeOverviewPanel(
     const currentId = current?.id
     const currentCwd = current?.cwd
     const [catalog, setCatalog] = useState<ReadonlyMap<string, SkillInfo> | null>(null)
+    const catalogCacheRef = useRef<{ key: string; value: ReadonlyMap<string, SkillInfo>; at: number } | null>(null)
     useEffect(() => {
+      const cacheKey = `${currentCwd ?? ''}\u0000${currentId ?? ''}`
+      const cached = catalogCacheRef.current
+      if (cached !== null && cached.key === cacheKey && Date.now() - cached.at < 60_000) {
+        setCatalog(cached.value)
+        return undefined
+      }
       let alive = true
       setCatalog(null)
-      void readSkillCatalog(currentCwd, currentId).then((next) => { if (alive && next !== null) setCatalog(next) })
+      void readSkillCatalog(currentCwd, currentId).then((next) => {
+        if (!alive || next === null) return
+        catalogCacheRef.current = { key: cacheKey, value: next, at: Date.now() }
+        setCatalog(next)
+      })
       return () => { alive = false }
     }, [currentCwd, currentId])
 

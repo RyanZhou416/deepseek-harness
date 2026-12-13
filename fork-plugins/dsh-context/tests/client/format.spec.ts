@@ -628,6 +628,66 @@ describe('canOpenPathsOf / openPathVia', () => {
     assert.equal(await canOpenPathsOf(ctxWith({ connection: { get isLoopback(): boolean { return throwProp() }, rpc: openable().rpc } })), false)
     assert.equal(await canOpenPathsOf(ctxWith({ connection: { isLoopback: true, rpc: { call: 7 } } })), false)
     assert.equal(await canOpenPathsOf(ctxWith({ connection: { isLoopback: true, rpc: { call: () => Promise.reject(new Error('offline')) } } })), false)
+
+    // Connection-scoped caching & in-flight deduplication: settled { ok: true/false } is cached per rpc handle; thrown errors retry.
+    let okCalls = 0
+    const sharedOk = {
+      isLoopback: true,
+      rpc: {
+        call: async () => {
+          okCalls += 1
+          return { ok: true, value: true }
+        },
+      },
+    }
+    const [r1, r2] = await Promise.all([canOpenPathsOf(ctxWith({ connection: sharedOk })), canOpenPathsOf(ctxWith({ connection: sharedOk }))])
+    assert.equal(r1, true)
+    assert.equal(r2, true)
+    assert.equal(await canOpenPathsOf(ctxWith({ connection: sharedOk })), true)
+    assert.equal(okCalls, 1)
+
+    let missingCalls = 0
+    const sharedMissing = {
+      isLoopback: true,
+      rpc: {
+        call: async () => {
+          missingCalls += 1
+          return { ok: false, error: { code: 'not-found' } }
+        },
+      },
+    }
+    assert.equal(await canOpenPathsOf(ctxWith({ connection: sharedMissing })), false)
+    assert.equal(await canOpenPathsOf(ctxWith({ connection: sharedMissing })), false)
+    assert.equal(missingCalls, 1)
+
+    let flakyCalls = 0
+    const flakyConn = {
+      isLoopback: true,
+      rpc: {
+        call: async () => {
+          flakyCalls += 1
+          if (flakyCalls === 1) throw new Error('transient')
+          return { ok: true, value: true }
+        },
+      },
+    }
+    assert.equal(await canOpenPathsOf(ctxWith({ connection: flakyConn })), false)
+    assert.equal(await canOpenPathsOf(ctxWith({ connection: flakyConn })), true)
+    assert.equal(flakyCalls, 2)
+
+    let notFoundCalls = 0
+    const notFoundConn = {
+      isLoopback: true,
+      rpc: {
+        call: async () => {
+          notFoundCalls += 1
+          throw new Error('transport failure for /api/session/canOpenWorkspacePath: HTTP 404')
+        },
+      },
+    }
+    assert.equal(await canOpenPathsOf(ctxWith({ connection: notFoundConn })), false)
+    assert.equal(await canOpenPathsOf(ctxWith({ connection: notFoundConn })), false)
+    assert.equal(notFoundCalls, 1)
   })
 
   test('openPathVia returns a fire-and-forget caller that forwards the path and swallows failures', () => {

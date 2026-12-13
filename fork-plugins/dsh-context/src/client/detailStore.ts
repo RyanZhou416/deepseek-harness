@@ -524,6 +524,8 @@ export class DetailStore {
       if (this.detail === null) {
         this.resetLedger()
         this.failures = 0
+      } else if (!seriesHasBreakdown(this.detail.requests)) {
+        this.ensurePart('requests')
       }
       this.ensureHistory()
       this.runCollectionQueue()
@@ -559,7 +561,7 @@ export class DetailStore {
       clearTimeout(this.timer)
       this.timer = null
     }
-    this.parked = false
+    this.parked = this.listeners.size === 0
     if (this.detail === null || rev > this.acceptedRev) void this.fire()
   }
 
@@ -853,8 +855,10 @@ export class DetailStore {
           this.unavailableParts.clear()
           this.partRev.clear()
           this.clearPartRetries()
-          if (!seriesHasBreakdown(d.requests)) this.ensurePart('requests')
-          this.fetchWantedParts()
+          if (this.listeners.size > 0) {
+            if (!seriesHasBreakdown(d.requests)) this.ensurePart('requests')
+            this.fetchWantedParts()
+          }
         }
         if (d.rev >= this.acceptedRev && d.rev < this.targetRev) {
           this.wantedRev = d.rev

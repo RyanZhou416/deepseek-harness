@@ -253,18 +253,59 @@ export function sessionAddressOf(ctx: ClientCtx, sessionId: string): SessionAddr
   return plain
 }
 
-export async function canOpenPathsOf(ctx: ClientCtx): Promise<boolean> {
-  const call = rpcCallOf(ctx)
-  if (call === undefined) return false
+const canOpenPromises = new WeakMap<object, Promise<boolean>>()
+const canOpenResolved = new WeakMap<object, boolean>()
+
+type RpcCaller = (channel: string, endpoint: string, payload: unknown) => Promise<unknown>
+
+function loopbackRpcOf(ctx: ClientCtx): { rpc: object; call: RpcCaller } | undefined {
   try {
     const connection = ctx.get('connection') as ConnectionFace | undefined
-    if (connection?.isLoopback !== true) return false
-    const result = await call(OPEN_CHANNEL, CAN_OPEN_ENDPOINT, { args: {} })
-    const r = asRecord(result)
-    return r !== null && r.ok === true && r.value === true
-  } catch {
-    return false
-  }
+    if (connection?.isLoopback !== true) return undefined
+    const rpc = asRecord(connection.rpc)
+    const fn = rpc?.call
+    if (rpc !== null && typeof fn === 'function') {
+      return {
+        rpc,
+        call: (fn as RpcCaller).bind(rpc),
+      }
+    }
+  } catch {}
+  return undefined
+}
+
+export function cachedCanOpenPathsOf(ctx: ClientCtx): boolean | undefined {
+  const handle = loopbackRpcOf(ctx)
+  return handle === undefined ? undefined : canOpenResolved.get(handle.rpc)
+}
+
+export async function canOpenPathsOf(ctx: ClientCtx): Promise<boolean> {
+  const handle = loopbackRpcOf(ctx)
+  if (handle === undefined) return false
+  const cached = canOpenPromises.get(handle.rpc)
+  if (cached !== undefined) return cached
+  const pending = Promise.resolve().then(async (): Promise<boolean> => {
+    try {
+      const result = await handle.call(OPEN_CHANNEL, CAN_OPEN_ENDPOINT, { args: {} })
+      const r = asRecord(result)
+      if (r !== null && typeof r.ok === 'boolean') {
+        const value = r.ok && r.value === true
+        canOpenResolved.set(handle.rpc, value)
+        return value
+      }
+      if (canOpenPromises.get(handle.rpc) === pending) canOpenPromises.delete(handle.rpc)
+      return false
+    } catch (error: unknown) {
+      if (error instanceof Error && /\bHTTP (?:404|405|501)\b/.test(error.message)) {
+        canOpenResolved.set(handle.rpc, false)
+        return false
+      }
+      if (canOpenPromises.get(handle.rpc) === pending) canOpenPromises.delete(handle.rpc)
+      return false
+    }
+  })
+  canOpenPromises.set(handle.rpc, pending)
+  return pending
 }
 
 export function openPathVia(ctx: ClientCtx): ((path: string) => void) | undefined {

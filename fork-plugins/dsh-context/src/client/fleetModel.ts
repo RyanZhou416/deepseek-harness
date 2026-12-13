@@ -73,9 +73,12 @@ export function useFleetModel(
   const face = useMemo(() => (active ? sessionsFaceOf(ctx) : null), [ctx, active])
   const snapshot = useSessionsSnapshot(face, coalesceMs)
 
+  const refreshedSubagents = useRef<{ face: unknown; sessionId: string } | null>(null)
   useEffect(() => {
     if (face === null || typeof sessionId !== 'string' || sessionId === '') return
     if (typeof face.refreshSubagents !== 'function') return
+    if (refreshedSubagents.current?.face === face && refreshedSubagents.current.sessionId === sessionId) return
+    refreshedSubagents.current = { face, sessionId }
     face.refreshSubagents(sessionId).catch(() => {})
   }, [face, sessionId])
   const [landed, setLanded] = useState<ReadonlyMap<string, AgentHead>>(new Map())
@@ -100,7 +103,12 @@ export function useFleetModel(
     [snapshot, sessionId, self, landed],
   )
 
-  useEffect(() => { requested.current.clear() }, [sessionId])
+  const prevSessionId = useRef<string | undefined>(sessionId)
+  useEffect(() => {
+    if (prevSessionId.current === sessionId) return
+    prevSessionId.current = sessionId
+    requested.current.clear()
+  }, [sessionId])
 
   useEffect(() => {
     if (forest === null) return
@@ -749,7 +757,9 @@ export function useFleetDetails(cache?: FleetDetailCache, options: { scopeKey?: 
       if (staleStampKey(key.replace('@', ':'), next)) failed.current.delete(key)
     }
     recordCounts()
-    if (summaryStamp.current > Number.NEGATIVE_INFINITY) {
+    if (summaryStamp.current >= request.rootStamp) {
+      clearSummaryTimer()
+    } else if (summaryStamp.current > Number.NEGATIVE_INFINITY) {
       clearSummaryTimer()
       summaryTimer.current = setTimeout(() => {
         summaryTimer.current = null
@@ -841,7 +851,10 @@ export function useFleetDetails(cache?: FleetDetailCache, options: { scopeKey?: 
     }
   }, [])
 
+  const prevScopeKey = useRef<string | undefined>(scopeKey)
   useEffect(() => {
+    if (prevScopeKey.current === scopeKey) return
+    prevScopeKey.current = scopeKey
     desired.current = new Map()
     landedStamp.current = new Map()
     historyRequested.current = new Map()

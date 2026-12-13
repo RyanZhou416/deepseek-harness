@@ -12,7 +12,7 @@ import { useContextSession } from '../sessionData'
 import { COLD_TIMELINE } from '../coldTimeline'
 import { makeDetailNote } from './detailNote'
 import { SkeletonPlot } from './skeleton'
-import { canOpenPathsOf, openPathVia, openResourceVia, workspaceOf } from '../services'
+import { cachedCanOpenPathsOf, canOpenPathsOf, openPathVia, openResourceVia, workspaceOf } from '../services'
 import { makeAttachmentOpener } from '../attachmentSource'
 import { activityOf, activityOfOps, locateStepOf, previewAddressOf, surfaceSeqOf } from '../fileActivity'
 import type { FileEntry, FileOp } from '../fileActivity'
@@ -582,8 +582,13 @@ export function makeContextView(
       return { runs: stats?.runs ?? 0, top }
     }, [fullCommandList, data, workspace])
     const hasCommands = fullCommandList.length > 0 || (data.commandStats?.runs ?? 0) > 0
-    const [canOpenPaths, setCanOpenPaths] = useState(false)
+    const [canOpenPaths, setCanOpenPaths] = useState<boolean>(() => cachedCanOpenPathsOf(ctx) ?? false)
     useEffect(() => {
+      const known = cachedCanOpenPathsOf(ctx)
+      if (known !== undefined) {
+        setCanOpenPaths(known)
+        return undefined
+      }
       let live = true
       void canOpenPathsOf(ctx).then((can) => { if (live) setCanOpenPaths(can) })
       return () => { live = false }

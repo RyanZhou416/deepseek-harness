@@ -131,18 +131,19 @@ export function watchHeadsChannel(ctx: Context, options: HeadsRouteOptions = {})
         const ids = wantedIdsOf(read.body)
         if (ids.length === 0) return failure('dsh-context/bad-request', 'missing ids')
         try {
-          let headers: Map<string, unknown> | undefined
+          let headersPromise: Promise<Map<string, unknown>> | undefined
           const headerOf = async (id: string): Promise<unknown> => {
             if (stat !== undefined) return await storedHeaderOf(stat, id)
-            if (headers === undefined) {
-              headers = new Map<string, unknown>()
+            headersPromise ??= (async () => {
+              const map = new Map<string, unknown>()
               const records = await listSessions()
               for (const record of (Array.isArray(records) ? records : []) as (ListRecordLike | null)[]) {
                 const header = asRecord(record?.header)
-                if (typeof header?.id === 'string') headers.set(header.id, header)
+                if (typeof header?.id === 'string') map.set(header.id, header)
               }
-            }
-            return headers.get(id)
+              return map
+            })()
+            return (await headersPromise).get(id)
           }
           const values: Record<string, { head: unknown; asOfSeq?: number } & HeadViews> = {}
           let materialized = new Map<string, HostSession>()
@@ -154,6 +155,8 @@ export function watchHeadsChannel(ctx: Context, options: HeadsRouteOptions = {})
               materializedStale = loaded.rebuild
             } catch {}
           }
+          const needsHeader: string[] = []
+          const needsCold: string[] = []
           for (const id of ids) {
             let picked: ({ head: unknown; asOfSeq?: number } & HeadViews) | null = null
             let session: unknown
@@ -170,8 +173,20 @@ export function watchHeadsChannel(ctx: Context, options: HeadsRouteOptions = {})
               }
             }
             if (picked === null) picked = materializedHeadOf(materialized.get(id), cost)
-            if (picked === null && !materializedStale.has(id)) {
-              const header = await headerOf(id)
+            if (picked !== null) {
+              values[id] = picked
+            } else if (!materializedStale.has(id)) {
+              needsHeader.push(id)
+            } else {
+              needsCold.push(id)
+            }
+          }
+          if (needsHeader.length > 0) {
+            const headerEntries = await Promise.all(
+              needsHeader.map(async id => [id, await headerOf(id)] as const),
+            )
+            for (const [id, header] of headerEntries) {
+              let picked: ({ head: unknown; asOfSeq?: number } & HeadViews) | null = null
               if (header !== undefined) {
                 try {
                   picked = blockOf(cachedOf(header, HEAD_KEYS))
@@ -179,13 +194,16 @@ export function watchHeadsChannel(ctx: Context, options: HeadsRouteOptions = {})
                   picked = null
                 }
               }
+              if (picked !== null) values[id] = picked
+              else needsCold.push(id)
             }
-            if (picked === null) {
-              try {
-                picked = await coldHeadOf(observe, coldReads, bounds, cost, id)
-              } catch {
-                picked = null
-              }
+          }
+          for (const id of needsCold) {
+            let picked: ({ head: unknown; asOfSeq?: number } & HeadViews) | null = null
+            try {
+              picked = await coldHeadOf(observe, coldReads, bounds, cost, id)
+            } catch {
+              picked = null
             }
             if (picked !== null) values[id] = picked
           }

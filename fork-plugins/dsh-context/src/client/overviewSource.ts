@@ -23,6 +23,14 @@ const COVERAGE_REFRESH_ATTEMPTS = 10
 
 const ISSUES_MAX = 64
 
+let overviewInvalidationEpoch = 0
+
+subscribeInvalidations((event) => {
+  if (event.kind === 'overview' || event.kind === 'sessions' || event.kind === 'pricing') {
+    overviewInvalidationEpoch += 1
+  }
+})
+
 function numOf(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null
 }
@@ -299,6 +307,8 @@ interface HeldPart<T> {
   key: string
   revision: string
   value: T
+  fetchedAt: number
+  epoch: number
 }
 
 function heldFor<T>(held: HeldPart<T> | null, key: string): HeldPart<T> | null {
@@ -357,6 +367,9 @@ function useOverviewPart<T>(options: PartOptions<T>): PartState<T> {
         setError(false)
         if ('unchanged' in read) {
           notePricingPending(pricingReady.current)
+          if (heldPart !== null) {
+            heldRef.current = { ...heldPart, fetchedAt: Date.now(), epoch: overviewInvalidationEpoch }
+          }
           setStale(false)
           return
         }
@@ -364,7 +377,7 @@ function useOverviewPart<T>(options: PartOptions<T>): PartState<T> {
         notePricingPending(read.pricingReady)
         const picked = pickRef.current(read)
         if (picked === null) return
-        hold({ key, revision: read.revision, value: picked })
+        hold({ key, revision: read.revision, value: picked, fetchedAt: Date.now(), epoch: overviewInvalidationEpoch })
         setStale(false)
       } catch {
         if (!stopped()) {
@@ -388,7 +401,11 @@ function useOverviewPart<T>(options: PartOptions<T>): PartState<T> {
       if (stopped()) return
       if (event.kind === 'overview' || event.kind === 'sessions' || event.kind === 'pricing') schedule(REFRESH_COALESCE_MS)
     })
-    schedule(0)
+    const existing = heldFor(heldRef.current, key)
+    const fresh = existing !== null
+      && existing.epoch === overviewInvalidationEpoch
+      && Date.now() - existing.fetchedAt < POLL_MS
+    if (!fresh) schedule(0)
     const pollTimer = setInterval(() => {
       if (document.visibilityState === 'visible') void fetchNow()
     }, POLL_MS)
