@@ -428,10 +428,60 @@ abstract stat(id: SessionId, options?: SessionPersistenceStatOptions): Promise<S
 
 /**
  * List every stored session visible to this process, in no promised order.
+ *
+ * A snapshot revision may require work proportional to the stored corpus:
+ * the shipped JSONL backend folds the identities of a historical session's
+ * related artifacts into its revision, so its logical events invalidate
+ * when any of them changes. A caller that only reads headers therefore
+ * uses {@link listHeaders} instead.
  * @param options - optional cancellation.
  * @returns one snapshot per stored session.
  */
 abstract list(options?: SessionPersistenceListOptions): Promise<readonly SessionPersistenceSnapshot[]>
+
+/**
+ * List every stored session visible to this process as header observations.
+ *
+ * Selection matches {@link list}: the same exclusions, the same
+ * created-but-unmaterialized visibility, and no promised order. No revision
+ * is returned, so a backend may skip revision work — including a
+ * corpus-wide scan — that only a compared change token justifies.
+ *
+ * The default delegates to {@link list} and drops revisions; a backend
+ * whose revisions are cheap keeps this implementation.
+ * @param options - optional cancellation and listing exclusions.
+ * @returns one header observation per stored session.
+ */
+async listHeaders(options?: SessionPersistenceListOptions): Promise<readonly SessionPersistenceHeader[]>
+
+/**
+ * Read one bounded history window from a stored generation.
+ *
+ * Optional capability: backends without a random-access generation index
+ * omit it, and consumers must fall back to `open` plus a full read. An
+ * implementation returns `undefined` when it cannot establish a validated
+ * window (missing or stale index, unsupported format, concurrent change),
+ * never a partially validated guess.
+ * @param id - the stored session to read.
+ * @param request - optional cancellation, upper bound, and backwards cursor.
+ * @returns the contiguous window, or `undefined` when the backend cannot serve one.
+ */
+readWindow?(id: SessionId, request?: SessionWindowRequest): Promise<SessionWindow | undefined>
+
+/**
+ * Open the write handle of an unseeded current-format Session and read only its events from `fromSeq` to the log
+ * end, as a resume that already holds the state of the earlier events requires.
+ *
+ * Optional capability. An implementation returns `undefined`, holding no write claim, whenever only the complete
+ * `open` can serve the Session: a seeded header, an older format, a torn tail, a log that ends before `fromSeq`, or
+ * any read it cannot validate. The handle serves reads at or after `fromSeq` from the window and every append like a
+ * handle from `open`.
+ * @param id - the stored session to open.
+ * @param request - first sequence to read and an estimate of the log end.
+ * @param options - optional cancellation.
+ * @returns the handle, the window, and a synchronous reader of the earlier events, or `undefined`.
+ */
+openWindow?( id: SessionId, request: SessionWindowOpenRequest, options?: SessionPersistenceOpenOptions, ): Promise<SessionWindowOpen | undefined>
 ```
 
 Types: [SessionId](core.md)

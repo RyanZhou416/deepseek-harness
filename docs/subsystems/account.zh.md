@@ -60,7 +60,8 @@ Account login, credentials, and client-safe Remote operations.
 /**
  * Query unconsumed account notifications in server order without reading profile data.
  * @param client - identity of the requesting UI for this call; its language selects the server-authored message.
- * @returns notifications with their next query delay, or null if signed out, the grant changed during the query, or the stored grant is parked.
+ * @returns notifications with their next query delay, or null if signed out,
+ *   the grant changed during the query, or the stored grant is parked.
  */
 @Remote async getNotifications(client: AccountClientMetadata): Promise<AccountNotificationBatch | null>
 

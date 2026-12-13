@@ -519,6 +519,20 @@ interface Session {
   readonly firstLifecycleSeq: SessionLogOffset
 
   /**
+   * First sequence currently resident in memory. Complete logs hold 0; a
+   * window-restored Session holds its window floor until prefix materialization.
+   */
+  readonly firstResidentSeq: SessionLogOffset
+
+  /**
+   * Snapshot the incremental fold state needed to resume this Session from a
+   * trailing window of its log on a later process.
+   * @returns a detached, JSON-serializable resume state through `seq - 1`.
+   * @throws when the log is empty.
+   */
+  resumeState(): SessionResumeState
+
+  /**
    * Return the immutable event stored at one exact sequence number.
    * @deprecated Existing logic may remain unmigrated for now, but new calls are prohibited.
    * See the [Agent Note](../../../../.agents/notes/implemented/architecture/2026-09-09-deprecate-synchronous-session-event-reads.md).
@@ -698,6 +712,13 @@ declare class Session implements SessionInterface {
   get id(): SessionId;
   readonly firstLiveSeq: SessionLogOffset;
   readonly firstLifecycleSeq: SessionLogOffset;
+  get firstResidentSeq(): SessionLogOffset;
+  /**
+     * Compute the lowest sequence a window restore must read to cover `resume`.
+     * @param resume - persisted resume snapshot of the session.
+     * @returns inclusive starting offset required for a trailing-window read.
+     */
+  static resumeWindowFloor(resume: SessionResumeState): SessionLogOffset;
   /**
      * Construct a detached Session over data that no other Session was
      * constructed from: replay its events through the surface and append the
@@ -792,6 +813,13 @@ declare class Session implements SessionInterface {
      * @throws `HarnessError` with code `SESSION_STATE_UNREGISTERED` when the state is not registered.
      */
   toolHistory(): ToolHistory;
+  /**
+     * Snapshot the incremental fold state needed to resume this Session from a
+     * trailing window of its log on a later process.
+     * @returns a detached, JSON-serializable resume state through `seq - 1`.
+     * @throws when the log is empty.
+     */
+  resumeState(): SessionResumeState;
   deriveMessages(): Message[];
   deriveEventMessage(event: SessionEvent): Message | null;
 }
@@ -849,6 +877,14 @@ interface ReadonlySessionData {
   readonly seq: SessionLogOffset
   /** Whether the data holds no event, that is, {@link seq} is 0. */
   readonly isEmpty: boolean
+  /** First sequence currently resident in memory (0 for complete data, positive for windowed data until materialized). */
+  readonly firstResidentSeq?: SessionLogOffset | undefined
+  /** Persisted resume state carried by a windowed open until consumed by Session construction. */
+  readonly windowResume?: SessionResumeState | undefined
+  /** Persisted checkpoint rows validated by a windowed open for hydrating checkpoint extensions. */
+  readonly windowCheckpointRows?: SessionStoredStateRows | undefined
+  /** Subscribe to prefix materialization so an owning Session can rebase its resident log and surface. */
+  onMaterializePrefix?(listener: (prefix: readonly SessionEvent[]) => void): () => void
   /** Events read from storage, excluding in-memory interrupted-turn closers; only data opened for reading has it. */
   readonly persistedEventCount?: SessionLogOffset
   /**
@@ -1185,10 +1221,17 @@ Host service backing the generated `ctx.remote.session` namespace.
 resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
 
 /**
- * Read all visible Session rows without resuming an Agent.
- * @param _request - reserved empty list request.
- * @param signal - cancellation for persistence reads and summary generation.
- * @returns visible Session summaries ordered by activity.
+ * Revise the latest text prompt inside its existing Session.
+ * @param request - Session, replacement text, and request identity.
+ * @returns the accepted prompt value of the revised continuation.
+ */
+@Remote('editLastMessage') editLastMessage(request: SessionEditLastMessageRequest): Promise<SessionPromptValue>
+
+/**
+ * List Sessions this connection may read.
+ * @param _request - unused; the list is derived from current state.
+ * @param signal - cancellation before publication.
+ * @returns visible Session summaries.
  */
 @Remote('list') async list(_request: SessionListRequest, signal: AbortSignal): Promise<SessionListValue>
 
@@ -1325,6 +1368,14 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
  * @returns a sequenced baseline, cached hints when migration is deferred, or null when absent.
  */
 @Remote('projections') projections(request: SessionProjectionsRequest, signal: AbortSignal): Promise<SessionProjectionsValue>
+
+/**
+ * Read one older slice of a paged projection key, whose Client payloads carry only its newest items.
+ * @param request - Session, paged key, exclusive end index, and item count.
+ * @param signal - cancellation for the Session read.
+ * @returns the items `[start, end)` of the complete array and its length, or null when the Session is absent.
+ */
+@Remote('projectionPage') projectionPage(request: SessionProjectionPageRequest, signal: AbortSignal): Promise<SessionProjectionPageValue>
 
 /**
  * Stream a complete live-control baseline followed by replacement frames.

@@ -90,6 +90,18 @@ interface ProjectionDefinition<K extends string, S> {
      */
     view(state: NoInfer<S>): SessionProjectionViewValue<SessionProjectionMap[K]>
     /**
+     * Bound the value every Client wire payload carries: Session summaries,
+     * control baselines and frames, follow opening blocks and projection
+     * frames, and explicit `session.projections` reads. Host snapshots,
+     * checkpoints, and every Host-internal fold stay complete. The view must be
+     * an append-only array whose items carry a string `id`, and this function
+     * must return its newest suffix; a Client reads older items through
+     * `session.projectionPage`, which slices the complete array by index. The
+     * function runs for every pushed value of this key and MUST be pure and cheap.
+     * @default undefined (Client payloads carry the complete view)
+     */
+    hintView?(value: SessionProjectionViewValue<SessionProjectionMap[K]>): SessionProjectionViewValue<SessionProjectionMap[K]>
+    /**
      * Whether a Session summary carries this unit; omitted means `true`.
      * Declare `false` on a key whose map entry carries the
      * `SessionProjectionSummaryExcluded` mark: the runtime key set follows this
@@ -97,6 +109,15 @@ interface ProjectionDefinition<K extends string, S> {
      * @default true
      */
     summary?: boolean
+    /**
+     * Whether Session Controller change streams (the control stream and follow
+     * `projectionChanges`) publish this unit's changes; omitted means `true`.
+     * Declare `false` when every consumer derives live changes from the
+     * Session events it already follows and needs this value only at an
+     * opening or an explicit read. The registry change feeds still fire.
+     * @default true
+     */
+    live?: boolean
   } : never
   /**
    * Non-negative persisted-cache invalidation version. Bump when state fields or fold
@@ -299,9 +320,48 @@ Generated from source by `scripts/gen-cordis-catalog.ts` (verified fresh by `pnp
 
 ### `ctx.sessionProjectionCache` — `SessionProjectionCache`
 
-The persisted projection cache service. Opens the `session_projcache` domain at init, checkpoints live sessions on a throttled write-behind (count/interval triggers from Config) plus three mandatory points — session creation, `turn/end`, and session disposal (the live-to-cold moment) — and serves the stored rows of a session id to the `sessionData` provider. Every durable write is fail-soft: failures log a warning and the cache self-heals on the next write.
+The persisted projection cache service. Opens the `session_projcache` domain at init for on-demand record reads (the open costs a key index, not the corpus), checkpoints live sessions on a throttled write-behind (count/interval triggers from Config) plus three mandatory points — session creation, `turn/end`, and session disposal (the live-to-cold moment) — and serves the stored rows of a session id to the `sessionData` provider. Every durable write is fail-soft: failures log a warning and the cache self-heals on the next write.
 
 ```ts cordis-catalog
+/**
+ * The zero-I/O listing read: whole values viewed straight from the stored
+ * rows (version-matching keys only) of the record bound to the caller's
+ * lifecycle. The header is the only identity witness a listing holds, so
+ * this face matches the lifecycle identity (`formatVersion`, `createdAt`,
+ * `cwd`, `isSeeded`) and not the inherited cut: within one format
+ * generation the cut is fixed at fork time, so it distinguishes no
+ * lifecycle the other fields do not, and a viewed value never seeds a fold.
+ * The view is as stale as the last durable checkpoint but never wrong and
+ * never from an unrelated log. A record outside the retained-byte budget
+ * serves only its listing hint rows, so a caller that needs the complete
+ * block still sees such a block as partial. Its `asOfSeq` is the lowest
+ * watermark among the served rows: the stored record's own position, which
+ * the header cannot relate to the log the caller later opens. The Session
+ * list therefore labels the block as cached, and the client lets every value
+ * the connected Session produces supersede it whatever this number says.
+ * @param meta - the listed session's header (identity witness; no log read).
+ * @param keys - optional projection keys required by the caller's audience.
+ * @param excludeKeys - keys omitted before state validation or viewing; stored rows remain available to other readers.
+ * @returns the viewed block, or `undefined` when no usable row exists for
+ *   this lifecycle at the current Session format.
+ */
+cachedSnapshot( meta: SessionHeader, keys?: ProjectionKeySelection, excludeKeys?: ReadonlySet<string>, ): ProjectionSnapshot | undefined
+
+/**
+ * The {@link cachedSnapshot} view for a corpus-wide pass: a record the
+ * resident set does not hold is read from the medium asynchronously and is
+ * not retained, so the pass neither blocks the event loop on file I/O nor
+ * evicts records request handling loaded. Validation and viewing are the
+ * same as {@link cachedSnapshot}.
+ * @param meta - the session's header (identity witness; no log read).
+ * @param keys - optional projection keys required by the caller.
+ * @param excludeKeys - keys omitted before state validation or viewing.
+ * @param options - optional read behavior flags (such as hint narrowing via the compact listing-hints index).
+ * @returns the viewed block, or `undefined` when no usable row exists for
+ *   this lifecycle at the current Session format.
+ */
+async cachedSnapshotAsync( meta: SessionHeader, keys?: ProjectionKeySelection, excludeKeys?: ReadonlySet<string>, options?: CachedSnapshotAsyncOptions, ): Promise<ProjectionSnapshot | undefined>
+
 /**
  * The stored rows that may seed the fold of `data`: the record of its
  * session id, accepted only when its bound identity carries the data's
@@ -331,24 +391,56 @@ checkpointRowsFor(data: ReadonlySessionData): CheckpointRows | undefined
 checkpointRowsForHeader(header: SessionHeader, options?: CachedSnapshotOptions): CheckpointRows | undefined
 
 /**
+ * Hydrate projection cells for an already-prepared Session without another
+ * persistence read. The cache seeds matching rows; the supplied exact log
+ * advances every unit to the observation cut. No checkpoint is written
+ * because the logical observation may contain recovery events not yet durable.
+ * @param session - exact unpublished Session retained by persistence.
+ * @param events - exact logical event prefix represented by the observation.
+ * @param baseSeq - sequence of the first supplied event; a window restore folds from the stored rows and throws
+ *   when a live unit has no usable row.
+ * @returns all projection values at the event cut.
+ */
+hydratePrepared( session: Session, events: readonly SessionEvent[], baseSeq: SessionLogOffset = SessionLogOffset(0), ): ProjectionSnapshot
+
+/**
  * Durably checkpoint one live session NOW (all mandatory points call
- * this; tests and carriers may too). The state cut is read from
- * `sessionData` at this boundary: one row per key with a `stateVersion`,
- * released generations with a cell for this Session included, each `val` a
- * detached structured clone of the live state (plain JSON by the unit
- * contract). A key stopped by a failed transition keeps its row at the seq
- * it stopped at: the accepted prefix is exact up to there, so the zero-I/O
- * read serves it; a read open that seeds from it and meets the same failure
- * drops the seeded cell and refolds the key from `init`. Then the session's record is
- * replaced on the domain's write chain. NOT fail-soft — callers on the
- * fail-soft paths contain it.
+ * this; tests and carriers may too). The registry cut is snapshotted at
+ * this boundary (states are live references), then the session's record is
+ * replaced on the domain's write chain. The resume row is audited against
+ * the events it covers first: a state that contradicts the log is left out,
+ * so the next resume reads the complete log instead of trusting it. NOT
+ * fail-soft — callers on the fail-soft paths contain it.
  * @param session - the live session to checkpoint.
  * @returns resolution after durability and event emission.
  */
 async write(session: Session): Promise<void>
+
+/**
+ * Plan a window restore of one Session from its stored record: the resume state its live Session last wrote and the
+ * lowest sequence from which every registered unit and that state can be restored. No log is read.
+ * @param id - the Session to resume.
+ * @returns the plan, or `undefined` when the record has no usable resume row.
+ */
+windowResume(id: SessionId): WindowResumePlan | undefined
+
+/**
+ * Cold-read one session's projections from its complete log. Each unit is
+ * seeded from the identity-checked cached rows — the registry skips `apply`
+ * for the already-folded prefix (events at or below the row's `seq`) — and
+ * the refreshed checkpoint is written back (fail-soft, fire-and-forget), so
+ * the first cold read creates the cache row and later ones seed from it.
+ * The caller supplies the complete log in seq order: this service never
+ * consults the persistence layer.
+ * @param meta - the stored session header (identity witness).
+ * @param inheritedEventCount - exact inherited prefix length for projection initialization and identity.
+ * @param events - the session's complete log, in seq order.
+ * @returns the projection cut at the log end.
+ */
+coldSnapshot( meta: SessionHeader, inheritedEventCount: SessionLogOffset, events: readonly SessionEvent[], ): ProjectionSnapshot
 ```
 
-Types: [ReadonlySessionData](session.md) · [Session](session.md) · [SessionHeader](persistence.md)
+Types: [ReadonlySessionData](session.md) · [Session](session.md) · [SessionEvent](session.md) · [SessionHeader](persistence.md) · [SessionId](core.md) · [SessionLogOffset](session.md)
 
 Source: [`packages/session/session-projection-cache/src/index.ts`](../../packages/session/session-projection-cache/src/index.ts)
 
@@ -394,11 +486,12 @@ onChanged(listener: ProjectionChangeListener): () => void
  * driven and after every {@link onChanged} call for that event. If an
  * {@link onChanged} listener throws during that drive, the listener still
  * receives the changes made before the throw.
- * @param listener - called once per driven event that changed at least one client-visible unit's raw view by
- *   `Object.is`, or compared one for the first time; `seq` is that event's seq, the watermark the values reflect through.
+ * @param listener - called once per committed event that changed at least one client-visible unit's raw view by `Object.is`.
+ * @param options - optional `(session, key)` filter; when every registered listener excludes a key,
+ *   `drive()` skips view computation and schema validation for it.
  * @returns the exact disposer that unsubscribes.
  */
-onEventChanged(listener: ProjectionEventChangeListener): () => void
+onEventChanged(listener: ProjectionEventChangeListener, options?: ProjectionEventChangeOptions): () => void
 
 /**
  * One consistent cut over the selected registered units for one Session or
@@ -417,6 +510,55 @@ onEventChanged(listener: ProjectionEventChangeListener): () => void
 getProjections(subject: Session | ReadonlySessionData, keys?: ProjectionKeySelection): ProjectionSnapshot
 
 /**
+ * Every registered client-visible key, in registration order: the complete
+ * key set one `snapshot` cut carries for the current composition. A cached
+ * block that omits one of these keys is partial, and a consumer that needs a
+ * complete baseline must not seed client values from it — adopting it would
+ * clear the values of the keys it omits. Host-only units never appear; the
+ * set follows registration, so it changes as domains load and unload.
+ * @returns the registered client-visible keys; empty when no unit has a wire view.
+ */
+wireKeys(): readonly Extract<keyof SessionProjectionMap, string>[]
+
+/**
+ * Bound one Client wire value to its unit's declared hint view.
+ *
+ * Every Client payload (Session summary, control baseline and frame, follow
+ * opening block and frame, explicit `session.projections` read) carries the
+ * bounded value; Host snapshots keep the complete view, and
+ * {@link pagedKey} units serve older items through `session.projectionPage`.
+ * A key without a hint view, and a key with no live registration, passes its
+ * value through unchanged.
+ * @param key - client-visible projection key the value belongs to.
+ * @param value - schema-validated view value about to enter a Client payload.
+ * @returns the narrowed value, or the same reference when the unit declares no hint.
+ */
+hintValue<T>( key: Extract<keyof SessionProjectionMap, string>, value: T, ): T
+
+/**
+ * Whether Clients read a key in pages: its live unit declares a hint view,
+ * so payloads carry only the newest items of an append-only array.
+ * @param key - client-visible projection key.
+ * @returns true when the key's live registration declares `wire.hintView`.
+ */
+pagedKey(key: string): boolean
+
+/**
+ * Current `stateVersion` of a live registered projection unit, or `undefined`
+ * when the key is not registered or has been released.
+ * @param key - projection key to query.
+ * @returns the live unit's non-negative state version, or `undefined`.
+ */
+stateVersion(key: string): number | undefined
+
+/**
+ * Narrow every value of one pushed block through {@link hintValue}.
+ * @param values - schema-validated view values about to enter a push.
+ * @returns the narrowed block, or the same reference when no selected unit declares a hint.
+ */
+hintValues<T extends Record<string, unknown>>(values: T): T
+
+/**
  * The keys a Session summary carries: every registered client-visible key
  * whose unit does not declare `summary: false`. The returned set is stable —
  * the same instance on every call — until a registration or its disposal
@@ -426,6 +568,120 @@ getProjections(subject: Session | ReadonlySessionData, keys?: ProjectionKeySelec
  * @returns the current summary key set; do not mutate it.
  */
 summaryKeys(): ReadonlySet<Extract<keyof SessionProjectionMap, string>>
+
+/**
+ * The keys Session Controller change streams publish: every registered
+ * client-visible key whose unit does not declare `live: false`. Stable like
+ * {@link summaryKeys} until the key table changes.
+ * @returns the current live key set; do not mutate it.
+ */
+liveKeys(): ReadonlySet<Extract<keyof SessionProjectionMap, string>>
+
+/**
+ * State-level checkpoint of every persisted unit for one session, read
+ * from the sessionData state cells (missing cells fold lazily over the
+ * in-memory log). This is the write side of the persisted projection cache: the
+ * returned rows are the `(key → {ver, seq, val})` part of the durable
+ * `(sessionId, key, ver, seq, val)`
+ * rows. Every `val` is a DETACHED structured clone — never the live
+ * cell reference: the watermark cache is this registry's authoritative
+ * mutable state, and a caller reaching the live reference could corrupt
+ * every subsequent snapshot and frame through it (plain JSON by the unit
+ * contract, so the clone is total).
+ * A released unit contributes the Session's last cell. The registry no
+ * longer advances that cell, while a retained handle read still advances it
+ * forward, so a writer running after a plugin unloads keeps that unit's
+ * latest state; a Session that has no cell of it gets no row.
+ * @param session - the session whose unit states are checkpointed.
+ * @param reuse - optional per-key cache owned by an immutable checkpoint consumer; unchanged unit states
+ *   reuse their prior cloned value without re-cloning.
+ * @returns one row per registered key, plus one per released key with a cell for this Session.
+ */
+checkpoint(session: Session, reuse?: Map<string, CheckpointReuseEntry>): ProjectionCheckpoint
+
+/**
+ * Store a plugin's state with every checkpoint of every Session.
+ * @param key - extension identity, unique among registered extensions.
+ * @param extension - exported format version and exporter.
+ * @returns the disposer that stops storing it.
+ * @throws when another extension uses `key`.
+ */
+registerCheckpointExtension(key: string, extension: CheckpointExtension): () => void
+
+/**
+ * Whether a checkpoint holds a row of the current version for every registered extension, so a Session hydrated
+ * from it can seed all extension state instead of rebuilding it from the complete log.
+ * @param checkpoint - persisted rows for one Session.
+ * @returns true when no registered extension is missing.
+ */
+coversCheckpointExtensions(checkpoint: ProjectionCheckpoint): boolean
+
+/**
+ * The value a registered extension stored in the checkpoint this Session was hydrated from.
+ * @param session - a Session prepared through {@link hydrate}.
+ * @param key - extension identity.
+ * @returns the stored value of the extension's current version, or `undefined`.
+ */
+checkpointExtensionOf(session: Session, key: string): CheckpointExtensionState | undefined
+
+/**
+ * The stored seq a {@link restore} tail read over `checkpoint` must start
+ * at: one event BELOW the lowest usable watermark (a row is usable when
+ * its `ver` matches the live unit's `stateVersion`; an absent or mismatched row
+ * pulls the floor to `0` — that key must refold the full log). The
+ * one-below anchor is load-bearing: the tail then proves how far the
+ * stored log still extends, so {@link restore} can detect a log that
+ * shrank below a row's watermark (crash-repair truncation) instead of
+ * serving the stale row as current — an empty tail read from the anchor
+ * yields an end below every watermark and the restore rejects for a full
+ * re-read.
+ * @param checkpoint - persisted rows for one session (possibly stale or empty).
+ * @returns the offset for the stored-log suffix read (`SessionHandle.read`),
+ *   or `undefined` when no live unit is registered (released predecessors do not count; no read needed —
+ *   {@link restore} would serve empty values regardless).
+ */
+restoreFloor(checkpoint: ProjectionCheckpoint): SessionLogOffset | undefined
+
+/**
+ * View a checkpoint's rows without any log read: for every registered
+ * client-visible unit whose row's `ver` matches, serve the schema-validated
+ * `view` of the schema-validated stored state; mismatched, malformed, or absent rows leave their key
+ * absent (a cold or listing consumer treats it as not-yet-available and a
+ * fuller read path refolds it). The zero-I/O rung of the read ladder —
+ * values are as stale as their rows, never wrong.
+ * @param checkpoint - persisted rows for one session (possibly stale or empty).
+ * @param keys - optional wire keys to view.
+ * @param excludeKeys - keys omitted before state validation or viewing, including explicitly selected keys.
+ * @returns whole values per key with a usable row; empty when none.
+ */
+viewCheckpoint( checkpoint: ProjectionCheckpoint, keys?: ProjectionKeySelection, excludeKeys?: ReadonlySet<string>, ): Partial<SessionProjectionMap>
+
+/**
+ * Fold every live unit from its checkpoint row over a supplied log, without
+ * installing any state: the caller receives the values and the refreshed
+ * rows and decides where the states seed a fold.
+ * @param checkpoint - persisted rows for this Session lifecycle.
+ * @param events - exact events from {@link baseSeq} to the observation cut.
+ * @param baseSeq - first supplied event sequence.
+ * @param header - immutable Session metadata the units initialize from.
+ * @param inheritedEventCount - exact fork-inherited prefix length.
+ * @returns the projection cut at the supplied log end and the refreshed rows.
+ * @throws when a live unit has no usable row and the log does not start at 0, or the log has a gap.
+ */
+restore( checkpoint: ProjectionCheckpoint, events: readonly SessionEvent[], baseSeq: SessionLogOffset, header: SessionHeader, inheritedEventCount: SessionLogOffset, ): { snapshot: ProjectionSnapshot; checkpoint: ProjectionCheckpoint }
+
+/**
+ * Record the checkpoint extension rows of a restore and fold the supplied
+ * log for the Session's values. State-unit rows are installed by the Session
+ * data provider that opens the stored log; this records the extension rows a
+ * later {@link checkpointExtensionOf} serves.
+ * @param session - the prepared Session whose log was restored from `checkpoint`.
+ * @param checkpoint - persisted rows for this Session lifecycle.
+ * @param events - exact events from {@link baseSeq} to the observation cut.
+ * @param baseSeq - first supplied event sequence.
+ * @returns every projection value at the supplied cut.
+ */
+hydrate( session: Session, checkpoint: ProjectionCheckpoint, events: readonly SessionEvent[] = [], baseSeq: SessionLogOffset = SessionLogOffset(0), ): ProjectionSnapshot
 
 /**
  * The zero-I/O read: runs each unit's `view` on the decoded state; runs no
@@ -448,7 +704,7 @@ summaryKeys(): ReadonlySet<Extract<keyof SessionProjectionMap, string>>
 getProjectionsFromCache( header: SessionHeader, keys?: ProjectionKeySelection, options?: { readonly acceptLowerFormatVersion?: boolean }, ): ProjectionSnapshot | undefined
 ```
 
-Types: [ReadonlySessionData](session.md) · [Session](session.md) · [SessionHeader](persistence.md)
+Types: [ReadonlySessionData](session.md) · [Session](session.md) · [SessionEvent](session.md) · [SessionHeader](persistence.md) · [SessionLogOffset](session.md)
 
 Source: [`packages/session/session-projection/src/index.ts`](../../packages/session/session-projection/src/index.ts)
 <!-- END GENERATED cordis-surface -->
