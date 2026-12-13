@@ -132,7 +132,7 @@ export function QueueDock({
   const running = useSession(s => s.running)
   const queueMutable = useSession(s => s.subagent === null || s.subagent.address.mode === 'continuable')
   const [editing, setEditing] = useState<{ id: MessageId; text: string; original: string } | null>(null)
-  const [busy, setBusy] = useState<MessageId | null>(null)
+  const [busy, setBusy] = useState<{ readonly id: MessageId; readonly kind: QueueAction['kind'] } | null>(null)
   const [collapsed, setCollapsed] = useState(true)
   const listId = useId()
   const cancelEdit = useCallback((): void => { setEditing(null) }, [])
@@ -143,7 +143,7 @@ export function QueueDock({
   useEffect(() => {
     if (rowCount === 0 && !collapsed) setCollapsed(true)
     // A save in flight decides its own edit.
-    if (editing === null || busy === editing.id || (queueMutable && queue.some(row => row.id === editing.id))) return
+    if (editing === null || busy?.id === editing.id || (queueMutable && queue.some(row => row.id === editing.id))) return
     // The row left the queue unsaved: the agent took it, it was steered, or another
     // Client removed it. Changed text moves to the composer instead of being dropped.
     if (queueMutable && editing.text.trim() !== '' && editing.text !== editing.original && !appendToDraft(editing.text)) {
@@ -158,7 +158,7 @@ export function QueueDock({
     failure: string,
     succeeded?: () => void,
   ): Promise<void> => {
-    setBusy(itemId)
+    setBusy({ id: itemId, kind: action.kind })
     try {
       await updateQueue(itemId, action)
       // Batched with clearing busy, so a saved edit never looks unsaved once its row leaves.
@@ -166,7 +166,7 @@ export function QueueDock({
     } catch {
       notify('error', failure)
     } finally {
-      setBusy(current => current === itemId ? null : current)
+      setBusy(current => current?.id === itemId ? null : current)
     }
   }, [notify, updateQueue])
 
@@ -217,8 +217,14 @@ export function QueueDock({
             // Disabled buttons fire no hover events, so these hints stay native titles.
             const editHint = text === null ? t('queue.edit.unsupported') : undefined
             const steerHint = running ? undefined : t('queue.steer.unavailable')
+            const rowBusy = busy?.id === row.id
             return (
-              <li key={row.id} className={css.row}>
+              <li
+                key={row.id}
+                className={css.row}
+                aria-busy={rowBusy ? true : undefined}
+                data-queue-busy={rowBusy ? busy.kind : undefined}
+              >
                 {/* Single-item strip has no count header, so the row itself carries the queue glyph. */}
                 {rowCount === 1 && <span className={css.lead} aria-hidden><IconQueueOutlineRegular /></span>}
                 {editing?.id === row.id

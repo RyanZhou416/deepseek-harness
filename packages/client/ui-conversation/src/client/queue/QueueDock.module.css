@@ -134,6 +134,11 @@
   box-shadow: inset 0 1px 0 var(--dsw-alias-border-l1);
 }
 
+.row[data-queue-busy] {
+  opacity: 0.65;
+  cursor: progress;
+}
+
 .attachments {
   display: flex;
   flex: none;

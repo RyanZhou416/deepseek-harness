@@ -64,6 +64,7 @@ const BUDGETS = {
   tabWarmReadyMs: 300,
   modelListReadyMs: 600,
   sendToStopReadyMs: 800,
+  queueActionReadyMs: 600,
   stopToCancelReadyMs: 800,
   streamFirstChunkReadyMs: 1_500,
   streamConcurrentInputMs: 300,
@@ -124,7 +125,7 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
     const replayOverride = join(replayTmpDir, 'reply.json')
     await writeFile(replayOverride, JSON.stringify([
       { kind: 'chunks', chunks: buildOfflineReplayReply(24) },
-      { kind: 'chunks', chunks: buildOfflineReplayReply(80, { start: CANCEL_START_MARKER, done: CANCEL_DONE_MARKER }) },
+      { kind: 'chunks', chunks: buildOfflineReplayReply(120, { start: CANCEL_START_MARKER, done: CANCEL_DONE_MARKER }) },
     ]), 'utf8')
     const hasContextPlugin = existsSync(join(DSH_CONTEXT_DIR, 'lib', 'client.js'))
     const [bootedScaffold, launchedBrowser] = await Promise.all([
@@ -1009,7 +1010,73 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
         done => (document.querySelector<HTMLElement>('[data-conversation-view-active]')?.innerText ?? '').includes(done),
         CANCEL_DONE_MARKER,
       )
-      expect(beforeStopFinished, 'Turn 2 must still be streaming before clicking Stop').toBe(false)
+      expect(beforeStopFinished, 'Turn 2 must still be streaming before queue/stop checks').toBe(false)
+
+      // Exercise Queue Dock while streaming:
+      // 1) Enqueue item A -> verify dock renders it -> Delete item A -> measure removal latency
+      // 2) Enqueue item B -> verify dock renders it -> Steer item B -> measure steer latency
+      await streamEditor.click()
+      await page.keyboard.type('E2E_QUEUE_DELETE_ITEM')
+      push(await measureLayeredStep(page, probe, {
+        group: '8-LiveStream',
+        name: 'Queue: enqueue while streaming',
+        trigger: () => page.keyboard.press('Enter'),
+        feedbackExpr: () => document.querySelector('[data-queue-dock]') !== null
+          || document.querySelector('[data-composer-card] [data-sending]') !== null,
+        readyExpr: () => {
+          const dock = document.querySelector<HTMLElement>('[data-queue-dock]')
+          if (dock === null || !dock.innerText.includes('E2E_QUEUE_DELETE_ITEM')) return false
+          return dock.querySelector('button[aria-label*="Remove" i]:not([disabled]), button[aria-label*="删除"]:not([disabled])') !== null
+        },
+        triggerEvent: 'keydown',
+        quietMs: 0,
+      }))
+
+      const removeQueueBtn = page.locator(
+        '[data-queue-dock] button[aria-label*="Remove" i]:not([disabled]), [data-queue-dock] button[aria-label*="删除"]:not([disabled])',
+      ).first()
+      push(await measureLayeredStep(page, probe, {
+        group: '8-LiveStream',
+        name: 'Queue: delete item',
+        trigger: () => removeQueueBtn.click(),
+        feedbackExpr: () => {
+          const dock = document.querySelector<HTMLElement>('[data-queue-dock]')
+          return dock === null || !dock.innerText.includes('E2E_QUEUE_DELETE_ITEM') || dock.querySelector('[data-queue-busy="remove"]') !== null
+        },
+        readyExpr: () => {
+          const dock = document.querySelector<HTMLElement>('[data-queue-dock]')
+          return dock === null || !dock.innerText.includes('E2E_QUEUE_DELETE_ITEM')
+        },
+        quietMs: 0,
+      }))
+
+      await streamEditor.click()
+      await page.keyboard.type('E2E_QUEUE_STEER_ITEM')
+      await page.keyboard.press('Enter')
+      await page.waitForFunction(() => {
+        const dock = document.querySelector<HTMLElement>('[data-queue-dock]')
+        return dock !== null
+          && dock.innerText.includes('E2E_QUEUE_STEER_ITEM')
+          && dock.querySelector('button[aria-label*="Steer" i]:not([disabled]), button[aria-label*="插话"]:not([disabled])') !== null
+      }, { timeout: 3_000 })
+
+      const steerQueueBtn = page.locator(
+        '[data-queue-dock] button[aria-label*="Steer" i]:not([disabled]), [data-queue-dock] button[aria-label*="插话"]:not([disabled])',
+      ).first()
+      push(await measureLayeredStep(page, probe, {
+        group: '8-LiveStream',
+        name: 'Queue: steer item',
+        trigger: () => steerQueueBtn.click(),
+        feedbackExpr: () => {
+          const dock = document.querySelector<HTMLElement>('[data-queue-dock]')
+          return dock === null || !dock.innerText.includes('E2E_QUEUE_STEER_ITEM') || dock.querySelector('[data-queue-busy="steer"]') !== null
+        },
+        readyExpr: () => {
+          const dock = document.querySelector<HTMLElement>('[data-queue-dock]')
+          return dock === null || !dock.innerText.includes('E2E_QUEUE_STEER_ITEM')
+        },
+        quietMs: 0,
+      }))
 
       const stopBtn = page.locator(
         '[data-composer-card] button[aria-label*="Stop" i]:not([disabled]), [data-composer-card] button[aria-label*="停止"]:not([disabled])',
@@ -1019,7 +1086,9 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
         name: 'Stream: Stop click -> cancelled',
         trigger: () => stopBtn.click(),
         feedbackExpr: () => document.querySelector(
-          '[data-composer-card] button[aria-label*="Stop" i]:not([disabled]), [data-composer-card] button[aria-label*="停止"]:not([disabled])',
+          '[data-composer-card] button[data-stopping], [data-composer-card] button[aria-label*="Stop" i][disabled], [data-composer-card] button[aria-label*="停止"][disabled]',
+        ) !== null || document.querySelector(
+          '[data-composer-card] button[aria-label*="Stop" i], [data-composer-card] button[aria-label*="停止"]',
         ) === null,
         readyExpr: () => {
           const card = document.querySelector('[data-composer-card]')
@@ -1085,6 +1154,10 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
     if (modelList !== undefined) timingMap.modelListReady = { ms: modelList.readyMs, ioShare: 0.1 }
     const sendToStop = results.find(r => r.name === 'Stream: Send -> Stop button ready')
     if (sendToStop !== undefined) timingMap.sendToStop = { ms: sendToStop.readyMs, ioShare: 0.15 }
+    const queueDelete = results.find(r => r.name === 'Queue: delete item')
+    if (queueDelete !== undefined) timingMap.queueDelete = { ms: queueDelete.readyMs, ioShare: 0.15 }
+    const queueSteer = results.find(r => r.name === 'Queue: steer item')
+    if (queueSteer !== undefined) timingMap.queueSteer = { ms: queueSteer.readyMs, ioShare: 0.15 }
     const stopToCancel = results.find(r => r.name === 'Stream: Stop click -> cancelled')
     if (stopToCancel !== undefined) timingMap.stopToCancel = { ms: stopToCancel.readyMs, ioShare: 0.15 }
     const streamFirst = results.find(r => r.name === 'Stream: Enter -> first chunk visible')
@@ -1100,6 +1173,8 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
       warmTabMax: BUDGETS.tabWarmReadyMs,
       modelListReady: BUDGETS.modelListReadyMs,
       sendToStop: BUDGETS.sendToStopReadyMs,
+      queueDelete: BUDGETS.queueActionReadyMs,
+      queueSteer: BUDGETS.queueActionReadyMs,
       stopToCancel: BUDGETS.stopToCancelReadyMs,
       streamFirstChunk: BUDGETS.streamFirstChunkReadyMs,
       streamConcurrentInput: BUDGETS.streamConcurrentInputMs,
@@ -1152,6 +1227,8 @@ it('exercises every interactive Web surface end-to-end offline without mutating 
       for (const warm of warmTabs) expect(warm.readyMs).toBeLessThanOrEqual(BUDGETS.tabWarmReadyMs)
       if (modelList !== undefined) expect(modelList.readyMs).toBeLessThanOrEqual(BUDGETS.modelListReadyMs)
       if (sendToStop !== undefined) expect(sendToStop.readyMs).toBeLessThanOrEqual(BUDGETS.sendToStopReadyMs)
+      if (queueDelete !== undefined) expect(queueDelete.readyMs).toBeLessThanOrEqual(BUDGETS.queueActionReadyMs)
+      if (queueSteer !== undefined) expect(queueSteer.readyMs).toBeLessThanOrEqual(BUDGETS.queueActionReadyMs)
       if (stopToCancel !== undefined) expect(stopToCancel.readyMs).toBeLessThanOrEqual(BUDGETS.stopToCancelReadyMs)
       if (streamFirst !== undefined) expect(streamFirst.readyMs).toBeLessThanOrEqual(BUDGETS.streamFirstChunkReadyMs)
       if (streamInput !== undefined) expect(streamInput.readyMs).toBeLessThanOrEqual(BUDGETS.streamConcurrentInputMs)

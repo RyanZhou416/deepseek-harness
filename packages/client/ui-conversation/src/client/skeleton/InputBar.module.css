@@ -423,9 +423,10 @@
   cursor: default;
 }
 
-/* Sending: the message waits for the Host to accept it. The circle keeps its
-   full fill rather than the disabled fade, and an arc turns where the arrow was. */
-.primary[data-sending]:disabled {
+/* Sending / stopping: the control waits for the Host to settle the command.
+   The circle keeps its full fill rather than the disabled fade, and an arc turns inside. */
+.primary[data-sending]:disabled,
+.primary[data-stopping]:disabled {
   opacity: 1;
   cursor: progress;
 }

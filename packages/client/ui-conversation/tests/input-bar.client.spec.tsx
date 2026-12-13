@@ -2348,3 +2348,34 @@ it('places context usage below the composer and hides it until the activity clos
   expect(view.getByRole('dialog', { name: '上下文已用' })).toBeTruthy()
   expect(view.getByRole('button', { name: '发送消息' })).toBeTruthy()
 })
+
+it('shows immediate stopping feedback on Stop click and resets when idle or when cancel fails', () => {
+  const { view, stop, session } = bench({ running: true })
+  const stopBtn = view.getByRole('button', { name: '停止生成' }) as HTMLButtonElement
+  expect(stopBtn.disabled).toBe(false)
+  expect(stopBtn.hasAttribute('data-stopping')).toBe(false)
+
+  fireEvent.click(stopBtn)
+  expect(stop).toHaveBeenCalledOnce()
+  expect(stopBtn.disabled).toBe(true)
+  expect(stopBtn.getAttribute('aria-busy')).toBe('true')
+  expect(stopBtn.hasAttribute('data-stopping')).toBe(true)
+
+  // A cancel failure re-enables Stop so the user can retry.
+  act(() => {
+    session.set(snapshotOf({
+      running: true,
+      promptError: { op: 'stop', error: new RemoteError('gateway/internal', 'retry stop', {}) },
+    }))
+  })
+  expect(stopBtn.disabled).toBe(false)
+  expect(stopBtn.hasAttribute('data-stopping')).toBe(false)
+
+  fireEvent.click(stopBtn)
+  expect(stop).toHaveBeenCalledTimes(2)
+  expect(stopBtn.disabled).toBe(true)
+  act(() => {
+    session.set(snapshotOf({ running: false }))
+  })
+  expect(view.queryByRole('button', { name: '停止生成' })).toBeNull()
+})

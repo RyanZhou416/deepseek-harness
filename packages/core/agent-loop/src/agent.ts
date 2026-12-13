@@ -18,7 +18,7 @@ import type {
   RequestErrorAction,
 } from '@deepseek-ai/dsh-agent'
 import { AgentModel, agentEvents, assembleContextFor } from '@deepseek-ai/dsh-agent'
-import type { GenerateOptions, LlmCallConfig, Message, PreparedLlmCall, SystemPromptSection } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, LlmCallConfig, Message, PreparedLlmCall, StreamChunk, SystemPromptSection } from '@deepseek-ai/dsh-llm'
 import { randomUUID } from 'node:crypto'
 import {
   LlmError,
@@ -133,6 +133,31 @@ export const INACTIVE_FIBER_STATES: ReadonlySet<FiberState> = new Set([
 ])
 
 /** Drives one session through turn and step boundaries. */
+/**
+ * Advance an adapter's stream iterator while racing against loop cancellation.
+ * A hung or slow-closing adapter cannot keep the turn in `running` state after
+ * `agent.cancel()` aborts `signal`.
+ */
+async function nextChunkWithAbort(
+  iterator: AsyncIterator<StreamChunk>,
+  signal: AbortSignal,
+): Promise<IteratorResult<StreamChunk>> {
+  signal.throwIfAborted()
+  const pending = iterator.next()
+  // Suppress unhandled late rejections if the adapter settles after abort already unwound the turn.
+  void pending.catch(() => undefined)
+  const aborted = Promise.withResolvers<never>()
+  const onAbort = (): void => {
+    aborted.reject(new Error('Agent stream aborted', { cause: signal.reason }))
+  }
+  signal.addEventListener('abort', onAbort, { once: true })
+  try {
+    return await Promise.race([pending, aborted.promise])
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+  }
+}
+
 export class ReactLoopAgent implements Agent {
   readonly model: AgentModel
   readonly inbox: ReactLoopInbox
@@ -551,9 +576,24 @@ export class ReactLoopAgent implements Agent {
         signal.throwIfAborted()
         live.start()
         started = true
-        for await (const chunk of stream) {
-          signal.throwIfAborted()
-          live.push(chunk)
+        const iterator = stream[Symbol.asyncIterator]()
+        let exhausted = false
+        try {
+          while (true) {
+            const next = await nextChunkWithAbort(iterator, signal)
+            if (next.done) {
+              exhausted = true
+              break
+            }
+            signal.throwIfAborted()
+            live.push(next.value)
+          }
+        } finally {
+          /* v8 ignore next -- AsyncIterator.return is optional on custom iterables outside AsyncGenerator */
+          if (!exhausted && typeof iterator.return === 'function') {
+            // Detach cleanup: an adapter whose teardown stalls must not keep the cancelled turn running.
+            void Promise.resolve(iterator.return(undefined)).catch(() => undefined)
+          }
         }
         signal.throwIfAborted()
       } catch (error: unknown) {
@@ -736,7 +776,7 @@ export class ReactLoopAgent implements Agent {
     const { session } = this
     // The title is a summary value: read the exact current wire view rather than a
     // cached cell, and omit an empty or absent name from the request.
-    const sessionName = this.ctx.sessionProjections.snapshot(session, ['title']).values.title ?? undefined
+    const sessionName = this.ctx.sessionProjections.getProjections(session, ['title']).values.title ?? undefined
     const surfaceGeneration = session.surface.contentGeneration
     const header = canonicalHeader({
       config,
