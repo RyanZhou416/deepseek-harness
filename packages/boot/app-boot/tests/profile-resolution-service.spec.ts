@@ -140,6 +140,8 @@ describe('profile package metadata service', () => {
     expect(ctx.pluginPackages.metaOf('node:fs', parent)).toBeUndefined()
     file(join(root, 'node_modules', 'invalid', 'package.json'), '{')
     expect(ctx.pluginPackages.metaOf('invalid', parent)?.error).toContain('invalid')
+    expect(await ctx.pluginPackages.metaOfAsync('localized/private', parent)).toEqual({ title: { en: 'Local plugin', zh: '本地插件' } })
+    expect((await ctx.pluginPackages.metaOfAsync('invalid', parent))?.error).toContain('invalid')
   })
 
   it('resolves module URLs and package metadata through the current resolution', async () => {

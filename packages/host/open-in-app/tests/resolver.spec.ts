@@ -12,7 +12,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { NativeCommandRunner } from '@deepseek-ai/dsh-native-command'
 import { OPEN_IN_APP_CATALOG, type OpenInAppApp } from '../src/catalog.ts'
 import {
-  execCommand, launchDetachedApp, launchResolved, parseDesktopEntry, parseRegistryDump, resolveInternals,
+  execCommand, launchDetachedApp, launchResolved, parseDesktopEntry, parseRegistryDump, readWindowsRegistryView, resolveInternals,
   resolveLaunch, resolveOpenInAppApps, xdgDataDirectories,
   type OpenInAppInternals, type OpenInAppLauncher, type OpenInAppResolvedLaunch,
 } from '../src/resolver.ts'
@@ -280,6 +280,57 @@ describe('resolveLaunch locators', () => {
     // (goland's Uninstall records and file candidates also miss here).
     await mkdir(join(programFiles, 'JetBrains', 'GoLand 2024.2'), { recursive: true })
     await expect(resolveLaunch(byId('goland'), TIMEOUT_MS, internals)).resolves.toBeNull()
+  })
+
+  it('reads Windows Uninstall DisplayName first and queries details only for catalog-matched subkeys', async () => {
+    const root = await tempRoot()
+    const fork = join(root, 'Fork.exe')
+    await writeFile(fork, 'exe')
+    const queried: string[] = []
+    const run = runner((command, args) => {
+      if (command !== 'reg.exe') return null
+      const key = String(args[1])
+      queried.push(`${key}::${args.slice(2).join(' ')}`)
+      if (key.includes('App Paths')) return ''
+      if (args.includes('/v') && args.includes('DisplayName')) {
+        return [
+          `${key}\\UnrelatedGame`,
+          '    DisplayName    REG_SZ    Unrelated Steam Game',
+          `${key}\\Fork`,
+          '    DisplayName    REG_SZ    Fork',
+          `${key}\\ForkBroken`,
+          '    DisplayName    REG_SZ    Fork Missing Details',
+          `${key}\\ForkEmpty`,
+          '    DisplayName    REG_SZ    Fork Empty',
+          '',
+        ].join('\r\n')
+      }
+      if (key.endsWith('\\Fork')) {
+        return [key, `    DisplayIcon    REG_SZ    "${fork}",0`, ''].join('\r\n')
+      }
+      if (key.endsWith('\\ForkBroken')) return null
+      if (key.endsWith('\\ForkEmpty')) return ''
+      return ''
+    })
+    const found = await resolveLaunch(byId('fork'), TIMEOUT_MS, bare({ platform: 'win32', env: {}, run }))
+    expect(found?.launch).toMatchObject({ kind: 'argv', command: fork })
+    // Unrelated subkeys are never queried individually for InstallLocation/DisplayIcon.
+    expect(queried.some(q => q.includes('UnrelatedGame'))).toBe(false)
+    expect(queried.some(q => q.includes('\\Fork::'))).toBe(true)
+
+    // Direct readWindowsRegistryView still populates both App Paths and Uninstall records.
+    const full = await readWindowsRegistryView(TIMEOUT_MS, resolveInternals(bare({
+      platform: 'win32',
+      env: {},
+      run: runner((command, args) => {
+        if (command !== 'reg.exe') return null
+        const key = String(args[1])
+        if (key.includes('App Paths')) return `${key}\\Code.exe\r\n    (Default)    REG_SZ    ${fork}\r\n`
+        return `${key}\\Fork\r\n    DisplayName    REG_SZ    Fork\r\n    DisplayIcon    REG_SZ    ${fork}\r\n`
+      }),
+    })))
+    expect(full.appPaths.get('code.exe')).toBe(fork)
+    expect(full.installRecords.some(r => r.displayName === 'Fork' && r.displayIcon === fork)).toBe(true)
   })
 
   it('resolves App Paths hits only when the registered target exists on disk', async () => {

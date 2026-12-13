@@ -12,7 +12,7 @@ import {
   type RuntimeInterception,
 } from './resolver.ts'
 import { ProfileRuntimeResolution, type RuntimeResolution } from '../profile.ts'
-import { readPluginMeta } from '../package-meta.ts'
+import { readPluginMeta, readPluginMetaAsync } from '../package-meta.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -59,6 +59,7 @@ function readPackage(dir: string, fallbackName: string): PluginPackage | undefin
 /** Package lookup shared by metadata consumers in one profile process. */
 export class PluginPackages extends Service {
   private packages = new Map<string, PluginPackage | undefined>()
+  private packageDirs = new Map<string, string | undefined>()
   private readonly interception: RuntimeInterception | undefined
   private disposeWorkerResolution: (() => void) | undefined
   private current: RuntimeResolution | undefined
@@ -93,6 +94,7 @@ export class PluginPackages extends Service {
     this.interception.replace(successor)
     this.current = successor
     this.packages = new Map()
+    this.packageDirs = new Map()
     this.disposeWorkerResolution?.()
     this.disposeWorkerResolution = registerWorkerResolution(successor)
   }
@@ -111,6 +113,24 @@ export class PluginPackages extends Service {
   }
 
   /**
+   * Locate the package directory named by a specifier without reading its manifest.
+   * @param specifier - module specifier whose package owns the requested module.
+   * @param parentURL - URL whose Node lookup order applies.
+   * @returns the resolved package directory, or undefined when no package owns the request.
+   */
+  packageDirOf(specifier: string, parentURL: string): string | undefined {
+    const name = barePackageName(specifier)
+    if (name === undefined) return undefined
+    const dirKey = `${name}\0${parentURL}`
+    if (this.packageDirs.has(dirKey)) return this.packageDirs.get(dirKey)
+    const dir = this.interception === undefined
+      ? packageDirFromParent(name, parentURL)
+      : this.interception.packageDir(name, parentURL)
+    this.packageDirs.set(dirKey, dir)
+    return dir
+  }
+
+  /**
    * Locate the package named by a specifier without requiring a package export.
    * @param specifier - module specifier whose package owns the requested module.
    * @param parentURL - URL whose Node lookup order applies.
@@ -119,9 +139,7 @@ export class PluginPackages extends Service {
   packageOf(specifier: string, parentURL: string): PluginPackage | undefined {
     const name = barePackageName(specifier)
     if (name === undefined) return undefined
-    const dir = this.interception === undefined
-      ? packageDirFromParent(name, parentURL)
-      : this.interception.packageDir(name, parentURL)
+    const dir = this.packageDirOf(specifier, parentURL)
     if (dir === undefined) return undefined
     const key = JSON.stringify({ dir, name })
     if (!this.packages.has(key)) this.packages.set(key, readPackage(dir, name))
@@ -135,7 +153,31 @@ export class PluginPackages extends Service {
    * @returns local display metadata or its diagnostic; undefined for non-package requests or absent metadata.
    */
   metaOf(specifier: string, parentURL: string): PluginLocalizedMeta | undefined {
-    return readPluginMeta(specifier, parentURL)
+    let pkg: PluginPackage | undefined
+    try {
+      pkg = this.packageOf(specifier, parentURL)
+    } catch {
+      // Malformed package.json must report a metadata diagnostic through readPluginMeta instead of throwing.
+      return readPluginMeta(specifier, parentURL)
+    }
+    return readPluginMeta(specifier, parentURL, pkg)
+  }
+
+  /**
+   * Asynchronous variant of {@link metaOf} for non-blocking bulk plugin/bundle metadata reads.
+   * @param specifier - configured package module, including package subpaths.
+   * @param parentURL - owning Loader tree's resolution base.
+   * @returns local display metadata or its diagnostic; undefined for non-package requests or absent metadata.
+   */
+  metaOfAsync(specifier: string, parentURL: string): Promise<PluginLocalizedMeta | undefined> {
+    let pkg: PluginPackage | undefined
+    try {
+      pkg = this.packageOf(specifier, parentURL)
+    } catch {
+      // Malformed package.json must report a metadata diagnostic through readPluginMetaAsync instead of throwing.
+      return readPluginMetaAsync(specifier, parentURL)
+    }
+    return readPluginMetaAsync(specifier, parentURL, pkg)
   }
 }
 
