@@ -2,7 +2,12 @@
 
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
-import { isRemoteStreamCarrierFailure, RemoteStreamCarrierError, type RemoteStreamCarrierFailure } from './stream-client.ts'
+import {
+  isRemoteStreamCarrierFailure,
+  RemoteStreamCarrierError,
+  RemoteStreamSocketLostError,
+  type RemoteStreamCarrierFailure,
+} from './stream-client.ts'
 
 /**
  * Gateway failures a Host answers while the service behind an endpoint restarts (a profile change or plugin reload)
@@ -153,10 +158,18 @@ export class RemoteStream<Item> implements AsyncIterable<RemoteStreamItem<Item>>
           if (failure === undefined) throw terminalStreamFailure(error)
           this.options.carrierFailed?.(failure)
           if (revision !== this.revision) continue
-          attempt++
+          // A socket loss spends no retry: every stream on the socket fails with it.
+          if (!(failure instanceof RemoteStreamSocketLostError)) attempt++
           if (!(failure instanceof ServiceRestartingError)) restartWaitMs = 0
+          // The failed generation's items stop being valid now, not when the retry wait ends; restart() still
+          // interrupts the wait through its own controller.
+          generationAbort.abort(new Error(`${this.options.name} generation ended`))
+          const retryAbort = new AbortController()
+          this.generationAbort = retryAbort
           try {
-            restartWaitMs = await waitForRemoteStreamRetry(this.connection, failure, attempt, signal, restartWaitMs)
+            restartWaitMs = await waitForRemoteStreamRetry(
+              this.connection, failure, attempt, AbortSignal.any([this.lifetime.signal, retryAbort.signal]), restartWaitMs,
+            )
           } catch (retryError) {
             if (isAborted(this.lifetime.signal)) return
             if (revision !== this.revision) continue
@@ -204,14 +217,19 @@ async function waitForRemoteStreamRetry(
   restartWaitMs: number,
 ): Promise<number> {
   signal.throwIfAborted()
-  if (connection.generation.getSnapshot() !== undefined) {
+  // Connection withdraws a lost socket's generation only later, and reopening before the next generation is ready
+  // would queue this stream's opening items ahead of the readiness item on the replacement socket.
+  const socketLoss = error instanceof RemoteStreamSocketLostError
+  const stale = socketLoss ? error.lostGeneration : undefined
+  const current = connection.generation.getSnapshot()
+  if (current !== undefined && current !== stale) {
     if (error instanceof ServiceRestartingError) {
       if (restartWaitMs >= RESTART_RETRY_WINDOW_MS) throw error.cause
       const delay = Math.min(RESTART_RETRY_FIRST_MS * 2 ** (attempt - 1), RESTART_RETRY_MAX_MS)
       await abortableDelay(delay, signal)
       return restartWaitMs + delay
     }
-    if (attempt === 1) return restartWaitMs
+    if (socketLoss || attempt === 1) return restartWaitMs
     throw error
   }
   await new Promise<void>((resolve, reject) => {
@@ -228,7 +246,8 @@ async function waitForRemoteStreamRetry(
       else reject(failure)
     }
     const inspect = (): void => {
-      if (connection.generation.getSnapshot() !== undefined) finish()
+      const generation = connection.generation.getSnapshot()
+      if (generation !== undefined && generation !== stale) finish()
     }
     const aborted = (): void => {
       finish(new Error('Remote stream retry aborted', { cause: signal.reason }))

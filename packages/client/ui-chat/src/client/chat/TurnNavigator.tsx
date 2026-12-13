@@ -20,6 +20,8 @@ interface TurnNavigatorProps {
    * rail's visible position.
    */
   readonly onReachStart?: (() => void) | undefined
+  /** Called when the rail lost focus and the browser hid it, returning focus to the transcript. */
+  readonly onHiddenBlur?: () => void
   readonly t: ChatViewSlotProps['t']
 }
 
@@ -85,7 +87,7 @@ const TurnMark = memo(function TurnMark({
 })
 
 function TurnNavigatorRail(
-  { items, activeTurn, busyTurn, onNavigate, onReachStart, t }: TurnNavigatorProps,
+  { items, activeTurn, busyTurn, onNavigate, onReachStart, onHiddenBlur, t }: TurnNavigatorProps,
   ref: ForwardedRef<TurnNavigatorHandle>,
 ) {
   const [previewTurn, setPreviewTurn] = useState<number | null>(null)
@@ -263,6 +265,10 @@ function TurnNavigatorRail(
       <nav
         className={css.frame}
         aria-label={t('chat.turnNavigation.label')}
+        onBlur={(event) => {
+          // A width change can hide the focused mark without another element taking focus.
+          if (event.relatedTarget === null && getComputedStyle(event.currentTarget).display === 'none') onHiddenBlur?.()
+        }}
         onPointerEnter={() => { pointerInsideRef.current = true }}
         onPointerLeave={() => {
           pointerInsideRef.current = false

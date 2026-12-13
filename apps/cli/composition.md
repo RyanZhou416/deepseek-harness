@@ -3,7 +3,7 @@
 
 # DSH Base Composition
 
-The dsh-base bundle patch shared by the web, headless, sdk, and acp profiles; their mode bundles and user layers patch over it, while sdk-minimal owns a separate standalone tree.
+The dsh-base bundle patch shared by the web, headless, sdk, sdk-preset, and acp profiles; their mode bundles and user layers patch over it, while sdk-minimal owns a separate standalone tree.
 
 ```mermaid
 flowchart LR
@@ -20,7 +20,7 @@ flowchart LR
   cfg --> plugin_dsh_base_llm
   plugin_dsh_base_deepseek_llm_api_extensions["deepseek-llm-api-extensions<br/>@deepseek-ai/dsh-deepseek-llm-api-extensions"]
   cfg --> plugin_dsh_base_deepseek_llm_api_extensions
-  plugin_dsh_base_session["session<br/>@deepseek-ai/dsh-session"]
+  plugin_dsh_base_session["session<br/>@deepseek-ai/dsh-session-store"]
   cfg --> plugin_dsh_base_session
   plugin_dsh_base_session_log_deepseek["session-log-deepseek<br/>@deepseek-ai/dsh-session-log-deepseek"]
   cfg --> plugin_dsh_base_session_log_deepseek
@@ -38,8 +38,6 @@ flowchart LR
   cfg --> plugin_dsh_base_session_title_llm
   plugin_dsh_base_user_questions["user-questions<br/>@deepseek-ai/dsh-user-questions"]
   cfg --> plugin_dsh_base_user_questions
-  plugin_dsh_base_unattended_mode["unattended-mode<br/>@deepseek-ai/dsh-unattended-mode"]
-  cfg --> plugin_dsh_base_unattended_mode
   plugin_dsh_base_agent["agent<br/>@deepseek-ai/dsh-agent"]
   cfg --> plugin_dsh_base_agent
   plugin_dsh_base_plugin_package_inventory_deepseek["plugin-package-inventory-deepseek<br/>@deepseek-ai/dsh-plugin-package-inventory-deepseek"]
@@ -66,14 +64,16 @@ flowchart LR
   cfg --> plugin_dsh_base_llm_pi_ai
   plugin_dsh_base_session_persistence_jsonl["session-persistence-jsonl<br/>@deepseek-ai/dsh-session-persistence-jsonl"]
   cfg --> plugin_dsh_base_session_persistence_jsonl
-  plugin_dsh_base_llm_request_record["llm-request-record<br/>@deepseek-ai/dsh-llm-request-record"]
-  cfg --> plugin_dsh_base_llm_request_record
+  plugin_dsh_base_session_data_persisted["session-data-persisted<br/>@deepseek-ai/dsh-session-data-persisted"]
+  cfg --> plugin_dsh_base_session_data_persisted
   plugin_dsh_base_attachment_local["attachment-local<br/>@deepseek-ai/dsh-attachment-local"]
   cfg --> plugin_dsh_base_attachment_local
   plugin_dsh_base_session_query_sqlite["session-query-sqlite<br/>@deepseek-ai/dsh-session-query-sqlite"]
   cfg --> plugin_dsh_base_session_query_sqlite
   plugin_dsh_base_working_directory["working-directory<br/>@deepseek-ai/dsh-working-directory"]
   cfg --> plugin_dsh_base_working_directory
+  plugin_dsh_base_working_directory_context["working-directory-context<br/>@deepseek-ai/dsh-working-directory-context"]
+  cfg --> plugin_dsh_base_working_directory_context
   plugin_dsh_base_session_projection["session-projection<br/>@deepseek-ai/dsh-session-projection"]
   cfg --> plugin_dsh_base_session_projection
   plugin_dsh_base_agent_preset_registry["agent-preset-registry<br/>@deepseek-ai/dsh-agent-preset-registry"]
@@ -226,7 +226,7 @@ flowchart LR
 | `hmr` | `@deepseek-ai/dsh-hmr` |
 | `llm` | `@deepseek-ai/dsh-llm` |
 | `deepseek-llm-api-extensions` | `@deepseek-ai/dsh-deepseek-llm-api-extensions` |
-| `session` | `@deepseek-ai/dsh-session` |
+| `session` | `@deepseek-ai/dsh-session-store` |
 | `session-log-deepseek` | `@deepseek-ai/dsh-session-log-deepseek` |
 | `typert` | `@deepseek-ai/dsh-typert-registry` |
 | `typert-loader` | `@deepseek-ai/dsh-typert-loader` |
@@ -235,7 +235,6 @@ flowchart LR
 | `session-title` | `@deepseek-ai/dsh-session-title` |
 | `session-title-llm` | `@deepseek-ai/dsh-session-title-first-prompt-llm` |
 | `user-questions` | `@deepseek-ai/dsh-user-questions` |
-| `unattended-mode` | `@deepseek-ai/dsh-unattended-mode` |
 | `agent` | `@deepseek-ai/dsh-agent` |
 | `plugin-package-inventory-deepseek` | `@deepseek-ai/dsh-plugin-package-inventory-deepseek` |
 | `agent-default-model` | `@deepseek-ai/dsh-agent-default-model` |
@@ -249,10 +248,11 @@ flowchart LR
 | `credentials` | `@deepseek-ai/dsh-credentials-local` |
 | `llm-pi-ai` | `@deepseek-ai/dsh-llm-pi-ai` |
 | `session-persistence-jsonl` | `@deepseek-ai/dsh-session-persistence-jsonl` |
-| `llm-request-record` | `@deepseek-ai/dsh-llm-request-record` |
+| `session-data-persisted` | `@deepseek-ai/dsh-session-data-persisted` |
 | `attachment-local` | `@deepseek-ai/dsh-attachment-local` |
 | `session-query-sqlite` | `@deepseek-ai/dsh-session-query-sqlite` |
 | `working-directory` | `@deepseek-ai/dsh-working-directory` |
+| `working-directory-context` | `@deepseek-ai/dsh-working-directory-context` |
 | `session-projection` | `@deepseek-ai/dsh-session-projection` |
 | `agent-preset-registry` | `@deepseek-ai/dsh-agent-preset-registry` |
 | `storage` | `@deepseek-ai/dsh-storage` |

@@ -198,13 +198,15 @@ export class HistoryController {
       signal.throwIfAborted()
       const live = this.ctx.sessions.get(sessionId)
       if (live !== undefined) {
-        const snapshot = this.ctx.sessionProjections.snapshot(live)
+        const snapshot = this.ctx.sessionProjections.getProjections(live)
+        // A unit stopped by a failed transition fails the read as its own fold did.
+        if ('error' in snapshot) throw snapshot.error
         return { kind: 'sequenced', asOfSeq: snapshot.asOfSeq, values: this.ctx.sessionProjections.hintValues(snapshot.values) as SessionProjectionValues }
       } else {
         const stored = await this.ctx.get('sessionPersistence')?.stat(sessionId, { signal })
         signal.throwIfAborted()
         if (stored?.formatStatus === 'migration-required') {
-          const cached = this.ctx.get('sessionProjectionCache')?.cachedSnapshot(stored.header)
+          const cached = this.ctx.sessionProjections.getProjectionsFromCache(stored.header)
           return { kind: 'migration-required', values: this.ctx.sessionProjections.hintValues({ ...cached?.values }) as SessionProjectionValues }
         }
         return await this.usingObservation({ sessionId: request.sessionId, projection: true }, signal, (observation) => {
@@ -247,7 +249,7 @@ export class HistoryController {
     try {
       signal.throwIfAborted()
       const live = this.ctx.sessions.get(sessionId)
-      if (live !== undefined) return slice(this.ctx.sessionProjections.snapshot(live, [pagedKey]).values[pagedKey])
+      if (live !== undefined) return slice(this.ctx.sessionProjections.getProjections(live, [pagedKey]).values[pagedKey])
       // A page is decoration beside an opening: stored reads start once no opening is in progress.
       await this.foldSlots.afterOpenings(signal)
       const stored = await this.ctx.get('sessionPersistence')?.stat(sessionId, { signal })
@@ -279,7 +281,7 @@ export class HistoryController {
    * Subscribe to projection changes without reading a baseline.
    * @param request - Session identity to subscribe without reading a baseline.
    * @param signal - stream cancellation.
-   * @returns readiness followed by one change frame per committed event, listing every key it changed.
+   * @returns readiness followed by one change frame per driven event, listing every key it published.
    */
   async *observeProjections(request: SessionProjectionsRequest, signal: AbortSignal): AsyncIterable<SessionProjectionFrame> {
     using listener = new ProjectionListener(this.ctx, request.sessionId, signal)
@@ -304,6 +306,7 @@ export class HistoryController {
         throw new RemoteError('gateway/internal', 'Session history no longer covers the wait cursor', {})
       }
       const records: SessionHistoryRecord[] = []
+      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
       const events = observation.events
       for (let index = throughSeq; index > afterSeq; index--) {
         const event = events[index] as SessionEvent
@@ -399,6 +402,7 @@ export function history(
     throw new RemoteError('gateway/bad-request', `session history cut ${String(cursor)} exceeds ${String(observation.cursor)}`, {})
   }
   const page = paginate(
+    // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
     observation.events,
     request.beforeSeq === undefined ? undefined : SessionLogOffset(request.beforeSeq),
     request.maxMessages,

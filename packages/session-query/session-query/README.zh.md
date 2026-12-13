@@ -31,15 +31,12 @@ kind: "package-reference"
 
 | 操作 | 你得到什么 |
 |---|---|
-| `observeSession(id, options?)` | 一份精确、优先实时的不可变切点，附调用方持有的租约；冷读取会保留 prepared Session 直到释放；`projectionKeys` 只计算这些投影，在存储日志上折叠它们而不从缓存恢复其余投影 |
-| `observeSessionMetadata(id, options?)` | header 加上不读日志的投影提示：实时会话的当前切点，或存储会话为所请求键保留的检查点行；绝不打开始储日志 |
-| `listSessions()` | 每个逻辑会话，最新的在前，带 `live` 与 `persisted` 可用性标志及可选 `formatStatus`；显式 `excludeSessionIds` 会在任何持久化读取之前跳过这些 id（Host 用它传入归档集合），`excludeSubagentSessions` 则省略子智能体来源的会话（Host 默认列表这样做，因为子智能体行通过其母会话的目录访问）。持久化拉取使用头部清单，因此后端不会为引擎并不比较的快照修订号做推导 |
+| `listSessions()` | 每个逻辑会话，最新的在前，带 `live` 与 `persisted` 可用性标志及可选 `formatStatus` |
 | `getListMetadata(session)` | 实时或已准备的 Session 是否还没有 turn，及其最近一条人工提示词的时间 |
 | `readSession(id)` | 经过回放校验的完整原始事件日志，且不会让该会话变为实时 |
-| `readWindow(id, request?)` | 一个有界存储历史窗口，以及可用时其完整检查点投影基线（`projections: false` 省略基线）；持久化或窗口能力缺失时为 `undefined` |
 | `filterSessions(filters)` | 匹配 AND 连接的元数据与可用性谓词的会话 |
 | `filterEvents(id, filters)` | 匹配元数据与字面文本谓词的语义事件文档 |
-| `readTitleSnapshots(ids, signal?, options?)` | 每个会话的最新折叠标题，绑定到其来源 header；已列出可见语料的调用方传入相同的排除项，折叠就不会再次列出被隐藏的行 |
+| `readTitleSnapshots(ids)` | 每个会话的最新折叠标题，绑定到其来源 header |
 | `listEvents(id)` / `readSurface(id)` | 轻量逐事件记录，或完整的当前模型表层 |
 | `readEvent(request)` | 一个完整事件加其周围有界的原始日志窗口 |
 | `traceSession(id)` | 已知祖先链与递归后代树 |
@@ -47,8 +44,6 @@ kind: "package-reference"
 | `searchSessions(request)` / `searchEvents(request)` | 全文搜索分页结果，由挂载的后端实现 |
 
 不带正文的记录只公开 `SessionHeader.isSeeded`。返回事件正文的读取（`readSession`、`readSurface`、`readEvent`）与保留的 `SessionObservation` 值还携带精确 `inheritedEventCount`，因此调用方无需从日志推断切点即可区分继承事件与自有事件。
-
-`readWindow` 通过持久化后端可选的窗口能力读取一个有界存储历史窗口。它返回 `{ window, projections? }`：已校验的连续窗口，以及当挂载的投影缓存持有该会话的完整检查点时的一个 `ProjectionSnapshot`——其 `asOfSeq` 是检查点自身的存储水位，而不是关于窗口 cursor 的声明。查询层只在 `asOfSeq` 不超前于窗口 `cursor`，且该块携带挂载的投影注册表声明为客户端可见的每个键时附加该基线；缺少任一条件的检查点会被省略；父 Session 的 follow 打开随后在没有精确块的情况下服务该窗口（window-first 打开），而不是回退到完整读取，而 subagent 地址仍要求完整 observation。未挂载注册表时只应用水位规则。把附加的块视为基线，后续精确观察会取代它；它可以落后于窗口 cursor。查询层只做委派，不读取完整日志；能力缺失时返回 `undefined`。窗口校验所选行，而非完整日志的跨事件关系，因此需要回放校验的消费方继续使用 `readSession`。`readWindow` 自身不应用来源大小策略：小型存储来源是否改用完整读取，由决定是否使用窗口的消费方负责。首个 `beforeSeq` 窗口可能在返回前同步构建后端的 generation 索引。
 
 ### 过滤器
 
@@ -64,8 +59,7 @@ kind: "package-reference"
 |---|---|---|
 | `readWindowMax` | `50` | `readEvent` 接受的 `before`/`after` 原始事件数上限 |
 | `persistedReadConcurrency` | `4` | 一次批量标题读取中的并发持久化日志读取数 |
-| `preparedSessionCacheSize` | `5` | 为跨 `observeSession` 读取复用而保留的冷 prepared-Session 观察数 |
-| `preparedSessionCacheMaxArtifactBytes` | `4194304` | 冷观察缓存保留的最大 Session 物理文件字节数；更大的日志仍可读取 |
+| `preparedSessionCacheSize` | `5` | 为跨 `observeSession` 读取复用而保留的冷数据观察数 |
 
 ### 失败与恢复
 
@@ -86,9 +80,9 @@ kind: "package-reference"
 本服务建立在一个分离与三项承诺之上：
 
 - **实时优先的逻辑语料库。** 每次读取都解析一个一致的观察：实时 `ctx.sessions` 优先，可选的 `ctx.sessionPersistence` 补充其余部分，冲突的不可变 header 宁可失败也不合并。
-- **脱离存储的结果。** 所有返回的 header、事件与记录都是克隆；不暴露实时状态，也不保留订阅。
+- **脱离存储的查询结果。** 查询记录克隆 header 与事件。保留的观察则暴露不可变截面与只读数据；实时数据可以推进到截面之后。
 - **精确读取具体，搜索抽象。** 读取、过滤与追踪在此只实现一次；两个全文方法是由后端拥有的唯一抽象表面。
-- **一次规范的表层折叠。** `listEvents`、`readSurface` 与 `traceEvent` 使用同一个 `dsh-session` 折叠校验整个日志，因此搜索与追踪和模型历史推导一致。
+- **一次规范的表层折叠。** `listEvents`、`readSurface` 与 `traceEvent` 使用同一个 `dsh-session-store` 折叠校验整个日志，因此搜索与追踪和模型历史推导一致。
 
 决策历史记录在[统一服务决策](../../../.agents/notes/archived/architecture/2026-07-23-unified-session-query-service.md)、[追踪笔记](../../../.agents/notes/archived/feature/2026-07-13-session-query-tracing.md)与 [SQLite 提供方笔记](../../../.agents/notes/archived/feature/2026-07-10-sqlite-session-query-provider.md)中。
 
@@ -98,7 +92,7 @@ kind: "package-reference"
 |---|---|
 | [`src/index.ts`](src/index.ts) | 服务定义：抽象 `SessionQueryEngine`、具体读取、配置校验 |
 | [`src/corpus.ts`](src/corpus.ts) | 实时优先的语料库解析、可选持久化绑定、批量投影 |
-| [`src/observation.ts`](src/observation.ts) | 实时优先的定点观察，带按修订键控的有界 prepared-Session 缓存 |
+| [`src/observation.ts`](src/observation.ts) | 实时优先的定点观察，带按修订键控、缓存只读冷数据的有界缓存 |
 | [`src/list-metadata.ts`](src/list-metadata.ts) | Session 列表空白状态与人工提示词活动时间投影定义 |
 | [`src/cold-read.ts`](src/cold-read.ts) | 基于句柄的冷日志读取，附内存中的中断轮次闭合事件 |
 | [`src/types.ts`](src/types.ts) | 公共记录、过滤器、请求与分页类型 |
@@ -120,15 +114,17 @@ kind: "package-reference"
 
 ### 观察缓存
 
-`observeSession` 不经过列表预检直接构建定点观察。实时观察以当前日志长度固定 cut，并在首次读取时才物化 `events`，因此只需要 header、cursor 或 projection 的消费者永远不会复制日志；日志只会追加，所以延后的首次读取得到的仍然正好是该前缀。冷路径先对存储会话执行 `stat`，再查询自有缓存，缓存键为持久化实例加 `stat` 修订：修订未变则复用已恢复的未发布 Session，不再重读日志；修订变化或持久化实例被替换则经句柄 seam 重新加载并替换条目。缓存至多保留 `preparedSessionCacheSize` 个未被租约钉住、且报告的物理文件大小不超过 `preparedSessionCacheMaxArtifactBytes` 的条目；未报告大小的后端仅受条目数限制。活跃观察租约保留精确 cut，直到释放；Session 转为实时状态时删除其冷缓存条目。物理文件大小限制的是复用，并非解码后的堆字节数；压缩日志在被活跃观察期间可能占用更多内存。
-
-`observeSessionMetadata` 是只需要冷会话 header 与少量投影值的消费者所用的免读日志路径。存储会话只付出一次持久化 `stat`，并在挂载投影缓存时对所请求的键做零 I/O 检查点读取；它绝不打开始储日志，也从不保留 prepared Session。返回值与检查点行同样可能过时，且当该行被丢弃或属于其他生命周期时缺席，因此消费方必须按键回退。实时会话返回其精确当前切点，因此只需要元数据的调用方在会话已挂载或冷态时行为一致。
+`observeSession` 不经过列表预检直接构建定点观察。实时观察以当前日志长度固定 cut，并在首次读取时才物化 `events`，因此只需要 header、cursor 或 projection 的消费者永远不会复制日志；日志只会追加，所以延后的首次读取得到的仍然正好是该前缀。冷路径先对存储会话执行 `stat`，再查询自有的有界缓存，缓存键为持久化实例加 `stat` 修订：修订未变则复用已打开的只读数据，不再重读日志；修订变化或持久化实例被替换则经 `ctx.sessionData.open(id, { mode: 'read' })` 重新打开日志并替换条目。未挂载 `sessionData` 提供方时，冷观察以 `SESSION_QUERY_PERSISTENCE_FAILED` 失败。缓存保留 `preparedSessionCacheSize` 个条目并按最久未用淘汰，被活跃观察租约钉住的条目从不被淘汰；读取中途转为实时的会话会重试实时路径。
 
 冷 `SessionObservation` 通过 `persistedEventCount` 区分 `events` 中已存储的前缀与内存中补出的中断轮次修复事件。fork 调用方将这些修复事件保留在孩子的后缀中。实时观察不带该字段，因为实时 log 没有读取时补出的修复。
 
+每个观察都以 `data` 暴露一个 `ReadonlySessionData`：冷数据反映观察到的日志，live 数据是 Session 的转发视图，可以越过 `cursor` 继续前进。观察的 events、cursor、revision、已存储事件计数与投影基线保持固定。任何数据都可以用 `observation.data.getState(key)` 按 key 读取其 `sessionData` 服务上登记的状态；已登记的投影通过 `sessionProjections.getProjections(observation.data, keys?)` 或登记句柄读取。
+
+冷观察从不构造 `Session`，也不追加恢复标记。`projectionMode: 'all'` 时，它通过 `sessionProjections.getProjections(data)` 同步读取所有已登记单元；读模式打开已在投影缓存持有匹配记录时从其行恢复了单元状态；投影失败会拒绝该观察。`projectionMode: 'none'` 时，观察不操作投影状态。每份观察租约都应在读取结束后释放。
+
 ### 读取与追踪
 
-`readSession` 通过 `Session.create` 回放日志，复用恢复的校验。`readSurface`、`listEvents` 与 `traceEvent` 共用一次 `foldSurface` 遍历，把事件分类为 `current`、`shadowed` 或 `log-only`，并校验从零开始且连续的 seq、表层标记的适用性以及替换或引用完整性；任何违规都以 `SESSION_QUERY_INVALID_SURFACE` 失败。追踪是一次性的：会话血缘只读取一次语料库并确定性遍历父级与后代树；事件追踪沿位置替换者跟进到最终节点，同时保持被引用源事件链接不传递。
+`readSession` 使用 `dsh-session-store` 的 `validateSessionLog` 校验日志。`readSurface`、`listEvents` 与 `traceEvent` 共用一次 `foldSurface` 遍历，把事件分类为 `current`、`shadowed` 或 `log-only`，并校验从零开始且连续的 seq、表层标记的适用性以及替换或引用完整性；任何违规都以 `SESSION_QUERY_INVALID_SURFACE` 失败。追踪是一次性的：会话血缘只读取一次语料库并确定性遍历父级与后代树；事件追踪沿位置替换者跟进到最终节点，同时保持被引用源事件链接不传递。
 
 </details>
 
@@ -166,8 +162,6 @@ kind: "package-reference"
 - **无调用方授权**——这是上下文范围内的可信基础设施；模型工具或 UI 必须限制调用方可检查的会话。
 - **无提供方协调器或回退**——服务在搜索上是抽象的，组合必须挂载具体后端；没有搜索提供方注册表或回退实现。
 - **精确读取回放整个日志**——`readSession`、`readSurface`、`filterEvents` 与事件追踪会加载并校验完整逻辑日志，因此非常大的历史每次调用都要付出完整检查；`listSessions` 保持轻量。
-- **窗口读取是已校验切片，而非精确观察**——`readWindow` 返回有界读取的行，检查点基线要么完整要么缺席，且不做完整日志回放；follow 打开方可以在没有精确切点的情况下服务这些行，附加的基线可能落后于窗口 cursor，两者都不替代 `readSession` 校验或 `observeSession` 的精确切点。
-- **元数据读取是检查点提示，而非精确值**——`observeSessionMetadata` 从不重新折叠存储日志；被丢弃的检查点行、未请求的键或生命周期不匹配都会让值缺席，因此消费方必须按键回退。
 - **字面文本扫描，而非全文搜索**——`text` 过滤器用正则表达式扫描提取出的文档且不提供排名；带排名的搜索需要挂载后端。
 
 <a id="dev-note"></a>

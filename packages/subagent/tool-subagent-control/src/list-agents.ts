@@ -70,6 +70,7 @@ function matchesFilter(
 export function registerListAgents(ctx: Context): ToolDefinition {
   const definition = defineTool({
     name: 'list_agents',
+    host: 'independent',
     description:
       'List your entire subagent tree: the root agent and reachable continuable descendants, including yourself. '
       + 'Shared capacity reports running/limit; do not spawn more agents when capacity is limited. '

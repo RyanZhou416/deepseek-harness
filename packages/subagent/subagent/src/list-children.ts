@@ -1,10 +1,11 @@
 /**
  * Direct-child and recursive descendant discovery from parent-owned catalogs.
- * Each catalog read releases its Session observation before the next branch.
+ * Listing treats the stored catalog, including an empty one, as the parent's complete membership.
  * @module @deepseek-ai/dsh-subagent
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import type { ProjectionSnapshot } from '@deepseek-ai/dsh-session-projection'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { SubagentListEntry } from './control-types.ts'
 import { SubagentError } from './error.ts'
@@ -69,10 +70,10 @@ export interface ResolvedContinuableDescendant {
 }
 
 /**
- * Read one parent's durable catalog through a live-preferred Session observation.
- * @param ctx - context carrying the Session query service.
+ * Read the parent's live or cached catalog, observing the Session on a miss.
+ * @param ctx - context carrying the Session store, projections, and optional persistence and query services.
  * @param parentSessionId - parent whose direct children are requested.
- * @param signal - cancellation forwarded to the Session observation.
+ * @param signal - cancellation for stored reads and the Session observation.
  * @param options - optional cache-first hint for cold Sessions.
  * @returns direct-child rows in parent catalog event order.
  * @throws {@link SubagentError} when query or catalog projection is unavailable.
@@ -83,22 +84,21 @@ export async function listChildren(
   signal?: AbortSignal,
   options?: ListChildrenOptions,
 ): Promise<SubagentCatalogEntry[]> {
+  const readOptions = signal === undefined ? {} : { signal }
+  // A cold parent's durable catalog answers without folding its log; the exact
+  // observation below remains the fallback when that checkpoint is absent.
+  if (options?.allowCached === true && ctx.get('sessions')?.get(parentSessionId) === undefined) {
+    const projected = await catalogProjection(ctx, parentSessionId, readOptions).catch(() => undefined)
+    if (!signal?.aborted && projected?.values.subagentCatalog !== undefined && !('error' in projected)) {
+      return projected.values.subagentCatalog
+    }
+  }
   const query = ctx.get('sessionQuery')
   if (query === undefined) {
     throw new SubagentError(
       'listing subagents requires the sessionQuery service (load @deepseek-ai/dsh-session-query)',
       'SUBAGENT_CONTROL_QUERY_UNAVAILABLE',
     )
-  }
-  if (options?.allowCached === true
-    && ctx.get('sessions')?.get(parentSessionId) === undefined
-    && typeof query.observeSessionMetadata === 'function') {
-    const metadata = await query.observeSessionMetadata(parentSessionId, {
-      projectionKeys: ['subagentCatalog'],
-      ...signal === undefined ? {} : { signal },
-    })
-    const cached = metadata.projections?.values.subagentCatalog
-    if (cached !== undefined) return cached
   }
   using parent = await query.observeSession(parentSessionId, {
     projectionKeys: ['subagentCatalog'],
@@ -112,6 +112,17 @@ export async function listChildren(
     )
   }
   return entries
+}
+
+/** Read only the catalog key. A Session attached during the header lookup takes precedence. */
+async function catalogProjection(ctx: Context, id: SessionId, options: { signal?: AbortSignal }): Promise<ProjectionSnapshot | undefined> {
+  const sessions = ctx.get('sessions')
+  let live = sessions?.get(id)
+  const stored = live === undefined ? await ctx.get('sessionPersistence')?.stat(id, options) : undefined
+  live ??= sessions?.get(id)
+  if (live !== undefined) return ctx.sessionProjections.getProjections(live, ['subagentCatalog'])
+  if (stored?.header.id === id) return ctx.sessionProjections.getProjectionsFromCache(stored.header, ['subagentCatalog'])
+  return undefined
 }
 
 /**
@@ -149,7 +160,7 @@ export async function listDescendantsPage(
   const sessions = ctx.get('sessions')
   if (sessions === undefined) {
     throw new SubagentError(
-      'listing subagents requires the session store (load @deepseek-ai/dsh-session)',
+      'listing subagents requires the session store (load @deepseek-ai/dsh-session-store)',
       'SUBAGENT_CONTROL_SESSION_STORE_UNAVAILABLE',
     )
   }

@@ -511,8 +511,9 @@ export class ApiSessionList {
           signal.throwIfAborted()
         }
       }
-      // Subagent children and side conversations are not sidebar rows, so they take no result slot.
-      const visible = header?.cwd !== undefined && header.origin === undefined
+      // Subagent children and side conversations are not sidebar rows, so they take no result slot; a rewind
+      // child is one.
+      const visible = header?.cwd !== undefined && header.origin !== 'subagent' && header.origin !== 'side'
       decided.set(sessionId, visible)
       return visible
     }
@@ -525,7 +526,10 @@ export class ApiSessionList {
     try {
       // The live registry computes the block for this Session: its watermark
       // shares the sequence space of the Session's baselines and frames.
-      return hintsOf('sequenced', this.ctx.sessionProjections.snapshot(session, this.listedKeys()), this.hintValues)
+      const snapshot = this.ctx.sessionProjections.getProjections(session, this.listedKeys())
+      // A unit stopped by a failed transition drops the column as its own fold did.
+      if ('error' in snapshot) throw snapshot.error
+      return hintsOf('sequenced', snapshot, this.hintValues)
     } catch (error) {
       this.ctx.logger.warn(
         `api-session.list: projection column for "${header.id}" failed; serving the row without it: ${String(error)}`,
@@ -558,7 +562,7 @@ export class ApiSessionList {
     const cache = this.ctx.get('sessionProjectionCache')
     try {
       return hintsOf('cached', cache?.cachedSnapshot(header, this.listedKeys(), this.excludedProjectionKeys)
-        ?? (this.excludedProjectionKeys.has('title') ? undefined : cache?.cachedPredecessorTitle(header)), this.hintValues)
+        ?? this.predecessorTitle(header), this.hintValues)
     } catch (error) {
       this.ctx.logger.warn(`api-session.list: projection column for "${header.id}" failed; serving the row without it: ${String(error)}`)
       return undefined
@@ -583,12 +587,27 @@ export class ApiSessionList {
         this.excludedProjectionKeys,
         { hint: true },
       )
-      return hintsOf('cached', block
-        ?? (this.excludedProjectionKeys.has('title') ? undefined : cache?.cachedPredecessorTitle(header)), this.hintValues)
+      return hintsOf('cached', block ?? this.predecessorTitle(header), this.hintValues)
     } catch (error) {
       this.ctx.logger.warn(`api-session.list: projection column for "${header.id}" failed; serving the row without it: ${String(error)}`)
       return undefined
     }
+  }
+
+  /**
+   * The title a cold row still lends from a record written under an earlier
+   * Session format, through the projection registry's header-only cache read.
+   * A deployment that removed `title` from its list hints re-introduces nothing.
+   * @param header - the cold row's stored header.
+   * @returns the title-only cached hints, or `undefined` without a usable record.
+   */
+  private predecessorTitle(header: SessionHeader): ProjectionSnapshot | undefined {
+    if (this.excludedProjectionKeys.has('title')) return undefined
+    return this.ctx.sessionProjections.getProjectionsFromCache(
+      header,
+      ['title'],
+      { acceptLowerFormatVersion: true },
+    )
   }
 
   /**

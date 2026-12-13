@@ -13,7 +13,7 @@
 import { z } from 'zod'
 import { consumeLosslessJsonTree, isJsonValue } from '@deepseek-ai/dsh-util-values'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import { SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
+import { SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { SessionId, SessionSeqCursor } from '@deepseek-ai/dsh-session'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 
@@ -23,11 +23,9 @@ const checkpointSeq = z.number().int().gte(-1).transform((value): SessionSeqCurs
 /**
  * One persisted checkpoint row (the RFC's `(sessionId, key, ver, seq, val)`
  * minus the two record keys). `val` is the unit's internal state — plain
- * JSON by the unit contract. Validation uses the same lossless JSON rules as
- * writes and preserves every state key without cloning. A row is never wrong,
- * only possibly stale: `seq` says exactly how stale, and a `ver` mismatch
- * against the live unit's `stateVersion`
- * discards it at read time (never a migration).
+ * JSON by the unit contract. A row is never wrong, only possibly stale: `seq`
+ * says exactly how stale, and a `ver` mismatch against the live unit's
+ * `stateVersion` discards it at read time (never a migration).
  */
 export const checkpointRow = z.object({
   ver: z.number().int().nonnegative(),
@@ -112,9 +110,10 @@ export const checkpointRecord: z.ZodType<CheckpointRecord> = z.unknown().transfo
  * The per-row `ver` guard and the identity match still discard anything the
  * current fold semantics cannot vouch for.
  *
- * A lifecycle-matching predecessor may still expose its version-compatible
- * title through the cache service's listing-only hint; this never relaxes the
- * format requirement for hydration or another fold shortcut.
+ * A lifecycle-matching predecessor is still served by `checkpointRowsForHeader`
+ * with `acceptLowerFormatVersion: true`, whose rows the `sessionData` State Map
+ * decodes per key once they pass the version and schema checks; this never
+ * relaxes the format requirement for a read open's seeding or another fold shortcut.
  *
  * `invalidRecords: 'backup-and-skip'`: a stored record that fails the schema
  * anyway is disposable derived data, so it must never cost the boot — the

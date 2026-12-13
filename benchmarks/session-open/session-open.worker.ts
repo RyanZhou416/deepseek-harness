@@ -9,12 +9,9 @@ import { Context } from '@deepseek-ai/cordis'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { agentPresetProjectionDefinition } from '@deepseek-ai/dsh-agent-preset-registry'
-import SessionStore, {
-  interruptedTurnClosers,
-  type SessionId,
-  SessionLogOffset,
-  SessionPreparation,
-} from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionStore, { Session, SessionPreparation } from '@deepseek-ai/dsh-session-store'
 import AgentRegistry, { type AgentHandle } from '@deepseek-ai/dsh-agent'
 import type { SessionHeader } from '@deepseek-ai/dsh-session'
 import type { SessionWindow } from '@deepseek-ai/dsh-session-persistence'
@@ -22,6 +19,7 @@ import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-j
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SessionProjectionCache from '@deepseek-ai/dsh-session-projection-cache'
 import SessionQueryEngine from '@deepseek-ai/dsh-session-query'
+import type { SessionData } from '@deepseek-ai/dsh-session-data'
 import type {
   SessionEventSearchPage,
   SessionEventSearchRequest,
@@ -270,7 +268,6 @@ export interface SessionOpenWorkerReport {
   readonly totalMs: number
   readonly phases?: {
     readonly openMs: number
-    readonly readMs: number
     readonly sessionRestoreMs: number
     readonly projectionMs: number
   }
@@ -401,6 +398,7 @@ async function installProjectionSet(ctx: Context): Promise<void> {
 /** Owns one initialized Host and the live endpoint retained through its final GC sample. */
 class SessionBenchmarkHost {
   private preparation: SessionPreparation | undefined
+  private data: SessionData | undefined
   private agentHandle: AgentHandle | undefined
   private historyAbort: AbortController | undefined
   private historyIterator: AsyncIterator<unknown> | undefined
@@ -431,6 +429,7 @@ class SessionBenchmarkHost {
     const cachedFollow = scenario === 'window-first-follow-cached'
     if (agentScenario) await mountAgentLoopTestDependencies(ctx)
     else {
+      await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(AgentRegistry)
       await ctx.plugin(SessionStore)
@@ -515,6 +514,7 @@ class SessionBenchmarkHost {
     this.exactObservation?.[Symbol.dispose]()
     this.exactObservation = undefined
     await this.agentHandle?.dispose()
+    await this.data?.close()
     this.preparation?.[Symbol.dispose]()
     this.retained = undefined
     this.openingSpy?.[Symbol.dispose]()
@@ -640,35 +640,21 @@ class SessionBenchmarkHost {
     readonly phases: NonNullable<SessionOpenWorkerReport['phases']>
   }> {
     let phaseStarted = performance.now()
-    const handle = await this.ctx.sessionPersistence.open(brandString<SessionId>(SYNTHETIC_SESSION_ID), 'read')
+    const data = await this.ctx.sessionData.open(brandString<SessionId>(SYNTHETIC_SESSION_ID), { mode: 'write' })
+    this.data = data
     const openMs = performance.now() - phaseStarted
+    const seed = data.snapshotEvents()
     phaseStarted = performance.now()
-    const read = await handle.read()
-    await handle.close()
-    const readMs = performance.now() - phaseStarted
-    phaseStarted = performance.now()
-    const repaired = [...read.events, ...interruptedTurnClosers(read.events)]
-    const seed = repaired
-    const preparation = SessionPreparation.create(this.ctx.sessions.prepare(brandString<SessionId>(SYNTHETIC_SESSION_ID), {
-      seed,
-      meta: structuredClone(handle.header),
-      inheritedEventCount: handle.inheritedEventCount,
-      eventState: read.eventState,
-    }))
+    const preparation = SessionPreparation.create(Session.fromData(data, { mode: 'restore' }))
     this.preparation = preparation
     const sessionRestoreMs = performance.now() - phaseStarted
     phaseStarted = performance.now()
-    const projection = this.ctx.sessionProjections.hydrate(
-      preparation.session,
-      {},
-      seed,
-      SessionLogOffset(0),
-    )
+    const projection = this.ctx.sessionProjections.getProjections(preparation.session)
     const projectionMs = performance.now() - phaseStarted
     this.retained = { preparation, projection, seed }
     return {
       events: preparation.session.seq,
-      phases: { openMs, readMs, sessionRestoreMs, projectionMs },
+      phases: { openMs, sessionRestoreMs, projectionMs },
     }
   }
 
@@ -831,3 +817,4 @@ try {
   await host.dispose()
 }
 process.stdout.write(`${JSON.stringify(report)}\n`)
+

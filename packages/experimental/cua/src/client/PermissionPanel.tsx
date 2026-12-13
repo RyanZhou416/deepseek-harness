@@ -1,12 +1,13 @@
-/** Native permission status and revocable application consent on the existing plugin page. */
-import { useEffect, type ReactNode } from 'react'
-import { Button, IconLayersOutlineRegular, IconSettingsOutlineRegular, IconWarningOutlineRegular, Modal, Toast } from '@deepseek-ai/dsh-client-ui-primitives/client'
+/** Native permission status, runtime preferences, and revocable application consent on the existing plugin page. */
+import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { Button, IconLayersOutlineRegular, IconSettingsOutlineRegular, IconWarningOutlineRegular, Modal, Switch, Toast } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
+import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { CuaApplicationGrant, CuaSystemPermissionState } from '../access-types.ts'
-import type { PermissionFace } from './controller.ts'
-import type { NS } from './locales.ts'
+import type { PermissionFace, PermissionView } from './controller.ts'
+import type { CuaPermissionLocaleKey, NS } from './locales.ts'
 import css from './PermissionPanel.module.css'
 
 /** Renderer-bound permission observation and localized controls. */
@@ -16,27 +17,164 @@ export type PermissionProps = InjectFace<PermissionFace> & PropsLocale<typeof NS
 export type PermissionSetupProps = PermissionProps
   & Pick<PropsRuntime<'plugins.bundle.activation'>, 'onDismiss' | 'onOpenDetails'>
 
-function Applications({ title, apps, icons, onAction, label, disabled }: {
+/** Fields of the ui-cua profile entry that the permission page edits. */
+export interface CuaPreferences {
+  blockSystemInput: boolean
+  blockPreview: boolean
+  blockAnimations: boolean
+}
+
+/** The permission page lets the user toggle live previews, operation animations, and system input requests. */
+export type PermissionPanelProps = PermissionProps & InjectFace<{
+  hooks: { cuaInputPreference: ConfigForm<CuaPreferences> }
+  setSystemInputBlocked: (blocked: boolean) => Promise<boolean>
+  setPreviewBlocked: (blocked: boolean) => Promise<boolean>
+  setAnimationsBlocked: (blocked: boolean) => Promise<boolean>
+}>
+
+/** One preference write: whether it is pending, and the failure a refused or failed write leaves. */
+function usePreferenceWrite(write: (blocked: boolean) => Promise<boolean>, t: PermissionProps['t']) {
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const save = useCallback(async (blocked: boolean) => {
+    setSaving(true)
+    setError(null)
+    try { if (!await write(blocked)) setError(t('inputNotSaved')) }
+    catch (error) { setError(error instanceof Error ? error.message : String(error)) }
+    finally { setSaving(false) }
+  }, [write, t])
+  return { saving, error, save }
+}
+
+/** Unsupported system input has no setting; an unanswered query keeps its place. */
+function systemInputShown(state: PermissionView): boolean {
+  return state.systemInput.value?.blocked !== null
+}
+
+/** A visual preference applies only while a loaded plugin provides it; an unanswered query keeps its place. */
+function featureShown(query: PermissionView['previewAvailable']): boolean {
+  return query.value ?? query.error === null
+}
+
+function IntroParagraph({ t }: Pick<PermissionProps, 't'>) {
+  const [before, after] = t('intro').split('{caution}')
+  return <p>{before}<strong className={css.introCaution}>{t('introCaution')}</strong>{after}</p>
+}
+
+function TogglePreference({
+  t, useCuaPermissions, useCuaInputPreference, availability, field, titleKey, bodyKey, write,
+}: PermissionPanelProps & {
+  availability: 'previewAvailable' | 'animationsAvailable'
+  field: 'blockPreview' | 'blockAnimations'
+  titleKey: CuaPermissionLocaleKey
+  bodyKey: CuaPermissionLocaleKey
+  write: (blocked: boolean) => Promise<boolean>
+}) {
+  const state = useCuaPermissions(value => value)
+  const form = useCuaInputPreference(value => value)
+  const { saving, error, save } = usePreferenceWrite(write, t)
+  const saveVisible = useCallback((visible: boolean) => { void save(!visible) }, [save])
+  const query = state[availability]
+  if (!featureShown(query)) return null
+  return <div>
+    <div className={css.permission}>
+      <div><strong>{t(titleKey)}</strong><p>{t(bodyKey)}</p></div>
+      <Switch checked={form.value?.[field] !== true} label={t(titleKey)}
+        className={query.value === null ? css.pendingHint : undefined}
+        disabled={form.status !== 'ready' || !form.writable || query.value === null || state.changing || saving}
+        onChange={saveVisible} />
+    </div>
+    {error !== null && <div className={css.notice} role="alert">
+      <span className={css.error}>{t('settingFailed', { message: error })}</span>
+    </div>}
+  </div>
+}
+
+function SystemInputSetting({ t, useCuaPermissions, useCuaInputPreference, setSystemInputBlocked, refresh }: PermissionPanelProps) {
+  const state = useCuaPermissions(value => value)
+  const { systemInput, changing } = state
+  const form = useCuaInputPreference(value => value)
+  const { saving, error, save } = usePreferenceWrite(setSystemInputBlocked, t)
+  const saveAllowed = useCallback((allowed: boolean) => { void save(!allowed) }, [save])
+  if (!systemInputShown(state)) return null
+  const failure = systemInput.error ?? error
+  return <div>
+    <div className={css.permission}>
+      <div><strong>{t('allowInputTitle')}</strong><p>{t('allowInputBody')}</p></div>
+      <Switch checked={systemInput.value?.blocked === false} label={t('allowInputTitle')}
+        className={systemInput.value === null ? css.pendingHint : undefined}
+        disabled={form.status !== 'ready' || !form.writable || !systemInput.value?.writable || changing || saving || systemInput.busy || systemInput.error !== null}
+        onChange={saveAllowed} />
+    </div>
+    {failure !== null && <div className={css.notice} role="alert">
+      <span className={css.error}>{t('settingFailed', { message: failure })}</span>
+      {systemInput.error !== null && <Button size="sm" variant="outline" onClick={refresh}>{t('retry')}</Button>}
+    </div>}
+  </div>
+}
+
+function PreferencesSection(props: PermissionPanelProps) {
+  const state = props.useCuaPermissions(value => value)
+  const visible = featureShown(state.previewAvailable) || featureShown(state.animationsAvailable) || systemInputShown(state)
+  if (!visible) return null
+  return <section className={css.panel} aria-label={props.t('preferencesTitle')}>
+    <h3>{props.t('preferencesTitle')}</h3>
+    <div className={css.card}>
+      <TogglePreference {...props} availability="previewAvailable" field="blockPreview"
+        titleKey="showPreviewTitle" bodyKey="showPreviewBody" write={props.setPreviewBlocked} />
+      <TogglePreference {...props} availability="animationsAvailable" field="blockAnimations"
+        titleKey="showAnimationsTitle" bodyKey="showAnimationsBody" write={props.setAnimationsBlocked} />
+      <SystemInputSetting {...props} />
+    </div>
+  </section>
+}
+
+function ApplicationIcon({ app, icons, iconsBusy, iconsFailed }: {
+  app: CuaApplicationGrant
+  icons: Record<string, string> | null
+  iconsBusy: boolean
+  iconsFailed: boolean
+}) {
+  const iconPath = app.iconPath ?? app.executablePath
+  const icon = iconPath === undefined ? undefined : icons?.[iconPath]
+  if (icon !== undefined) return <img src={icon} alt="" width={32} height={32} draggable={false} data-cua-app-icon="resolved" />
+  // A retained map can predate the record during a refresh, so missing artwork is unavailable only once the icon query settles.
+  if (iconPath === undefined || iconsFailed || (icons !== null && !iconsBusy)) {
+    return <span className={css.iconUnavailable} aria-hidden data-cua-app-icon="unavailable"><IconWarningOutlineRegular size={22} /></span>
+  }
+  return <span className={css.iconPlaceholder} aria-hidden data-cua-app-icon="placeholder"><IconLayersOutlineRegular size={24} /></span>
+}
+
+/** One application's revocation button, bound to that application. */
+function AppAction({ app, disabled, label, onAction }: {
+  readonly app: CuaApplicationGrant
+  readonly disabled: boolean
+  readonly label: string
+  readonly onAction: PermissionProps['revoke']
+}) {
+  const act = useCallback((): void => { onAction(app.id) }, [app.id, onAction])
+  return <Button size="sm" variant="outline" disabled={disabled} onClick={act}>{label}</Button>
+}
+
+function Applications({ title, apps, icons, iconsBusy, iconsFailed, onAction, label, disabled }: {
   title: string
   apps: readonly CuaApplicationGrant[]
   icons: Record<string, string> | null
+  iconsBusy: boolean
+  iconsFailed: boolean
   disabled: boolean
   label: string
   onAction: PermissionProps['revoke']
 }) {
   return <section className={css.group}>
     <h4>{title}</h4>
-    <ul className={css.apps}>{apps.map((app) => {
-      const iconPath = app.iconPath ?? app.executablePath
-      const icon = iconPath === undefined ? undefined : icons?.[iconPath]
-      return <li key={app.id}>
-        <div className={css.application} title={app.executablePath}>
-          {icon !== undefined ? <img src={icon} alt="" width={32} height={32} draggable={false} />
-            : <span className={css.iconPlaceholder} aria-hidden><IconLayersOutlineRegular size={24} /></span>}
-          <strong>{app.name}</strong>
-        </div>
-        <Button size="sm" variant="outline" disabled={disabled} onClick={() => { onAction(app.id) }}>{label}</Button>
-      </li>})}</ul>
+    <ul className={css.apps}>{apps.map(app => <li key={app.id}>
+      <div className={css.application} title={app.executablePath}>
+        <ApplicationIcon app={app} icons={icons} iconsBusy={iconsBusy} iconsFailed={iconsFailed} />
+        <strong>{app.name}</strong>
+      </div>
+      <AppAction app={app} disabled={disabled} label={label} onAction={onAction} />
+    </li>)}</ul>
   </section>
 }
 
@@ -64,10 +202,12 @@ function PermissionAction({ permission, granted, busy, request, openSettings, t 
   granted: boolean | null
   busy: boolean
 }) {
+  const requestPermission = useCallback(() => { request(permission) }, [permission, request])
+  const openPermissionSettings = useCallback(() => { openSettings(permission) }, [openSettings, permission])
   if (granted === false) return <Button size="sm" variant="primary" className={css.permissionAction} disabled={busy}
-    onClick={() => { request(permission) }}>{t('request')}</Button>
+    onClick={requestPermission}>{t('request')}</Button>
   return <Button size="sm" variant="outline" className={css.permissionAction} disabled={busy}
-    title={t('settings')} onClick={() => { openSettings(permission) }}>
+    title={t('settings')} onClick={openPermissionSettings}>
     {t(granted === true ? 'granted' : 'unknown')}<IconSettingsOutlineRegular size={14} aria-hidden="true" />
   </Button>
 }
@@ -123,7 +263,7 @@ function WindowsGuidance({ system, error, busy, refresh, t }: Pick<PermissionPro
       {system.sessionLocked === false && !system.captureAvailable && <NoticeBox tone="warn" role="note"
         title={t('windowsCaptureUnavailableTitle')} body={t('windowsCaptureUnavailableNotice')} />}
     </>}
-    <NoticeBox tone="warn" role="note" title={t('previewNoticeTitle')} body={t('previewNotice')} />
+    <IntroParagraph t={t} />
     <p>{t('windowsInstructions')}</p>
     {error === null && system !== null && !system.elevated && <p>{t('standardPrivileges')}</p>}
     <p>{t('ptcRecommendation')}</p>
@@ -140,7 +280,7 @@ function systemReady(system: CuaSystemPermissionState): boolean {
 }
 
 /** @param props Host observation and explicit user actions. @returns Permission controls without automatic system prompts. */
-export function PermissionPanel(props: PermissionProps) {
+export function PermissionPanel(props: PermissionPanelProps) {
   const { t, refresh } = props
   const state = props.useCuaPermissions(value => value)
   const observed = state.system.value
@@ -164,12 +304,13 @@ export function PermissionPanel(props: PermissionProps) {
     return () => { window.removeEventListener('focus', refresh) }
   }, [refresh])
   return <div className={css.panels} data-cua-settings aria-busy={transitioning || state.busy || loading}>
-    {windows ? <WindowsGuidance system={win} error={state.system.error} busy={busy} refresh={refresh} t={t} />
-      : <section className={css.panel} aria-label={t('title')}>
-        <div className={`${css.guidance} ${css.panelGuidance}`} data-cua-guidance>
-          <NoticeBox tone="warn" role="note" title={t('previewNoticeTitle')} body={t('previewNotice')} />
-          <p>{t('ptcRecommendation')}</p>
-        </div>
+    {windows && <WindowsGuidance system={win} error={state.system.error} busy={busy} refresh={refresh} t={t} />}
+    {!windows && <>
+      <div className={css.guidance} data-cua-guidance>
+        <IntroParagraph t={t} />
+        <p>{t('ptcRecommendation')}</p>
+      </div>
+      <section className={css.panel} aria-label={t('title')}>
         <h3>{t('title')}</h3>
         {state.system.error !== null && !platformPending && <NoticeBox tone="danger" role="alert"
           title={providerError === null
@@ -196,7 +337,9 @@ export function PermissionPanel(props: PermissionProps) {
                 busy={busy} request={props.request} openSettings={props.openSettings} t={t} />
             </div>)}
         </div>
-      </section>}
+      </section>
+    </>}
+    <PreferencesSection {...props} />
     <section className={css.panel} aria-label={t('applicationsTitle')}>
       <h3>{t('applicationsTitle')}</h3>
       <div className={css.card}>
@@ -207,8 +350,10 @@ export function PermissionPanel(props: PermissionProps) {
         {apps === null ? <p className={css.emptyState}><span className={css.appsPlaceholder} aria-hidden>{t('noApps')}</span></p> : <>
           {apps.allowedApps.length === 0 && apps.blockedApps.length === 0 && <p className={css.emptyState}>{t('noApps')}</p>}
           {apps.allowedApps.length > 0 && <Applications title={t('allowedApps')} apps={apps.allowedApps} icons={state.icons.value}
+            iconsBusy={state.icons.busy} iconsFailed={state.icons.error !== null}
             onAction={props.revoke} label={t('revoke')} disabled={appsBusy || !apps.persistentAvailable} />}
           {apps.blockedApps.length > 0 && <Applications title={t('blockedApps')} apps={apps.blockedApps} icons={state.icons.value}
+            iconsBusy={state.icons.busy} iconsFailed={state.icons.error !== null}
             onAction={props.retryApproval} label={t('retryApproval')} disabled={appsBusy} />}
         </>}
       </div>

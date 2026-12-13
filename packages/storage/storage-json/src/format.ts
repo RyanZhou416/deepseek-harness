@@ -1,11 +1,10 @@
 /**
- * On-disk JSON unit format: the file is always the current net state, kept
- * human-readable (pretty-printed, stable key order from insertion) — that
- * legibility is this backend's reason to exist. `single`-layout units are
- * one document with a unit header; `per-record`-layout units are a directory
- * with one version-stamped document per record (`<table>/<key>.json`) plus a
- * `global.json` for the global slot, so a write rewrites one record instead
- * of the whole unit.
+ * On-disk JSON unit format: the file is always the current net state as
+ * readable JSON with stable key order from insertion. `single`-layout units
+ * are one pretty-printed document with a unit header; `per-record`-layout
+ * units are a directory with one compact, version-stamped document per record
+ * (`<table>/<key>.json`) plus a `global.json` for the global slot, so a write
+ * rewrites one record instead of the whole unit.
  * @module @deepseek-ai/dsh-storage-json/src/format
  */
 

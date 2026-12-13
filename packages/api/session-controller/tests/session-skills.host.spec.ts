@@ -5,9 +5,10 @@ import { performance } from 'node:perf_hooks'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import { provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createLiveSession, MemorySessionDataService, provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import SessionStore, { SESSION_FORMAT_VERSION, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { SessionQueryEngine, SessionQueryError } from '@deepseek-ai/dsh-session-query'
@@ -69,6 +70,7 @@ function scriptedQuery(read: () => Promise<SessionMetadataObservation>) {
 async function context(): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(AgentRegistry)
   provideWorkingDirectoryFixture(ctx, '/catalog/default')
@@ -190,7 +192,7 @@ describe('SessionSkillCatalog', () => {
     const ctx = await context()
     try {
       const sessionId = SessionId('live-skills')
-      const session = ctx.sessions.create(sessionId, { meta: { cwd: '/live/project' } })
+      const session = await createLiveSession(ctx, { id: sessionId, meta: { cwd: '/live/project' } })
       const agent = { id: sessionId, session, status: 'idle', ctx } as Agent
       await ctx.agents.register(agent)
       const ensureDirectory = vi.spyOn(ctx.workingDirectory, 'ensure').mockResolvedValue('/live/current')

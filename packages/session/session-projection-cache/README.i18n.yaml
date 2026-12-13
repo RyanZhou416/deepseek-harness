@@ -21,35 +21,32 @@
   en: 96aa72949587ad79
   zh: 8e8727d59d3768c1
 /deepseek-ai-dsh-session-projection-cache/use-this-package/minimal-configuration:
-  en: 085823f711587d2e
-  zh: 300fd3f277eca296
+  en: fb14a510f27fe2c5
+  zh: 7e4fe46b2ff13fd5
 /deepseek-ai-dsh-session-projection-cache/use-this-package/how-checkpoints-are-written:
   en: bae62224d0008bc0
   zh: 0daf92dab3314913
-/deepseek-ai-dsh-session-projection-cache/use-this-package/bounding-retained-bytes:
-  en: 730177b71e6cd5d5
-  zh: 7b6c7219d55547c0
 /deepseek-ai-dsh-session-projection-cache/use-this-package/reading-cached-values:
-  en: 89019ed0e36d71f3
-  zh: 86b564dc20929463
+  en: abfd0d7582dff3a9
+  zh: 63fdeb63d2736330
 /deepseek-ai-dsh-session-projection-cache/use-this-package/what-the-cache-guarantees:
-  en: 3fa6b41a2a9e591a
-  zh: 252cb843fec2ee7a
+  en: 4a8ca218e7e48f41
+  zh: ec7524f803225f71
 /deepseek-ai-dsh-session-projection-cache/understand-the-implementation:
   en: d3845f1edb97db3e
   zh: 26d4e54a4f6c2b7b
 /deepseek-ai-dsh-session-projection-cache/understand-the-implementation/design-concept:
-  en: fbc54d6055d5772a
-  zh: ebfa186b3702635f
+  en: 2dce64f7a52f6c18
+  zh: d175ca970e35fcc7
 /deepseek-ai-dsh-session-projection-cache/understand-the-implementation/read-and-write-ownership:
-  en: 9352c112f909dd77
-  zh: 4393d0642aece991
+  en: 8be14e573e0b3acf
+  zh: be96a2859be64e95
 /deepseek-ai-dsh-session-projection-cache/understand-the-implementation/source-map:
   en: 1087255b9f80e381
   zh: 08ee0c5c0e04498d
 /deepseek-ai-dsh-session-projection-cache/further-exploration:
-  en: 63e7495d8853b368
-  zh: 754db26cb2b0bfba
+  en: 68ef000cd49187f2
+  zh: f61854b015449077
 /deepseek-ai-dsh-session-projection-cache/model-experience:
   en: 25c9652e94565a76
   zh: efd5ca7105d8a561
@@ -57,8 +54,8 @@
   en: d483aa4968fa1955
   zh: 90f8c38f978123d2
 /deepseek-ai-dsh-session-projection-cache/known-limitations-and-deferred-work:
-  en: 01706f66a259d166
-  zh: c896b94d00dc2f66
+  en: 1c4efba49a67f7b9
+  zh: 494f1a6fa4207c3a
 /deepseek-ai-dsh-session-projection-cache/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: 3bb0c20c93f16f98

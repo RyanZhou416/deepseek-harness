@@ -324,14 +324,14 @@ describe('connection client apply', () => {
     { label: 'localhost', hostname: 'localhost', ownsHost: false },
     { label: 'IPv6 loopback', hostname: '[::1]', ownsHost: false },
     { label: 'an owned Host carrier', hostname: '192.0.2.20', ownsHost: true },
-  ])('keeps $label connected while the browser reports offline', async ({ hostname, ownsHost }) => {
+  ])('keeps $label connected while the browser reports offline when recovery does not follow the browser network', async ({ hostname, ownsHost }) => {
     vi.useFakeTimers()
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const browser = new BrowserNetworkProbe(false)
     vi.stubGlobal('window', browser)
     ;(globalThis as Win).location = { hostname }
     if (ownsHost) (globalThis as Win).__DSH_TRANSPORT__ = { ownsHost: true }
-    const handle = await mount()
+    const handle = await mount({ followBrowserNetwork: false })
     let calls = 0
     const source = readyUntilAborted(() => { calls++ })
     handle.registerGenerationSource(source)
@@ -367,14 +367,14 @@ describe('connection client apply', () => {
     }
   })
 
-  it('retries a failed loopback source while the browser reports offline', async () => {
+  it('retries a failed loopback source while the browser reports offline when recovery does not follow the browser network', async () => {
     vi.useFakeTimers()
     const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0)
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const browser = new BrowserNetworkProbe(false)
     vi.stubGlobal('window', browser)
     ;(globalThis as Win).location = { hostname: '127.0.0.1' }
-    const handle = await mount()
+    const handle = await mount({ followBrowserNetwork: false })
     let calls = 0
     const source: ConnectionGenerationSource = (signal, ready) => {
       calls++

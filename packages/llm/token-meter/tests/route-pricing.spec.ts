@@ -8,10 +8,12 @@ import type { GenerateOptions, LlmImageRequestPricing, Message, StreamChunk, Tok
 import type { AttachmentId } from '@deepseek-ai/dsh-attachment/types'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
-import { Session, type SessionId, SessionLogOffset, canonicalHeader } from '@deepseek-ai/dsh-session'
+import { type SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import { Session, canonicalHeader } from '@deepseek-ai/dsh-session-store'
 import type { EpochHeader } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
+import { MemorySessionDataService, createUnpublishedSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { estimateContent, estimateMessage } from '../src/estimate.ts'
 
 /** Adapter double declaring fixed per-occurrence image prices for one route. */
@@ -78,6 +80,7 @@ interface Harness {
 async function harness(pricing: (model: string) => LlmImageRequestPricing | undefined): Promise<Harness> {
   const ctx = new Context()
   onTestFinished(async () => { await ctx.fiber.dispose() })
+  await ctx.plugin(MemorySessionDataService)
   new SessionProjectionRegistry(ctx)
   ctx.provide('attachments', {
     fileHostPath: (ref: FileAttachmentRef) => `/host/${ref.name}`,
@@ -89,7 +92,11 @@ async function harness(pricing: (model: string) => LlmImageRequestPricing | unde
   llm.registerAdapter(['mock'], new PricingAdapter(pricing))
   await ctx.plugin(TokenMeter)
   const meter = ctx.tokenMeter
-  return { ctx, meter, session: Session.create(brandString<SessionId>('route-priced'), undefined, undefined, undefined, [imageOffloadProjection]) }
+  return {
+    ctx,
+    meter,
+    session: await createUnpublishedSession(ctx, { id: brandString<SessionId>('route-priced'), projections: [imageOffloadProjection] }),
+  }
 }
 
 /** Route price of one image-bearing message under the fixed pricing double. */
@@ -151,7 +158,7 @@ describe('request projection pricing', () => {
     expect(measurement.baseline.kind).toBe('estimated')
     expect(measurement.surfaceTokens).toBe(expectedNode)
     expect(measurement.totalTokens).toBe(expectedNode)
-    const breakdown = ctx.sessionProjections.snapshot(session).values.contextBreakdown
+    const breakdown = ctx.sessionProjections.getProjections(session).values.contextBreakdown
     expect(breakdown).toEqual({ systemTokens: 0, toolsTokens: 0, messageTokens: estimateMessage(message) })
     expect(breakdown?.messageTokens).not.toBe(measurement.surfaceTokens)
   })
@@ -231,9 +238,13 @@ describe('request projection pricing', () => {
     expect(after.totalTokens).toBeLessThan(before.totalTokens)
     expect(after.nodes.map(node => node.seq)).toEqual(before.nodes.map(node => node.seq))
     expect(after.nodes.map(node => node.heuristicTokens)).toEqual(before.nodes.map(node => node.heuristicTokens))
-    const breakdown = ctx.sessionProjections.snapshot(session).values.contextBreakdown
+    const breakdown = ctx.sessionProjections.getProjections(session).values.contextBreakdown
     expect(breakdown?.messageTokens).toBe(after.nodes.reduce((total, node) => total + node.heuristicTokens, 0))
-    const restored = Session.create(brandString<SessionId>('offloaded-restored'), session.snapshotEvents(), undefined, undefined, [imageOffloadProjection])
+    const restored = await createUnpublishedSession(ctx, {
+      id: brandString<SessionId>('offloaded-restored'),
+      seed: session.snapshotEvents(),
+      projections: [imageOffloadProjection],
+    })
     expect(meter.measure(restored).surfaceTokens).toBe(after.surfaceTokens)
   })
 
@@ -312,11 +323,24 @@ describe('checkpointed prices', () => {
     })
   }
 
-  /** Restore `source` from its events with the checkpoint taken at `cut`, and measure it cold. */
-  function restoredMeasure(ctx: Context, source: Session, rows: ReturnType<Context['sessionProjections']['checkpoint']>, cut: number) {
+  /**
+   * Restore `source` from its events with the checkpoint rows it reported, and measure it cold.
+   * The provider seeds the registered state cells from those rows; the price cache is a registry
+   * checkpoint extension, so only `hydrate` installs it.
+   */
+  function restoredMeasure(ctx: Context, source: Session, rows: ReturnType<Context['sessionProjections']['checkpoint']>) {
     const events = source.snapshotEvents()
-    const restored = Session.fromRestore(source.id, events, source.header, SessionLogOffset(0), 'shared-frozen', [imageOffloadProjection])
-    ctx.sessionProjections.hydrate(restored, JSON.parse(JSON.stringify(rows)), events.slice(cut), SessionLogOffset(cut))
+    const provider = ctx.get('sessionData')
+    if (!(provider instanceof MemorySessionDataService)) throw new Error('harness() mounts the Memory provider')
+    const checkpoint = JSON.parse(JSON.stringify(rows)) as ReturnType<Context['sessionProjections']['checkpoint']>
+    const data = provider.replayDecodedLog({
+      header: source.header,
+      events,
+      inheritedEventCount: SessionLogOffset(0),
+      eventState: 'shared-frozen',
+    }, { checkpoint })
+    const restored = Session.fromData(data, { mode: 'restore', projections: [imageOffloadProjection] })
+    ctx.sessionProjections.hydrate(restored, checkpoint)
     const read = vi.spyOn(restored, 'eventAt')
     const measured = ctx.tokenMeter.measure(restored)
     return { measured, reads: read.mock.calls.map(([seq]) => seq) }
@@ -342,7 +366,7 @@ describe('checkpointed prices', () => {
     session.append('request/header', { header: header('text-only'), reason: 'change' })
     compact(session, 'after-cut')
     const expected = meter.measure(session)
-    const { measured, reads } = restoredMeasure(ctx, session, rows, cut)
+    const { measured, reads } = restoredMeasure(ctx, session, rows)
     expect(measured).toEqual({ ...expected, logRevision: expected.logRevision + 1 })
     expect(reads.every(seq => seq >= cut - 8)).toBe(true)
   })
@@ -370,7 +394,7 @@ describe('checkpointed prices', () => {
     type Rows = Record<string, { ver: number; seq: number; val: unknown }>
     const rows = JSON.parse(JSON.stringify(ctx.sessionProjections.checkpoint(session))) as Rows
     corrupt(rows)
-    const { measured, reads } = restoredMeasure(ctx, session, rows as never, session.seq)
+    const { measured, reads } = restoredMeasure(ctx, session, rows as never)
     expect(measured).toEqual({ ...expected, logRevision: expected.logRevision + 1 })
     expect(reads).toContain(0)
   })
