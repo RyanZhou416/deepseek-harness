@@ -1,12 +1,12 @@
 /**
- * dsh-context v0.87.2-dsh023a3.1
+ * dsh-context v0.87.2-dsh030rc1.1
  * A DeepSeek Harness plugin for context insight and management, with context dashboard and context command, for understanding how the context is made of, and how it evolves.
  * @author bowenliang123
  * @license Apache-2.0
  * @homepage https://github.com/bowenliang123/dsh-context
- * @built 2026-12-05T04:33:11-05:00
- * @commit bc517afd247f (dirty working tree) on main
- * @commit-date 2026-12-05T03:05:39-05:00
+ * @built 2026-12-13T08:16:36-05:00
+ * @commit 2c66e01aedbf (dirty working tree) on integrate/upstream-dsh-v0.3.0-rc.1
+ * @commit-date 2026-12-13T07:36:26-05:00
  */
 
 import "zod";

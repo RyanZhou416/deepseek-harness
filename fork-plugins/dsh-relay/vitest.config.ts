@@ -12,6 +12,11 @@ const repository = fileURLToPath(new URL('../..', import.meta.url))
 export default defineConfig({
   resolve: {
     alias: [
+      // Host source plane, as the repository root config resolves it through
+      // tsconfig.base.json paths. Host source reads `FiberState` as a value and
+      // the built Cordis `lib/` erases that `const enum`, so a test that reaches
+      // that code needs the source enum object.
+      { find: /^@deepseek-ai\/cordis$/, replacement: fileURLToPath(new URL('../../vendor/cordis/src/index.ts', import.meta.url)) },
       { find: /^@deepseek-ai\/dsh-credentials$/, replacement: fileURLToPath(new URL('../../packages/credentials/credentials/src/index.ts', import.meta.url)) },
       { find: /^@deepseek-ai\/dsh-brand$/, replacement: fileURLToPath(new URL('../../packages/util/brand/src/index.ts', import.meta.url)) },
       { find: /^@deepseek-ai\/dsh-home-paths$/, replacement: fileURLToPath(new URL('../../packages/util/home-paths/src/index.ts', import.meta.url)) },

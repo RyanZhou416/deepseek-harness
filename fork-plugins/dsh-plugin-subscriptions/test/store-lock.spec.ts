@@ -6,11 +6,15 @@ import { join } from 'node:path'
 
 import { withStoreLock, type LockTiming } from '../src/auth/store-lock.js'
 
-// Short enough to keep the suite quick, long enough to outlast a held lock's work.
-const FAST: LockTiming = { retries: 400, minTimeoutMs: 2, maxTimeoutMs: 20, staleMs: 50 }
+// Short enough to keep the suite quick, long enough to outlast a held lock's work. The
+// staleness bound stays far above that work: a bound within scheduling noise would let a
+// waiter declare a live holder dead and take its lock away, which is what these cases
+// assert cannot happen.
+const FAST: LockTiming = { retries: 400, minTimeoutMs: 2, maxTimeoutMs: 20, staleMs: 5_000 }
 
-// The budget a caller gets when it only needs to observe the give-up path.
-const IMPATIENT: LockTiming = { retries: 2, minTimeoutMs: 1, maxTimeoutMs: 2, staleMs: 50 }
+// The budget a caller gets when it only needs to observe the give-up path. It gives up in a
+// few milliseconds, so the lease it was waiting on must stay valid well past that.
+const IMPATIENT: LockTiming = { retries: 2, minTimeoutMs: 1, maxTimeoutMs: 2, staleMs: 5_000 }
 
 // A bound a held lock can outlive inside one test, while still leaving the renewal period
 // (half the bound) room to run several times.

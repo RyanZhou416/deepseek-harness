@@ -3,9 +3,13 @@
 #
 # pnpm 11 refuses an install whose dependencies ship build scripts that the
 # project never reviewed. `tsx` reaches `esbuild`, whose install script selects
-# and verifies the platform binary the transform API loads.
+# and verifies the platform binary the transform API loads. `koffi` arrives with
+# the JSONL Session backend, and its install script selects the same native
+# binding the repository cohort already approves for Windows write-through
+# publication.
 allowBuilds:
   esbuild: true
+  koffi: true
 
 # The Harness cohort is a peer, not something this package may duplicate in its
 # own tree: an auto-installed peer would give the plugin a second copy of a

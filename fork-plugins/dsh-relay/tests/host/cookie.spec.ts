@@ -44,14 +44,14 @@ describe('DSH browser-session cookie minting', () => {
     const cookie = mintBrowserCookie(secret, authority, resolveCookieMaxAgeDays(30), Date.now())
     expect(cookie.header).toBe(`${cookie.name}=${cookie.value}`)
     expect(cookie.name).toBe('dsh-auth-' + base64url(createHash('sha256').update(authority).digest()))
-    expect(auth.isAuthenticated({ headers: { host: authority, cookie: cookie.header } }, false)).toBe(true)
+    expect(auth.authenticateBrowser({ headers: { host: authority, cookie: cookie.header } }, false)).toBeDefined()
   })
 
   it('binds the cookie to the reported authority', async () => {
     const { credentials, secret } = await seededCredentials()
     const auth = await BrowserAuth.create(new Context()[Context.root], credentials, 30)
     const cookie = mintBrowserCookie(secret, '127.0.0.1:3080', 29)
-    expect(auth.isAuthenticated({ headers: { host: '127.0.0.1:3081', cookie: cookie.header } }, false)).toBe(false)
+    expect(auth.authenticateBrowser({ headers: { host: '127.0.0.1:3081', cookie: cookie.header } }, false)).toBeUndefined()
     expect(browserCookieName('127.0.0.1:3080')).not.toBe(browserCookieName('127.0.0.1:3081'))
   })
 
@@ -76,7 +76,7 @@ describe('DSH browser-session cookie minting', () => {
     const { credentials, secret } = await seededCredentials()
     const auth = await BrowserAuth.create(new Context()[Context.root], credentials, 30)
     const tooLong = mintBrowserCookie(secret, '127.0.0.1:3080', 31)
-    expect(auth.isAuthenticated({ headers: { host: '127.0.0.1:3080', cookie: tooLong.header } }, false)).toBe(false)
+    expect(auth.authenticateBrowser({ headers: { host: '127.0.0.1:3080', cookie: tooLong.header } }, false)).toBeUndefined()
   })
 
   it('reports the credential record rather than parsing a file', async () => {

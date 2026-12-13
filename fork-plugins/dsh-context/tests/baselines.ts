@@ -1,5 +1,5 @@
-// DeepSeek Harness fork modification: the 0.2.3-alpha.2 and 0.2.3-alpha.3 host baselines.
-export type BaselineId = 'v0.2.0-rc.2' | 'v0.2.1-rc.2' | 'v0.2.2-rc.1' | 'v0.2.2-rc.3' | 'v0.2.3-alpha.2' | 'v0.2.3-alpha.3'
+// DeepSeek Harness fork modification: the 0.2.3-alpha.2, 0.2.3-alpha.3, and 0.3.0-rc.1 host baselines.
+export type BaselineId = 'v0.2.0-rc.2' | 'v0.2.1-rc.2' | 'v0.2.2-rc.1' | 'v0.2.2-rc.3' | 'v0.2.3-alpha.2' | 'v0.2.3-alpha.3' | 'v0.3.0-rc.1'
 
 export interface ClientSeam {
   imageFaceMethod: string
@@ -73,6 +73,15 @@ export interface Baseline {
   id: BaselineId
   tag: string
   version: string
+  /**
+   * Whether the bare-Context driver can boot this tag: it registers the tag's
+   * projection registry over a synthetic Session and drives raw `session/event`
+   * emissions. `0.3.0-rc.1` moved the fold into the Session data provider
+   * (`@deepseek-ai/dsh-session-data`), so the registry folds only through a real
+   * `Session` view and the synthetic log cannot drive it; that baseline covers
+   * the staged source seams and admission only.
+   */
+  boots: boolean
   cordis: string
   session: string
   foldEventTypes: readonly string[]
@@ -120,6 +129,10 @@ export interface Baseline {
     registryFile: string
     storeFile: string
     cacheFile: string
+    /** Whether the tag's registry still exposes `restore` and `hydrate` (dropped in `0.3.0-rc.1`). */
+    restoreFaces: boolean
+    /** Whether the tag's projection cache still exposes `coldSnapshot` (dropped in `0.3.0-rc.1`). */
+    coldSnapshotFace: boolean
   }
 }
 
@@ -140,6 +153,10 @@ function baseline(id: BaselineId, tag: string, session: string, line: {
   fallbackStateOfNeedle?: string
   awaitableRegister?: boolean
   uiPrimitivesRoot?: string
+  boots?: boolean
+  storeFile?: string
+  restoreFaces?: boolean
+  coldSnapshotFace?: boolean
   account?: Partial<Omit<Baseline['balance']['account'], 'bundleFile'>>
 } = {}): Baseline {
   const uiPrimitivesRoot = line.uiPrimitivesRoot ?? 'packages/client/ui-primitives/src'
@@ -147,6 +164,7 @@ function baseline(id: BaselineId, tag: string, session: string, line: {
     id,
     tag,
     version: tag.replace(/^dsh-v/, ''),
+    boots: line.boots ?? true,
     cordis: line.cordis ?? '4.0.4',
     session,
     foldEventTypes: [
@@ -297,8 +315,10 @@ function baseline(id: BaselineId, tag: string, session: string, line: {
     },
     backfillFold: {
       registryFile: 'packages/session/session-projection/src/index.ts',
-      storeFile: 'packages/core/session/src/index.ts',
+      storeFile: line.storeFile ?? 'packages/core/session/src/index.ts',
       cacheFile: 'packages/session/session-projection-cache/src/index.ts',
+      restoreFaces: line.restoreFaces ?? true,
+      coldSnapshotFace: line.coldSnapshotFace ?? true,
     },
   }
 }
@@ -345,6 +365,24 @@ export const BASELINES: readonly Baseline[] = [
     ...line022Seams,
     cordis: '4.2.0-alpha.2',
     uiPrimitivesRoot: 'packages/client/ui-primitives/src/client',
+    account: {
+      serviceFile: 'packages/account/deepseek-account/src/index.ts',
+      serviceNeedle: 'interface Context { deepseekAccount: DeepSeekAccount }',
+      providerFile: 'packages/account/deepseek-account/src/index.ts',
+      providerNeedle: 'getBalance(client: AccountClientMetadata)',
+      bundleNeedle: "'@deepseek-ai/dsh-deepseek-account'",
+    },
+  }),
+  baseline('v0.3.0-rc.1', 'dsh-v0.3.0-rc.1', '0.3.0-rc.1', {
+    ...line022Seams,
+    cordis: '4.2.0',
+    uiPrimitivesRoot: 'packages/client/ui-primitives/src/client',
+    // The registry drives projection state through the Session data provider, so the
+    // synthetic-log driver cannot boot this generation; the seams and admission still stage.
+    boots: false,
+    storeFile: 'packages/core/session-store/src/index.ts',
+    restoreFaces: false,
+    coldSnapshotFace: false,
     account: {
       serviceFile: 'packages/account/deepseek-account/src/index.ts',
       serviceNeedle: 'interface Context { deepseekAccount: DeepSeekAccount }',

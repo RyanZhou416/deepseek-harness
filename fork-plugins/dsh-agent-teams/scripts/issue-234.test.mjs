@@ -48,6 +48,12 @@ const nativeExecutorPath = (() => {
 const splitExecutors = nativeExecutorPath !== undefined
 const NativeToolExecutor = nativeExecutorPath ? await import(pathToFileURL(nativeExecutorPath).href) : undefined
 const { createScope } = await import(pathToFileURL(requireTools.resolve('@deepseek-ai/dsh-scope')).href)
+// 0.3.0-rc.1 resolves `systemPrompt` against the projection registry, which in
+// turn injects the Session data service; both must be mounted before the tool
+// registration that depends on them.
+const PersistedSessionDataService = (await import(
+  pathToFileURL(requireBase.resolve('@deepseek-ai/dsh-session-data-persisted')).href
+)).default
 
 const PROFILE = 'issue-234-team'
 const PROFILES = {
@@ -75,6 +81,8 @@ const REAL_PLAN = {
 async function mount() {
   const workspace = await mkdtemp(join(tmpdir(), 'agentteams-234-'))
   const host = new Context()
+  const data = host.plugin(PersistedSessionDataService)
+  await data.await()
   const prompt = host.plugin(SystemPrompt, { includeHarnessIdentity: false })
   await prompt.await()
   // 0.2.2+ resolves the tool service against the host's projection service; a

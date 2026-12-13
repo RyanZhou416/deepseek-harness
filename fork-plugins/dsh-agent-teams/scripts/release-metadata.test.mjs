@@ -10,8 +10,8 @@ const fixture = (version, tag) => ({
   version,
   publishConfig: { ...checkedIn.publishConfig, tag },
 })
-// A stable `latest` release must be cut from the recommended host, which is not
-// the checked-in preview baseline; move the whole development cohort there.
+// A stable `latest` release must be cut from the recommended host, so move the
+// whole development cohort there.
 const recommendCohort = (version) => {
   const candidate = fixture(version, 'latest')
   for (const name of Object.keys(candidate.devDependencies)) {
@@ -28,12 +28,29 @@ const recommendCohort = (version) => {
   return { candidate, workspace }
 }
 
+// Move the whole development cohort to another declared host.
+const previewCohort = (version, host) => {
+  const candidate = fixture(version, 'latest')
+  for (const name of Object.keys(candidate.devDependencies)) {
+    if (name === '@deepseek-ai/dsh' || name.startsWith('@deepseek-ai/dsh-')) candidate.devDependencies[name] = host
+  }
+  const workspace = structuredClone(workspacePolicy)
+  for (const name of Object.keys(workspace.overrides)) {
+    if (name === '@deepseek-ai/dsh' || name.startsWith('@deepseek-ai/dsh-')) workspace.overrides[name] = host
+  }
+  return { candidate, workspace }
+}
+
 test('stable latest requires the exact recommended host cohort', () => {
   const recommended = recommendCohort('0.1.16')
   assert.deepEqual(releaseMetadata(recommended.candidate, policy, recommended.workspace), {
     value: '0.1.16', dist_tag: 'latest', prerelease: false,
   })
-  assert.throws(() => releaseMetadata(fixture('0.1.16', 'latest')), /recommended host/)
+  // The checked-in cohort is the recommended host, so the negative case is a
+  // declared preview target instead.
+  const preview = previewCohort('0.1.16', '0.2.3-alpha.3')
+  assert.notEqual(policy.recommendedHost, '0.2.3-alpha.3')
+  assert.throws(() => releaseMetadata(preview.candidate, policy, preview.workspace), /recommended host/)
   const alphaOnly = fixture('0.1.16', 'latest')
   for (const name of Object.keys(alphaOnly.devDependencies)) {
     if (name === '@deepseek-ai/dsh' || name.startsWith('@deepseek-ai/dsh-')) alphaOnly.devDependencies[name] = '0.1.2-alpha.2'
@@ -63,7 +80,7 @@ for (const suffix of ['alpha', 'beta', 'rc']) {
 }
 
 test('fork compatibility releases use their explicit private channel', () => {
-  for (const channel of ['dsh012rc1', 'dsh013alpha2', 'dsh015alpha2', 'dsh015rc1', 'dsh016alpha2', 'dsh017rc1', 'dsh021rc2', 'dsh022rc1', 'dsh023a2', 'dsh023a3']) {
+  for (const channel of ['dsh012rc1', 'dsh013alpha2', 'dsh015alpha2', 'dsh015rc1', 'dsh016alpha2', 'dsh017rc1', 'dsh021rc2', 'dsh022rc1', 'dsh023a2', 'dsh023a3', 'dsh030rc1']) {
     const version = `0.1.16-${channel}.1`
     assert.deepEqual(releaseMetadata(fixture(version, channel)), {
       value: version,

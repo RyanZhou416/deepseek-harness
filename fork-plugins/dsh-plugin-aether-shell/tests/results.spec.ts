@@ -12,8 +12,9 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
@@ -38,6 +39,7 @@ import {
   RESULT_PAGE_ARG_CODE,
 } from '../src/results.ts'
 import type { AetherResultId, AetherResultPage, AetherResultsSettings } from '../src/results.ts'
+import { createAgentStub } from './helpers/agent.ts'
 import { executeToolCall } from './helpers/execute.ts'
 
 /** The retrieval id no store ever mints. */
@@ -89,23 +91,9 @@ interface Fixture {
  */
 async function liveAgent(ctx: Context, rawId: string): Promise<Agent> {
   const id = SessionId(rawId)
-  const scope = ctx.plugin(() => {})
-  const session = Session.create(id, undefined, {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 0,
-    cwd: process.cwd(),
-    isSeeded: false,
-  })
-  const agent = {
-    id,
-    options: {},
-    session,
-    status: 'idle' as const,
-    ctx: scope.ctx,
-  } as Agent
-  await ctx.agents.register(agent)
-  return agent
+  const stub = await createAgentStub(ctx, id, process.cwd())
+  await ctx.agents.register(stub.agent)
+  return stub.agent
 }
 
 let fixture: Fixture | undefined
@@ -130,6 +118,7 @@ async function mount(options: {
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
   await ctx.plugin(NativeToolRegistry)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(AgentRegistry)
   const config = resolveConfig(options.config ?? {})

@@ -32,28 +32,32 @@ describe.skipIf(staging.artifactsMissing())('compat matrix — bundle requires v
 
 describe.skipIf(reasons.length > 0)('compat matrix — real dsh sources per baseline', () => {
   beforeAll(() => {
-    staging.primeBaselines(BASELINES)
+    staging.primeBaselines(BASELINES.filter(baseline => baseline.boots))
   })
 
   describe.each(BASELINES)('$id (tag $tag, cordis $cordis)', (baseline) => {
+    // A baseline whose fold lives in the Session data provider has no synthetic-log
+    // boot: its staged seams and admission run below; the boot probes are skipped.
+    const booted = test.skipIf(!baseline.boots)
     let report: staging.DriverReport
     beforeAll(async () => {
+      if (!baseline.boots) return
       report = await staging.runDriver(baseline)
     }, 60_000)
 
-    test('host: all three projection values served through the wire', () => {
+    booted('host: all three projection values served through the wire', () => {
       assert.deepEqual(report.keys, ['contextActivity', 'contextHeaders', 'contextTimeline'])
     })
 
-    test('host: checkpoint rows pass the tag\'s lossless-JSON cache-write gate', () => {
+    booted('host: checkpoint rows pass the tag\'s lossless-JSON cache-write gate', () => {
       assert.equal(report.gateOk, true)
     })
 
-    test('host: cold restore refolds to the live snapshot', () => {
+    booted('host: cold restore refolds to the live snapshot', () => {
       assert.equal(report.coldMatches, true)
     })
 
-    test('host: developer messages contribute to requests and survive warm restore and v24 cache rebuild', () => {
+    booted('host: developer messages contribute to requests and survive warm restore and v24 cache rebuild', () => {
       assert.equal(report.developerTokens, 35)
       assert.equal(report.developerInjectCount, 1)
       assert.equal(report.developerRestoreMatches, true)
@@ -66,12 +70,12 @@ describe.skipIf(reasons.length > 0)('compat matrix — real dsh sources per base
       assert.ok(Object.keys(admission.dropped.requirements ?? {}).length > 0, 'the refusal names its unmet requirement')
     })
 
-    test('host: hostile gateway usage keeps the served view schema-valid (issue #44)', () => {
+    booted('host: hostile gateway usage keeps the served view schema-valid (issue #44)', () => {
       assert.equal(report.hostileSnapshotOk, true)
       assert.equal(report.hostileSteps, 3, 'both hostile requests re-track in the head counts')
     })
 
-    test('host: a poisoned upstream unit starves downstream units and throws the whole snapshot (dsh containment gap)', () => {
+    booted('host: a poisoned upstream unit starves downstream units and throws the whole snapshot (dsh containment gap)', () => {
       assert.ok(report.poisonedEscapedDrive >= 1)
       assert.equal(report.poisonedStarves, true)
       assert.equal(report.poisonedSnapshotThrows, true)
@@ -124,17 +128,17 @@ describe.skipIf(reasons.length > 0)('compat matrix — real dsh sources per base
     test('host: the sliced cold fold faces exist (else the backfill falls back to whole-log blocks)', async () => {
       const fold = baseline.backfillFold
       const needles = [
-        [fold.registryFile, '  restore('],
-        [fold.registryFile, '  hydrate('],
-        [fold.storeFile, '  prepare('],
-        [fold.cacheFile, '  async write('],
-        [fold.cacheFile, '  coldSnapshot('],
+        [fold.registryFile, '  restore(', fold.restoreFaces],
+        [fold.registryFile, '  hydrate(', fold.restoreFaces],
+        [fold.storeFile, '  prepare(', true],
+        [fold.cacheFile, '  async write(', true],
+        [fold.cacheFile, '  coldSnapshot(', fold.coldSnapshotFace],
       ] as const
       const hits = await Promise.all(needles.map(([file, needle]) =>
         staging.dshHasString(baseline.tag, needle, file),
       ))
-      for (const [index, [file, needle]] of needles.entries()) {
-        assert.equal(hits[index], true, `sliced-fold seam: ${needle} in ${file}`)
+      for (const [index, [file, needle, present]] of needles.entries()) {
+        assert.equal(hits[index], present, `sliced-fold seam: ${needle} in ${file}`)
       }
     })
 

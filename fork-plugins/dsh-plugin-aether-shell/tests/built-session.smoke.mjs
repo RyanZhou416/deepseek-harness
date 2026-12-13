@@ -2,12 +2,14 @@
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
-import LocalJobRegistry from '../../../packages/jobs/jobs-local/lib/index.js'
+import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
 import { SandboxProvider } from '@deepseek-ai/dsh-sandbox'
-import SessionProjectionRegistry from '../../../packages/session/session-projection/lib/index.js'
-import LocalSubprocessRuntime from '../../../packages/subprocess/subprocess-local/lib/index.js'
-import SystemPrompt from '../../../packages/core/system-prompt/lib/index.js'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import * as AetherShell from '../lib/lifecycle.mjs'
 
@@ -19,6 +21,8 @@ const ctx = new Context()
 try {
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
+  await ctx.plugin(NativeToolRegistry)
+  await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SandboxPolicyService, { mode: 'danger-full-access', workspaceRoot: process.cwd() })
   await ctx.plugin(UnusedConfinement)

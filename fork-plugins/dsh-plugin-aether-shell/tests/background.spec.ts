@@ -24,7 +24,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { unsupportedInbox, unsupportedModel } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { JobId } from '@deepseek-ai/dsh-jobs'
 import type { JobEvent } from '@deepseek-ai/dsh-jobs'
 import LocalJobRegistry, { type Config as JobsConfig } from '@deepseek-ai/dsh-jobs-local'
@@ -32,8 +32,7 @@ import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SandboxProvider, SandboxUnavailableError } from '@deepseek-ai/dsh-sandbox'
 import type { ConfinedArgv, SandboxEnforcement, SandboxMode, SandboxPolicy } from '@deepseek-ai/dsh-sandbox'
 import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
-import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session/types'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -45,6 +44,7 @@ import type { AetherBackgroundSettings } from '../src/background.ts'
 import { resolveConfig } from '../src/config.ts'
 import type { Config as AetherConfig } from '../src/config.ts'
 import { AetherProcesses, createExecutableResolver } from '../src/exec.ts'
+import { createAgentStub } from './helpers/agent.ts'
 import { executeToolCall } from './helpers/execute.ts'
 import { installedInterpreter } from './helpers/harness.ts'
 import { mountMovedWorkingDirectory } from './helpers/working-directory.ts'
@@ -186,32 +186,8 @@ function jobIdOf(result: ToolExecutionResult): JobId {
  * @param cwd - absolute session workspace.
  * @returns the agent and the disposer of its scope.
  */
-function stubAgent(ctx: Context, id: SessionId, cwd: string): { agent: Agent; dispose(): Promise<void> } {
-  const scopeFiber = ctx.plugin(() => {})
-  const session = Session.create(id, undefined, {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 0,
-    cwd,
-    isSeeded: false,
-  })
-  const agent = {
-    id,
-    options: {},
-    session,
-    model: unsupportedModel(),
-    inbox: unsupportedInbox(),
-    status: 'idle' as const,
-    ctx: scopeFiber.ctx,
-    send: () => {},
-    followup: () => {},
-    steer: () => ({ outcome: Promise.resolve({ status: 'rejected' as const }) }),
-    inject: () => {},
-    cancel() {},
-    runMaintenance: <T>(job: (signal: AbortSignal) => Promise<T>) => job(new AbortController().signal),
-    whenIdle() { return Promise.resolve() },
-  } satisfies Agent
-  return { agent, dispose: async () => { await scopeFiber.dispose() } }
+async function stubAgent(ctx: Context, id: SessionId, cwd: string): Promise<{ agent: Agent; dispose(): Promise<void> }> {
+  return createAgentStub(ctx, id, cwd)
 }
 
 /**
@@ -241,6 +217,7 @@ async function createBackgroundHarness(options: BackgroundHarnessOptions = {}): 
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
   await ctx.plugin(NativeToolRegistry)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SandboxPolicyService, { mode: options.mode ?? 'danger-full-access', workspaceRoot: workspace })
   await ctx.plugin(RecordingSandboxProvider)
@@ -273,7 +250,7 @@ async function createBackgroundHarness(options: BackgroundHarnessOptions = {}): 
   ctx.jobs.events.subscribe({ owners: 'all' }, (event) => { seen.push(event) })
 
   const sessionId = SessionId('sess-background')
-  const owned = stubAgent(ctx, sessionId, workspace)
+  const owned = await stubAgent(ctx, sessionId, workspace)
   const detachAgent = await ctx.agents.register(owned.agent)
 
   return {

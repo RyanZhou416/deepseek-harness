@@ -96,6 +96,7 @@ function referenceRows(events: SessionEvent[], id: string): unknown {
 
 function armSliced(ctx: Context, eventsById: Map<string, SessionEvent[]>, opts: {
   liveOnPrepare?: Set<string>
+  liveAfterSlices?: Set<string>
   failPrepare?: Set<string>
   failWrite?: boolean
   noPrepare?: boolean
@@ -150,7 +151,13 @@ function armSliced(ctx: Context, eventsById: Map<string, SessionEvent[]>, opts: 
   })
   const threwPrepare = new Set<string>()
   const sessionsFace: Record<string, unknown> = {
-    get: (id: string) => (state.live.has(id) || threwPrepare.has(id) ? { id } : undefined),
+    get: (id: string) =>
+      state.live.has(id)
+      || threwPrepare.has(id)
+      // The Session opens after the fold's first slice: the live fold owns the row from then on.
+      || (opts.liveAfterSlices?.has(id) === true && rig.restoreCalls.length > 0)
+        ? { id }
+        : undefined,
   }
   if (opts.noPrepare !== true) {
     sessionsFace.prepare = (id: string, o: { seed: SessionEvent[]; meta: unknown; inheritedEventCount: number }) => {
@@ -476,6 +483,21 @@ describe('the sliced cold fold (issue #145)', () => {
     assert.ok(materialization !== undefined)
     assert.equal(materialization.asOfSeq, events.length - 1)
     assert.ok(materialization.values.contextTimeline !== undefined)
+  })
+
+  test('a sliced fold whose Session opened mid-fold hands the row to the live fold and stays covered', async () => {
+    const ctx = new Context()
+    const rig = armSliced(ctx, new Map([['racer', fakeEvents(4_001)]]), { stat: true, liveAfterSlices: new Set(['racer']) })
+    const ownCache = ownCacheStub()
+    const handle = watchActivityBackfill(ctx, undefined, undefined, { ownCache, config: {} })
+    await trigger(rig.route)
+    await until(() => (handle.coverage().complete ? true : undefined), 'the pass finished')
+    handle()
+    assert.ok(rig.restoreCalls.length >= 2, `expected ≥2 sliced restores, got ${rig.restoreCalls.join(',')}`)
+    assert.deepEqual(ownCache.saved, [], 'the live fold owns the row')
+    assert.deepEqual(rig.prepares, [], 'the live Session is never prepared')
+    assert.equal(handle.coverage().covered, 1, 'the opened Session still counts as covered')
+    assert.equal(handle.coverage().failed, 0)
   })
 
   test('invalid read headers and empty snapshots complete without a materialized cache write', async () => {

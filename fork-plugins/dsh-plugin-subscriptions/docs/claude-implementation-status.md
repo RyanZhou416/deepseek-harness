@@ -74,3 +74,7 @@ The source candidate is now `0.9.4-dsh023a2.1`: the manifest, lockfile, typechec
 ## Source generation — DSH 0.2.3-alpha.3
 
 The source candidate moves to `0.9.4-dsh023a3.1`: the manifest, lockfile, typecheck configuration and tests target DSH `0.2.3-alpha.3`, Cordis `4.2.0-alpha.2`, schemastery `3.20.0-alpha.2`, and React `19.3.1`, with client UI imports moved to `@deepseek-ai/dsh-client-ui-primitives/client` and `@deepseek-ai/dsh-client-ui-slots/client` and tool-registry test fixtures moved to `@deepseek-ai/dsh-tool-registry-native`. See [../FORK_MAINTENANCE.md](../FORK_MAINTENANCE.md#dsh-023-alpha3-dependency-cohort).
+
+## Source generation — DSH 0.3.0-rc.1
+
+The source candidate moves to `0.9.4-dsh030rc1.1`: the manifest, lockfile, typecheck configuration and tests target DSH `0.3.0-rc.1`, Cordis `4.2.0`, schemastery `3.20.0` and cosmokit `1.10.0`, and `engines.dsh` states that cohort. `SessionStore` is now `@deepseek-ai/dsh-session-store` rather than `@deepseek-ai/dsh-session`, and the compositions that read a live Session publish it through `ctx.sessionData`, `ctx.sessions.prepare`, `enter` and `announce` instead of the removed `ctx.sessions.create`. See [../FORK_MAINTENANCE.md](../FORK_MAINTENANCE.md#dsh-030-rc1-dependency-cohort).

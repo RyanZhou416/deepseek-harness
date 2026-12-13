@@ -35,6 +35,12 @@ const ptcExecutorPath = resolveOptionalBase('@deepseek-ai/dsh-tool-registry-ptc'
 const splitExecutors = nativeExecutorPath !== undefined
 const NativeToolExecutor = nativeExecutorPath ? await import(pathToFileURL(nativeExecutorPath).href) : undefined
 const PtcToolExecutor = ptcExecutorPath ? await import(pathToFileURL(ptcExecutorPath).href) : undefined
+// 0.3.0-rc.1 resolves `systemPrompt` against the projection registry, which in
+// turn injects the Session data service; both must be mounted before the tool
+// registration that depends on them.
+const PersistedSessionDataService = (await import(
+  pathToFileURL(requireBase.resolve('@deepseek-ai/dsh-session-data-persisted')).href
+)).default
 async function mountCodeRuntime(host, workspace) {
   const fibers = []
   const load = async (name, config) => {
@@ -70,6 +76,8 @@ test('stable tool presentation uses real scoped registry and prompt assembly', a
   const workspace = await mkdtemp(join(tmpdir(), 'agent-teams-capabilities-'))
   const stateRoot = join(workspace, '.agent-teams')
   const host = new Context()
+  const data = host.plugin(PersistedSessionDataService)
+  await data.await()
   const prompt = host.plugin(SystemPrompt, { includeHarnessIdentity: false })
   await prompt.await()
   const tools = splitExecutors ? host.plugin(ToolRuntime) : host.plugin(ToolRuntime, { mode: 'native' })

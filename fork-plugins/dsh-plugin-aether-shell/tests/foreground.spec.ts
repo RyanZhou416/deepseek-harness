@@ -13,19 +13,19 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { unsupportedInbox, unsupportedModel } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { JobId } from '@deepseek-ai/dsh-jobs'
 import type { JobHandle, JobOutcome, JobRegistry } from '@deepseek-ai/dsh-jobs'
 import LocalJobRegistry, { type Config as JobsConfig } from '@deepseek-ai/dsh-jobs-local'
 import { HarnessError, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
-import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session/types'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { TOOL_ABORTED } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { runForegroundQuery } from '../src/foreground.ts'
 import type { AetherForegroundRequest, AetherPromotedOutcome } from '../src/foreground.ts'
 import type { AetherOutcome } from '../src/outcome.ts'
+import { createAgentStub } from './helpers/agent.ts'
 
 /** A mounted registry and one live owning agent. */
 interface ForegroundHarness {
@@ -99,32 +99,8 @@ function valueOutcome(value: JsonValue = null): AetherOutcome {
  * @param workspace - absolute session workspace.
  * @returns the agent and the disposer of its scope.
  */
-function stubAgent(ctx: Context, id: SessionId, workspace: string): { agent: Agent; dispose(): Promise<void> } {
-  const scopeFiber = ctx.plugin(() => {})
-  const session = Session.create(id, undefined, {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 0,
-    cwd: workspace,
-    isSeeded: false,
-  })
-  const agent = {
-    id,
-    options: {},
-    session,
-    model: unsupportedModel(),
-    inbox: unsupportedInbox(),
-    status: 'idle' as const,
-    ctx: scopeFiber.ctx,
-    send: () => {},
-    followup: () => {},
-    steer: () => ({ outcome: Promise.resolve({ status: 'rejected' as const }) }),
-    inject: () => {},
-    cancel() {},
-    runMaintenance: <T>(job: (signal: AbortSignal) => Promise<T>) => job(new AbortController().signal),
-    whenIdle() { return Promise.resolve() },
-  } satisfies Agent
-  return { agent, dispose: async () => { await scopeFiber.dispose() } }
+async function stubAgent(ctx: Context, id: SessionId, workspace: string): Promise<{ agent: Agent; dispose(): Promise<void> }> {
+  return createAgentStub(ctx, id, workspace)
 }
 
 /**
@@ -137,13 +113,14 @@ async function createHarness(jobsConfig: JobsConfig = {}): Promise<ForegroundHar
   const ctx = new Context()
   // The live-agent registry folds its own Session projections, so its
   // prerequisite registry must be mounted before it for `ctx.agents` to exist.
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(LocalJobRegistry, jobsConfig)
   ctx.jobs.attachController('aether-foreground-test')
 
   const workspace = process.cwd()
-  const owned = stubAgent(ctx, SessionId('sess-aether-foreground'), workspace)
+  const owned = await stubAgent(ctx, SessionId('sess-aether-foreground'), workspace)
   const detach = await ctx.agents.register(owned.agent)
   let disposed = false
   return {

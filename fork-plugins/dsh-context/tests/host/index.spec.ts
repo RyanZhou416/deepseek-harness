@@ -199,8 +199,22 @@ describe('dsh-context host plugin', () => {
     await new Promise(resolve => setTimeout(resolve, 150))
     await ctx.fiber.dispose()
     const pending = new Context()
-    pending.provide('connection', { fetch: { register: () => () => {} } })
-    pending.provide('sessionQuery', { listSessions: async () => [] })
+    pending.provide('connection', {
+      fetch: {
+        register(route: { path: string; fetch: (request: Request) => Promise<Response> }) {
+          routes.set(route.path, route)
+          return () => { routes.delete(route.path) }
+        },
+      },
+    })
+    pending.provide('sessionQuery', {
+      listSessions: async () => [{ header: { id: 'cold', version: 4, createdAt: 1, cwd: '/tmp', isSeeded: false } }],
+    })
+    const lines: string[] = []
+    pending.logger.exporter({
+      levels: { root: 3, 'dsh-context': 3 },
+      export(message: { args: unknown[] }) { lines.push(message.args.map(arg => String(arg)).join(' ')) },
+    })
     pending.provide('sessionProjectionCache', {
       cachedSnapshot: () => undefined,
       coldSnapshot: () => ({ asOfSeq: -1, values: {} }),
@@ -218,6 +232,13 @@ describe('dsh-context host plugin', () => {
     await pending.plugin(SessionStore)
     await pending.plugin(SessionProjectionRegistry)
     await pending.plugin(plugin, noConfig)
+    const pendingBackfill = await until(() => routes.get('/api/dsh-context/backfill'), 'the pending backfill route mounted')
+    await pendingBackfill.fetch!(new Request('http://dsh.test/api/dsh-context/backfill', { method: 'POST', body: '{}' }))
+    await until(
+      () => (lines.some(line => line.includes('projection rows backfilled')) ? true : undefined),
+      'the pending fold landed and scheduled its warm-up',
+    )
+    // Disposing inside the 100 ms warm window clears the scheduled warm-up instead of letting it run.
     await pending.fiber.dispose()
   })
 

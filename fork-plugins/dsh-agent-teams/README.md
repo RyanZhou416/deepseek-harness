@@ -32,7 +32,7 @@ In the DSH fork, members keep their AgentTeams provider/model/effort even when o
 
 Ask in natural language. The plugin provides the team protocol, 14 coordination tools, persistent state, an automatic shared-task scheduler, and a live Web UI—without requiring a separate workflow engine.
 
-> This fork tracks upstream `v0.1.31` as `0.1.31-dsh023a3.1` for DSH `0.2.3-alpha.3`. The real Web profile links the staged copy at `.build/fork-plugins/agent-teams` instead of installing a tarball, as [`../README.md`](../README.md) records; the public npm instructions below describe the upstream release channel.
+> This fork tracks upstream `v0.1.31` as `0.1.31-dsh030rc1.1` for DSH `0.3.0-rc.1`. The real Web profile links the staged copy at `.build/fork-plugins/agent-teams` instead of installing a tarball, as [`../README.md`](../README.md) records; the public npm instructions below describe the upstream release channel.
 
 <p align="center">
   <img src="./assets/readme/workspace.png" width="100%" alt="AgentTeams native workspace with members, task dependencies, and progress">
@@ -40,7 +40,7 @@ Ask in natural language. The plugin provides the team protocol, 14 coordination 
 
 ## Releases
 
-[Fork release v0.1.31-dsh023a3.1](./release-notes/v0.1.31-dsh023a3.1.md) adapts upstream `v0.1.31` to DeepSeek Harness `0.2.3-alpha.3` (React 19 and renamed tool registries) while keeping the host tree-delivery manager, parked-attempt retention across guidance turns, and branch-scoped member stops. Harness `0.2.2-rc.1` stays the recommended host; `0.2.3-alpha.3` and `0.2.3-alpha.2` are preview targets that need the fork-rebuilt host described below. See the [tested matrix](./compatibility.json).
+[Fork release v0.1.31-dsh030rc1.1](./release-notes/v0.1.31-dsh030rc1.1.md) adapts upstream `v0.1.31` to DeepSeek Harness `0.3.0-rc.1` (declared continuable subagent providers, the new Session data service, Cordis `4.2.0` and Schemastery `3.20.0`) while keeping the host tree-delivery manager, parked-attempt retention across guidance turns, and branch-scoped member stops. Harness `0.3.0-rc.1` becomes the recommended host; `0.2.3-alpha.3` and `0.2.3-alpha.2` remain preview targets, and every target needs the fork-rebuilt host described below. See the [tested matrix](./compatibility.json).
 
 ## Why AgentTeams?
 
@@ -59,19 +59,19 @@ The conversation card and activity panel use Harness's official locale service. 
 
 ## Install and choose versions
 
-**Recommended pair: DeepSeek Harness `0.2.2-rc.1` + AgentTeams `0.1.31-dsh023a3.1`.**
+**Recommended pair: DeepSeek Harness `0.3.0-rc.1` + AgentTeams `0.1.31-dsh030rc1.1`. The host remains an RC.**
 
 | Use case | DeepSeek Harness | AgentTeams plugin |
 | --- | --- | --- |
-| **Recommended** | **`0.2.2-rc.1`** | **`0.1.31-dsh023a3.1`** |
-| Preview (fork-rebuilt host) | `0.2.3-alpha.3`, `0.2.3-alpha.2` | `0.1.31-dsh023a3.1` |
-| Tested legacy RCs | `0.2.1-rc.2`, `0.2.0-rc.2`, `0.1.7-rc.2` | `0.1.31-dsh023a3.1` |
-| Legacy RC | `0.1.5-rc.3`, `0.1.5-rc.2`, `0.1.5-rc.1` | `0.1.31-dsh023a3.1` |
-| Retaining an older RC | `0.1.2-rc.1` | `0.1.31-dsh023a3.1` |
-| Developer Alpha testing | `0.1.2-alpha.5` | `0.1.31-dsh023a3.1` |
-| Retaining an older Alpha | `0.1.2-alpha.2` | `0.1.31-dsh023a3.1` |
+| **Recommended** | **`0.3.0-rc.1`** | **`0.1.31-dsh030rc1.1`** |
+| Preview (fork-rebuilt host) | `0.2.3-alpha.3`, `0.2.3-alpha.2` | `0.1.31-dsh030rc1.1` |
+| Previous recommended RC | `0.2.2-rc.1`, `0.2.1-rc.2`, `0.2.0-rc.2`, `0.1.7-rc.2` | `0.1.31-dsh030rc1.1` |
+| Legacy RC | `0.1.5-rc.3`, `0.1.5-rc.2`, `0.1.5-rc.1` | `0.1.31-dsh030rc1.1` |
+| Retaining an older RC | `0.1.2-rc.1` | `0.1.31-dsh030rc1.1` |
+| Developer Alpha testing | `0.1.2-alpha.5` | `0.1.31-dsh030rc1.1` |
+| Retaining an older Alpha | `0.1.2-alpha.2` | `0.1.31-dsh030rc1.1` |
 
-CI verifies the exact hosts listed above. The published peer ranges enumerate only these exact hosts, so an unlisted host fails at install time instead of mounting without the audited adapters. `0.2.3-alpha.3` and `0.2.3-alpha.2` additionally need the fork-rebuilt Harness that restores the host prompt protocol and the AgentTeams member entry; a vanilla upstream `0.2.3-alpha.*` host has neither.
+CI verifies the exact hosts listed above. The published peer ranges enumerate only these exact hosts, so an unlisted host fails at install time instead of mounting without the audited adapters. `0.3.0-rc.1`, `0.2.3-alpha.3` and `0.2.3-alpha.2` additionally need the fork-rebuilt Harness that restores the host prompt protocol and the AgentTeams member entry; a vanilla upstream host of that generation has neither.
 
 ### Desktop app
 
@@ -87,13 +87,13 @@ This installs from the default branch and is available immediately after release
 github:NanmiCoder/dsh-agent-teams
 ```
 
-For npm installation, enter the versioned spec `@nanmicoder/dsh-agent-teams@0.1.31-dsh023a3.1`. Desktop's pnpm 11 defaults to a 24-hour minimum release age: for 24 hours after a release, a bare package name or `@latest` installs the previous version even when the preview shows the newest one, and the installation fails if that version is incompatible with your host. An exact version installs immediately. Changing registry mirrors does not remove this policy. GitHub access is required for the Git route; it may contain newer code than npm.
+For npm installation, enter the versioned spec `@nanmicoder/dsh-agent-teams@0.1.31-dsh030rc1.1`. Desktop's pnpm 11 defaults to a 24-hour minimum release age: for 24 hours after a release, a bare package name or `@latest` installs the previous version even when the preview shows the newest one, and the installation fails if that version is incompatible with your host. An exact version installs immediately. Changing registry mirrors does not remove this policy. GitHub access is required for the Git route; it may contain newer code than npm.
 
-For an existing npm installation, open **Plugins**, check for updates, then select **0.1.31-dsh023a3.1** and confirm **Update**. The desktop updater requests the selected exact plugin version.
+For an existing npm installation, open **Plugins**, check for updates, then select **0.1.31-dsh030rc1.1** and confirm **Update**. The desktop updater requests the selected exact plugin version.
 
 Install it, then choose **Enable now**. If the host asks for a restart, restart the desktop app. Do not disable compatibility checks or the global release-age policy to install the plugin.
 
-Use the desktop app's built-in updater when it offers `0.2.2-rc.1`. AgentTeams `0.1.31-dsh023a3.1` supports that host through the ordinary plugin channel. Desktop manages its bundled Harness independently of the global CLI. Use the CLI shipped with Desktop when managing its profile from a terminal.
+Use the desktop app's built-in updater when it offers a host in the table above. AgentTeams `0.1.31-dsh030rc1.1` supports `0.3.0-rc.1` through the fork channel; the earlier rows need the fork-rebuilt host. Desktop manages its bundled Harness independently of the global CLI. Use the CLI shipped with Desktop when managing its profile from a terminal.
 
 ### CLI / Web: 1. Install DeepSeek Harness
 
@@ -102,14 +102,14 @@ npm install --global @deepseek-ai/dsh
 dsh --version
 ```
 
-The command selects the host's npm `latest`. To install the recommended host explicitly, run `npm install --global @deepseek-ai/dsh@0.2.2-rc.1`. Check `dsh --version` against the support matrix after upgrading. For Alpha testing, select an exact version and lock the host dependencies using the [maintenance guide](./docs/maintenance-workflow.md).
+The command selects the host's npm `latest`. To install the recommended host explicitly, run `npm install --global @deepseek-ai/dsh@0.3.0-rc.1`. Check `dsh --version` against the support matrix after upgrading. For Alpha testing, select an exact version and lock the host dependencies using the [maintenance guide](./docs/maintenance-workflow.md).
 
 ### CLI / Web: 2. Install the AgentTeams plugin
 
-Install or upgrade from npm with an exact version (currently `0.1.31-dsh023a3.1`):
+Install or upgrade from npm with an exact version (currently `0.1.31-dsh030rc1.1`):
 
 ```sh
-dsh plugin --profile web add --save-exact @nanmicoder/dsh-agent-teams@0.1.31-dsh023a3.1
+dsh plugin --profile web add --save-exact @nanmicoder/dsh-agent-teams@0.1.31-dsh030rc1.1
 ```
 
 For a CLI-managed installation, replace `web` with your active CLI profile. **Stop and restart that profile's Harness process, then refresh the browser.** Installing the plugin does not upgrade Harness; the host and plugin have independent `latest` channels.

@@ -47,6 +47,7 @@ import { ClaudeAdapter, deriveClaudeDeviceId, isClaudePermanentRefreshError } fr
 import { AccountTokenManager } from '../src/providers/accounts.js'
 import { PermittingRecordPort } from './recording-port.js'
 import { ownedClaudeContinuation } from './claude-maintenance-fixtures.js'
+import { createLiveSession, mountLiveSessions } from './live-session.js'
 
 const root = mkdtempSync(join(tmpdir(), 'credential-ownership-production-'))
 // The Messages transport is injected below, so no request leaves this process; the Bun path is
@@ -272,14 +273,13 @@ async function mount(
   let source = initialSource
   let sourceScopes: string | undefined = initialSource?.scopes
   const { Context } = await import('@deepseek-ai/cordis')
-  const SessionStore = (await import('@deepseek-ai/dsh-session')).default
   const SessionRequestRecordProvider = (await import('@deepseek-ai/dsh-llm-request-record')).default
   const { createFakeConnection } = await import('./fake-connection.js')
   const plugin = await import('../src/index.js')
   const ctx = new Context()
   // `SessionStore.flush` reports a durable checkpoint only when a listener participates, and this
   // composition keeps its session log in memory: its own listener is that participant.
-  await ctx.plugin(SessionStore)
+  await mountLiveSessions(ctx)
   await ctx.plugin(SessionRequestRecordProvider, { flushTimeoutMs: 2_000 })
   ctx.on('session/flush', () => {})
   const fake = createFakeConnection()
@@ -356,7 +356,7 @@ async function mount(
       const requested = sessionId === undefined ? undefined : llmSessionId(sessionId)
       // The recording service resolves the session the request names, so that session must be live
       // before the adapter publishes its prepared record.
-      if (requested !== undefined && ctx.sessions.get(requested) === undefined) ctx.sessions.create(requested)
+      if (requested !== undefined && ctx.sessions.get(requested) === undefined) await createLiveSession(ctx, requested)
       const stream = route.stream({
         provider: 'claude',
         model: MODEL.id,

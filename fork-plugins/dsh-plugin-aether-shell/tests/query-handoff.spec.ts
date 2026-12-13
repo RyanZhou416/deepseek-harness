@@ -23,16 +23,15 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { unsupportedInbox, unsupportedModel } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { JobId } from '@deepseek-ai/dsh-jobs'
 import type { JobEvent } from '@deepseek-ai/dsh-jobs'
 import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import type { Config as JobsConfig } from '@deepseek-ai/dsh-jobs-local'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
-import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session/types'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { TOOL_ABORTED } from '@deepseek-ai/dsh-tools'
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import type { Config as AetherConfig } from '../src/config.ts'
+import { createAgentStub } from './helpers/agent.ts'
 import { createHarness, text, valueOf } from './helpers/harness.ts'
 import type { Harness } from './helpers/harness.ts'
 
@@ -137,39 +136,16 @@ function marker(workspace: string, name: string): string {
  * @returns the live owner and its idempotent cleanup.
  */
 async function makeOwner(ctx: Context, id: SessionId, workspace: string): Promise<LiveOwner> {
-  const scopeFiber = ctx.plugin(() => {})
-  const session = Session.create(id, undefined, {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 0,
-    cwd: workspace,
-    isSeeded: false,
-  })
-  const agent = {
-    id,
-    options: {},
-    session,
-    model: unsupportedModel(),
-    inbox: unsupportedInbox(),
-    status: 'idle' as const,
-    ctx: scopeFiber.ctx,
-    send: () => {},
-    followup: () => {},
-    steer: () => ({ outcome: Promise.resolve({ status: 'rejected' as const }) }),
-    inject: () => {},
-    cancel() {},
-    runMaintenance: <T>(job: (signal: AbortSignal) => Promise<T>) => job(new AbortController().signal),
-    whenIdle() { return Promise.resolve() },
-  } satisfies Agent
-  const unregister = await ctx.agents.register(agent)
+  const stub = await createAgentStub(ctx, id, workspace)
+  const unregister = await ctx.agents.register(stub.agent)
   let scopeDisposed = false
   let detached = false
   return {
-    agent,
+    agent: stub.agent,
     async disposeScope() {
       if (scopeDisposed) return
       scopeDisposed = true
-      await scopeFiber.dispose()
+      await stub.dispose()
     },
     async detach() {
       if (detached) return

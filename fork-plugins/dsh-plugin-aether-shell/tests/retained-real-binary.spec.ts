@@ -4,8 +4,9 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { isJsonObject } from '../src/outcome.ts'
+import { createAgentStub } from './helpers/agent.ts'
 import { createHarness, text } from './helpers/harness.ts'
 import type { Harness } from './helpers/harness.ts'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
@@ -18,13 +19,9 @@ afterEach(async () => { for (const harness of mounted.splice(0)) await harness.d
 async function owner(harness: Harness): Promise<Agent> {
   await harness.ctx.plugin(AgentRegistry)
   const id = SessionId('retained-native-owner')
-  const scope = harness.ctx.plugin(() => {})
-  const session = Session.create(id, undefined, {
-    version: SESSION_FORMAT_VERSION, id, createdAt: 0, cwd: harness.workspace, isSeeded: false,
-  })
-  const agent = { id, session, options: {}, status: 'idle', ctx: scope.ctx } as Agent
-  await harness.ctx.agents.register(agent)
-  return agent
+  const stub = await createAgentStub(harness.ctx, id, harness.workspace)
+  await harness.ctx.agents.register(stub.agent)
+  return stub.agent
 }
 
 /** Mount the source plugin against the explicitly selected candidate executable. */

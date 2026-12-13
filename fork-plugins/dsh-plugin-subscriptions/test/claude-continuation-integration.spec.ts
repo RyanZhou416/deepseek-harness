@@ -41,6 +41,7 @@ import { getAccountCredential, saveAccountSession } from '../src/auth/store.js'
 import { CLAUDE_TOKEN_URL, deriveClaudeDeviceId } from '../src/providers/claude.js'
 import { LOCAL_CONTINUATION_STATE_UNAVAILABLE } from '../src/providers/claude-continuation-io.js'
 import { CLAUDE_PROTOCOL_PROFILE } from '../src/providers/claude-protocol.js'
+import { createLiveSession, mountLiveSessions } from './live-session.js'
 
 /** The account this file stores: its own key and the identity the provider reports for it. */
 const ACCOUNT = 'continuation-integration@example.invalid'
@@ -293,7 +294,6 @@ function storedAccounts(home: string): readonly Record<string, unknown>[] {
 async function mount(home: string, wire: Wire): Promise<Composition> {
   process.env.DSH_HOME = home
   const { Context } = await import('@deepseek-ai/cordis')
-  const SessionStore = (await import('@deepseek-ai/dsh-session')).default
   const SessionRequestRecordProvider = (await import('@deepseek-ai/dsh-llm-request-record')).default
   const { createFakeConnection } = await import('./fake-connection.js')
   const plugin = await import('../src/index.js')
@@ -310,7 +310,7 @@ async function mount(home: string, wire: Wire): Promise<Composition> {
   try {
     // `SessionStore.flush` reports a durable checkpoint only when a listener participates, and the
     // record itself is not what this file is about: its own in-memory listener is that participant.
-    await ctx.plugin(SessionStore)
+    await mountLiveSessions(ctx)
     await ctx.plugin(SessionRequestRecordProvider, { flushTimeoutMs: 2_000 })
     ctx.on('session/flush', () => {})
     ctx.provide('connection', fake.connection)
@@ -375,7 +375,7 @@ async function mount(home: string, wire: Wire): Promise<Composition> {
       const requested = llmSessionId(sessionId)
       // A case may drive the route after disposal to observe the refusal a late request produces;
       // the session service is gone then, and the state owner is what must refuse it.
-      if (ctx.sessions !== undefined && ctx.sessions.get(requested) === undefined) ctx.sessions.create(requested)
+      if (ctx.sessions !== undefined && ctx.sessions.get(requested) === undefined) await createLiveSession(ctx, requested)
       const stream = route.stream({
         provider: 'claude',
         model: MODEL.id,

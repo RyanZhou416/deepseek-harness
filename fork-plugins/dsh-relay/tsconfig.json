@@ -11,8 +11,13 @@
     "noFallthroughCasesInSwitch": true,
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,
-    "verbatimModuleSyntax": true,
-    "isolatedModules": true,
+    // Both stay off, as in tsconfig.base.json. Host source this project compiles
+    // through the `paths` map reads `FiberState`, which is an ambient `const
+    // enum` in the vendored Cordis declarations; value access to one is rejected
+    // while verbatimModuleSyntax or isolatedModules is on, and tsc inlines the
+    // member either way.
+    "verbatimModuleSyntax": false,
+    "isolatedModules": false,
     "allowImportingTsExtensions": true,
     "forceConsistentCasingInFileNames": true,
     "skipLibCheck": true,

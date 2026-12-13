@@ -24,6 +24,7 @@ import { Context } from '@deepseek-ai/cordis'
 import Include from '@deepseek-ai/cordis-plugin-include'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import * as sessionDataPersisted from '@deepseek-ai/dsh-session-data-persisted'
 import * as sessionProjection from '@deepseek-ai/dsh-session-projection'
 import * as sandboxPolicy from '@deepseek-ai/dsh-sandbox-policy'
 import * as subprocessLocal from '@deepseek-ai/dsh-subprocess-local'
@@ -43,6 +44,7 @@ const MODULES = new Map<string, unknown>([
   ['@deepseek-ai/dsh-system-prompt', systemPrompt],
   ['@deepseek-ai/dsh-tools', tools],
   ['@deepseek-ai/dsh-tool-registry-native', nativeToolRegistry],
+  ['@deepseek-ai/dsh-session-data-persisted', sessionDataPersisted],
   ['@deepseek-ai/dsh-session-projection', sessionProjection],
   ['@deepseek-ai/dsh-sandbox-policy', sandboxPolicy],
   ['@deepseek-ai/dsh-sandbox-local', passthroughSandbox],

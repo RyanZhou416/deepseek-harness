@@ -26,12 +26,13 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SandboxProvider } from '@deepseek-ai/dsh-sandbox'
 import type { ConfinedArgv, SandboxEnforcement, SandboxMode, SandboxPolicy } from '@deepseek-ai/dsh-sandbox'
 import type { SubprocessHandle, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
 import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
-import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
@@ -43,6 +44,7 @@ import type { Config, ResolvedConfig } from '../../src/config.ts'
 import { AetherProcesses, createExecutableResolver } from '../../src/exec.ts'
 import { createAetherSessionTools } from '../../src/session-tools.ts'
 import type { AetherSessions, AetherSessionSettings } from '../../src/sessions.ts'
+import { createAgentStub } from './agent.ts'
 import { executeToolCall } from './execute.ts'
 import { mountMovedWorkingDirectory } from './working-directory.ts'
 
@@ -147,23 +149,9 @@ let callCounter = 0
  */
 async function liveStubAgent(ctx: Context, rawId: string, cwd: string): Promise<Agent> {
   const id = SessionId(rawId)
-  const scope = ctx.plugin(() => {})
-  const session = Session.create(id, undefined, {
-    version: SESSION_FORMAT_VERSION,
-    id,
-    createdAt: 0,
-    cwd,
-    isSeeded: false,
-  })
-  const agent = {
-    id,
-    options: {},
-    session,
-    status: 'idle' as const,
-    ctx: scope.ctx,
-  } as Agent
-  await ctx.agents.register(agent)
-  return agent
+  const stub = await createAgentStub(ctx, id, cwd)
+  await ctx.agents.register(stub.agent)
+  return stub.agent
 }
 
 /**
@@ -210,6 +198,7 @@ export async function createSessionHarness(options: SessionHarnessOptions = {}):
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
   await ctx.plugin(NativeToolRegistry)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SandboxPolicyService, { mode, workspaceRoot: workspace })
   await ctx.plugin(RecordingSandboxProvider)

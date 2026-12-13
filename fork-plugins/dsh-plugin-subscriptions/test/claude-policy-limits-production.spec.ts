@@ -45,6 +45,7 @@ import { ToolCallId } from '../src/compat.js'
 import { CLAUDE_REQUEST_RECORD_CONTEXT_REQUIRED } from '../src/providers/claude-wire-record.js'
 import type { Config, ModelEntry } from '../src/index.js'
 import type { CoreHttpRequest, CoreHttpResponse, CoreTransport } from '../src/claude-core/index.js'
+import { createLiveSession, mountLiveSessions } from './live-session.js'
 
 const originalFetch = globalThis.fetch
 const originalHome = process.env.DSH_HOME
@@ -294,14 +295,14 @@ async function mount(options: {
   // The registry delegates batches to a selected executor, so this composition loads the
   // native one a real Host mounts.
   const NativeToolExecutor = await import('@deepseek-ai/dsh-tool-registry-native')
-  const { default: SessionStore, SessionId } = await import('@deepseek-ai/dsh-session')
+  const { SessionId } = await import('@deepseek-ai/dsh-session')
   const SessionRequestRecordProvider = (await import('@deepseek-ai/dsh-llm-request-record')).default
   const { createFakeConnection } = await import('./fake-connection.js')
   const plugin = await import('../src/index.js')
   const ctx = new Context()
   // `SessionStore.flush` reports a durable checkpoint only when a listener participates, and this
   // composition keeps its session log in memory: its own listener is that participant.
-  await ctx.plugin(SessionStore)
+  await mountLiveSessions(ctx)
   await ctx.plugin(SessionRequestRecordProvider, { flushTimeoutMs: 2_000 })
   ctx.on('session/flush', () => {})
   ctx.provide('systemPrompt', { tools: () => () => {} })
@@ -364,7 +365,7 @@ async function mount(options: {
       const requested = sessionId === undefined ? undefined : SessionId(sessionId)
       // The recording service resolves the session the request names, so that session must be live
       // in the store before the adapter publishes its prepared record.
-      if (requested !== undefined && ctx.sessions.get(requested) === undefined) ctx.sessions.create(requested)
+      if (requested !== undefined && ctx.sessions.get(requested) === undefined) await createLiveSession(ctx, requested)
       const stream = route.stream({
         provider: 'claude',
         model: MODEL.id,

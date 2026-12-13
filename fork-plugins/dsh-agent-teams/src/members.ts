@@ -1035,7 +1035,9 @@ export async function spawnMember(
       + 'check that the subagent provider row (e.g. subagent-spawn) is mounted in the composition',
     )
   }
-  if (provider.prepareContinuable === undefined) {
+  // 0.3.0-rc.1 replaced the `prepareContinuable` factory with the declarative
+  // `continuable` flag; earlier hosts still advertise the factory.
+  if (provider.continuable !== true && !('prepareContinuable' in provider)) {
     throw new Error(`agent-teams: provider "${config.provider}" does not support continuable members`)
   }
   const legacyCapabilities = provider.capabilities as unknown as { persona?: boolean; toolFilter?: boolean }

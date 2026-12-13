@@ -59,12 +59,15 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import type { Fiber } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
+import PersistedSessionData from '@deepseek-ai/dsh-session-data-persisted'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
 import SessionRequestRecordProvider, { reconstructRequestSystem } from '@deepseek-ai/dsh-llm-request-record'
+import { createLiveSession } from './live-session.js'
 
 /** The composition entry every case mounts; the package's own manifest locates its fixture. */
 const PROBE_MODULE = join(
@@ -182,10 +185,10 @@ async function mount(home: string, root: string): Promise<Composition> {
   const capture = probe.createCapture()
   const assembly = probe.createRecordingAssembly(capture)
   const ctx = new Context()
-  let writer: { close(): Promise<void> } | undefined
   try {
     await ctx.plugin(Loader)
     ctx.loader.builtins['dsh-session'] = SessionStore
+    ctx.loader.builtins['dsh-session-data-persisted'] = PersistedSessionData
     ctx.loader.builtins['dsh-session-persistence-jsonl'] = JsonlSessionPersistence
     ctx.loader.builtins['dsh-llm'] = LlmRuntime
     ctx.loader.builtins['dsh-llm-request-record'] = SessionRequestRecordProvider
@@ -196,6 +199,9 @@ async function mount(home: string, root: string): Promise<Composition> {
       name: 'cordis:dsh-session-persistence-jsonl',
       config: { root, compression: 'none' },
     })
+    // The store constructs a store-owned Session from data this provider created, so the
+    // composition needs `ctx.sessionData` before it can publish one.
+    await ctx.loader.create({ name: 'cordis:dsh-session-data-persisted' })
     await ctx.loader.create({ name: 'cordis:dsh-llm' })
     await ctx.loader.create({
       name: 'cordis:dsh-llm-request-record',
@@ -223,16 +229,11 @@ async function mount(home: string, root: string): Promise<Composition> {
     assert.equal(capture.proxy?.claudeRoute, undefined, 'no mandatory Claude proxy route is published')
     assert.equal(capture.proxy?.httpsProxy, undefined, 'no scheme proxy is published for the Claude origin')
 
-    const session = ctx.sessions.create(SESSION, { meta: { cwd: root } })
-    // The backend publishes this session's `session/event` batches and `session/flush` barriers
-    // through the write handle; without one, a flush has no participating listener and the
-    // recording service could never report a durable record.
-    writer = await ctx.sessionPersistence.create(session.header)
+    const session = await createLiveSession(ctx, SESSION, { cwd: root })
     assert.ok(
       ctx.llm.listProviders().some(provider => provider.id === 'claude'),
       'the shipped plugin registered its Claude route on the composition llm service',
     )
-    const acquired = writer
     let released = false
     return {
       ctx,
@@ -241,31 +242,16 @@ async function mount(home: string, root: string): Promise<Composition> {
       async release() {
         if (released) return
         released = true
-        // The write handle's own failure is reported after the fiber is disposed, so a close
-        // error neither skips disposal nor gets replaced by it.
-        try {
-          await acquired.close()
-        } finally {
-          await ctx.fiber.dispose()
-        }
+        // Disposal closes the Session's own write handle before it detaches the entry, so the
+        // record of every attempt reaches the file. Its failure is reported, not swallowed.
+        await ctx.fiber.dispose()
       },
     }
   } catch (failure) {
-    const cleanup: unknown[] = []
-    if (writer !== undefined) {
-      try {
-        await writer.close()
-      } catch (error) {
-        cleanup.push(error)
-      }
-    }
     try {
       await ctx.fiber.dispose()
-    } catch (error) {
-      cleanup.push(error)
-    }
-    if (cleanup.length > 0) {
-      throw new AggregateError([failure, ...cleanup], 'the composition failed to mount and its cleanup also failed')
+    } catch (cleanup) {
+      throw new AggregateError([failure, cleanup], 'the composition failed to mount and its cleanup also failed')
     }
     throw failure
   }
