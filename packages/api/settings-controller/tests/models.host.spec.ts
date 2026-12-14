@@ -6,7 +6,8 @@ import LlmRuntime, { LlmAdapter, type ReasoningEffortId } from '@deepseek-ai/dsh
 import type {
   GenerateOptions, LlmModelInfo, LlmModelReasoningInfo, LlmProviderInfo, LlmResolvedModelInfo, StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import { ModelController } from '../src/models.ts'
+import { ModelController, ModelControllerConfigSchema } from '../src/models.ts'
+import SettingsController from '../src/index.ts'
 import { configurationFixture } from '../../../settings/settings/tests/configuration-fixture.ts'
 import type { ModelCatalogSelection } from '../src/types.ts'
 
@@ -58,6 +59,9 @@ const REASONING: LlmModelReasoningInfo = {
 async function boot(options: {
   readonly settings?: object
   readonly credentials?: object
+  readonly catalogProviderTimeoutMs?: number
+  readonly catalogCacheTtlMs?: number
+  readonly catalogStaleFallbackMs?: number
 } = {}) {
   const ctx = new Context()
   let selection: ModelCatalogSelection = { provider: 'deepseek-official', model: 'deepseek-chat' }
@@ -68,7 +72,12 @@ async function boot(options: {
   } as never)
   if (options.settings !== undefined) ctx.provide('settings', options.settings as never)
   if (options.credentials !== undefined) ctx.provide('credentials', options.credentials as never)
-  await ctx.plugin(ModelController)
+  const config = {
+    ...(options.catalogProviderTimeoutMs === undefined ? {} : { catalogProviderTimeoutMs: options.catalogProviderTimeoutMs }),
+    ...(options.catalogCacheTtlMs === undefined ? {} : { catalogCacheTtlMs: options.catalogCacheTtlMs }),
+    ...(options.catalogStaleFallbackMs === undefined ? {} : { catalogStaleFallbackMs: options.catalogStaleFallbackMs }),
+  }
+  await ctx.plugin(ModelController, Object.keys(config).length === 0 ? undefined : config)
   return { ctx, models: ctx.modelController }
 }
 
@@ -164,6 +173,224 @@ describe('models catalog', () => {
         { id: 'string-failure', name: 'String Failure', message: 'string catalog failure' },
       ])
     } finally { await ctx.fiber.dispose() }
+  })
+
+  it('isolates hanging listModels and resolveModel providers at catalogProviderTimeoutMs without starving healthy providers', async () => {
+    const { ctx, models } = await boot({ catalogProviderTimeoutMs: 40 })
+    let abortedResolve = false
+    const lateReject = Promise.withResolvers<readonly LlmModelInfo[]>()
+    ctx.llm.registerAdapter(['healthy'], new CatalogAdapter('Healthy', [
+      { provider: 'healthy', id: 'fast-model', name: 'Fast Model' },
+    ]))
+    ctx.llm.registerAdapter(['stalled-list'], new class extends CatalogAdapter {
+      override listModels(): Promise<readonly LlmModelInfo[]> {
+        return lateReject.promise
+      }
+    }('Stalled List', []))
+    ctx.llm.registerAdapter(['stalled-resolve'], new class extends CatalogAdapter {
+      override resolveModel(_provider: string, _model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            abortedResolve = true
+            reject(signal.reason instanceof Error ? signal.reason : new Error('aborted'))
+          }, { once: true })
+        })
+      }
+    }('Stalled Resolve', [{ provider: 'stalled-resolve', id: 'slow-meta', name: 'Slow Meta' }]))
+    try {
+      const catalog = await models.catalog()
+      expect(catalog.groups).toEqual([
+        { id: 'healthy', name: 'Healthy', models: [{ id: 'fast-model', name: 'Fast Model' }] },
+      ])
+      expect(catalog.failures).toEqual([
+        { id: 'stalled-list', name: 'Stalled List', message: 'model catalog load timed out after 40ms' },
+        { id: 'stalled-resolve', name: 'Stalled Resolve', message: 'model catalog load timed out after 40ms' },
+      ])
+      expect(abortedResolve).toBe(true)
+      // Late rejection after timeout settles cleanly without unhandled rejection.
+      lateReject.reject(new Error('late transport failure'))
+      await Promise.resolve()
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('validates catalogProviderTimeoutMs and forwards it through SettingsController', async () => {
+    expect(() => ModelControllerConfigSchema({ catalogProviderTimeoutMs: 0 })).toThrow()
+    expect(() => ModelControllerConfigSchema({ catalogProviderTimeoutMs: 1.5 })).toThrow()
+    expect(() => ModelControllerConfigSchema({ catalogCacheTtlMs: -1 })).toThrow()
+    expect(() => ModelControllerConfigSchema({ catalogStaleFallbackMs: -1 })).toThrow()
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    ctx.provide('agentDefaultModel', {
+      currentSelection: () => ({ provider: 'healthy', model: 'fast-model' }),
+      saveSelection: () => Promise.resolve(),
+    } as never)
+    await ctx.plugin(SettingsController, {
+      catalogProviderTimeoutMs: 30,
+      catalogCacheTtlMs: 60_000,
+      catalogStaleFallbackMs: 20,
+    })
+    ctx.llm.registerAdapter(['healthy'], new CatalogAdapter('Healthy', [
+      { provider: 'healthy', id: 'fast-model', name: 'Fast Model' },
+    ]))
+    ctx.llm.registerAdapter(['hung'], new class extends CatalogAdapter {
+      override listModels(): Promise<readonly LlmModelInfo[]> { return new Promise(() => {}) }
+    }('Hung', []))
+    try {
+      const catalog = await ctx.modelController.catalog()
+      expect(catalog.groups).toHaveLength(1)
+      expect(catalog.failures).toEqual([
+        { id: 'hung', name: 'Hung', message: 'model catalog load timed out after 30ms' },
+      ])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('serves fresh and TTL-expired catalogs from Host memory with SWR, live default stamping, and opt-out at TTL=0', async () => {
+    let version = 1
+    let listCalls = 0
+    const { ctx, models } = await boot({ catalogCacheTtlMs: 50, catalogStaleFallbackMs: 0 })
+    ctx.llm.registerAdapter(['fast'], new class extends CatalogAdapter {
+      override listModels(): Promise<readonly LlmModelInfo[]> {
+        listCalls += 1
+        return Promise.resolve([{ provider: 'fast', id: `m-${version}`, name: `Model ${version}` }])
+      }
+    }('Fast', []))
+    try {
+      const first = await models.catalog()
+      expect(first.groups[0]?.models[0]?.id).toBe('m-1')
+      expect(listCalls).toBe(1)
+
+      // Default selection updates are stamped live even on a cached hit.
+      await ctx.agentDefaultModel.saveSelection({ provider: 'fast', model: 'm-1' })
+      const warm = await models.catalog()
+      expect(warm.default).toEqual({ provider: 'fast', model: 'm-1' })
+      expect(listCalls).toBe(1)
+
+      // After TTL expiry, catalog() returns stale immediately and triggers one background SWR refresh.
+      version = 2
+      const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 100)
+      try {
+        const swr = await models.catalog()
+        expect(swr.groups[0]?.models[0]?.id).toBe('m-1')
+        // Calling again while SWR is in-flight does not start a second background refresh.
+        await models.catalog()
+        await vi.waitFor(() => { expect(listCalls).toBe(2) })
+      } finally { now.mockRestore() }
+      await vi.waitFor(async () => {
+        expect((await models.catalog()).groups[0]?.models[0]?.id).toBe('m-2')
+      })
+    } finally { await ctx.fiber.dispose() }
+
+    // catalogCacheTtlMs=0 disables caching and builds live on every call.
+    let uncachedCalls = 0
+    const liveBoot = await boot({ catalogCacheTtlMs: 0 })
+    liveBoot.ctx.llm.registerAdapter(['live'], new class extends CatalogAdapter {
+      override listModels(): Promise<readonly LlmModelInfo[]> {
+        uncachedCalls += 1
+        return Promise.resolve([{ provider: 'live', id: 'm', name: 'M' }])
+      }
+    }('Live', []))
+    try {
+      await liveBoot.models.catalog()
+      await liveBoot.models.catalog()
+      expect(uncachedCalls).toBe(2)
+    } finally { await liveBoot.ctx.fiber.dispose() }
+  })
+
+  it('falls back to cached catalog on slow invalidated refresh, reuses last-known-good groups on timeout, prunes removed providers, and pre-warms at startup', async () => {
+    let slowGate: ReturnType<typeof Promise.withResolvers<readonly LlmModelInfo[]>> | undefined
+    let hangOnNext = false
+    let modelId = 'v1'
+    const { ctx, models } = await boot({
+      catalogProviderTimeoutMs: 40,
+      catalogCacheTtlMs: 60_000,
+      catalogStaleFallbackMs: 15,
+    })
+    const disposeExtra = ctx.llm.registerAdapter(['extra'], new CatalogAdapter('Extra', [
+      { provider: 'extra', id: 'e1', name: 'E1' },
+    ]))
+    ctx.llm.registerAdapter(['primary'], new class extends CatalogAdapter {
+      override listModels(): Promise<readonly LlmModelInfo[]> {
+        if (hangOnNext) return new Promise(() => {})
+        if (slowGate !== undefined) return slowGate.promise
+        return Promise.resolve([{ provider: 'primary', id: modelId, name: modelId }])
+      }
+    }('Primary', []))
+    try {
+      expect((await models.catalog()).groups.map(g => g.id)).toEqual(['extra', 'primary'])
+
+      // Explicit invalidation + slow provider returns cached snapshot at catalogStaleFallbackMs while refresh completes in background.
+      slowGate = Promise.withResolvers()
+      modelId = 'v2'
+      ctx.emit('llm/models-updated', 'primary')
+      const fallback = await models.catalog()
+      expect(fallback.groups.find(g => g.id === 'primary')?.models[0]?.id).toBe('v1')
+      // A concurrent invalidation during the in-flight build keeps dirty=true until a fresh build finishes.
+      ctx.emit('llm/models-updated', 'primary')
+      slowGate.resolve([{ provider: 'primary', id: 'v2', name: 'v2' }])
+      slowGate = undefined
+      const afterInvalidation = await models.catalog()
+      expect(afterInvalidation.groups.find(g => g.id === 'primary')?.models[0]?.id).toBe('v2')
+
+      // Unregistering 'extra' prunes it from lastKnownGroups; timing out 'primary' reuses its last-known-good group.
+      disposeExtra()
+      hangOnNext = true
+      const { ctx: noFallbackCtx, models: noFallbackModels } = await boot({
+        catalogProviderTimeoutMs: 30,
+        catalogCacheTtlMs: 60_000,
+        catalogStaleFallbackMs: 0,
+      })
+      let hangPrimary = false
+      const disposeSecond = noFallbackCtx.llm.registerAdapter(['removable'], new CatalogAdapter('Removable', [
+        { provider: 'removable', id: 'r1', name: 'R1' },
+      ]))
+      noFallbackCtx.llm.registerAdapter(['primary'], new class extends CatalogAdapter {
+        override listModels(): Promise<readonly LlmModelInfo[]> {
+          if (hangPrimary) return new Promise(() => {})
+          return Promise.resolve([{ provider: 'primary', id: 'v2', name: 'v2' }])
+        }
+      }('Primary', []))
+      try {
+        expect((await noFallbackModels.catalog()).groups.map(g => g.id)).toEqual(['removable', 'primary'])
+        disposeSecond()
+        hangPrimary = true
+        const recovered = await noFallbackModels.catalog()
+        expect(recovered.groups.map(g => g.id)).toEqual(['primary'])
+        expect(recovered.groups[0]?.models[0]?.id).toBe('v2')
+        expect(recovered.failures).toEqual([])
+      } finally { await noFallbackCtx.fiber.dispose() }
+    } finally { await ctx.fiber.dispose() }
+
+    // Disposing while a build is in flight ignores the late settlement cleanly.
+    const late = Promise.withResolvers<readonly LlmModelInfo[]>()
+    const disposedBoot = await boot({ catalogCacheTtlMs: 60_000 })
+    disposedBoot.ctx.llm.registerAdapter(['late'], new class extends CatalogAdapter {
+      override listModels(): Promise<readonly LlmModelInfo[]> { return late.promise }
+    }('Late', []))
+    const pending = disposedBoot.models.catalog()
+    await disposedBoot.ctx.fiber.dispose()
+    late.resolve([{ provider: 'late', id: 'm', name: 'M' }])
+    await pending
+
+    // Startup pre-warm populates the cache when providers are already registered before ModelController mounts.
+    let prewarmCalls = 0
+    const prewarmCtx = new Context()
+    await prewarmCtx.plugin(LlmRuntime)
+    prewarmCtx.provide('agentDefaultModel', {
+      currentSelection: () => ({ provider: 'prewarm', model: 'm1' }),
+      saveSelection: () => Promise.resolve(),
+    } as never)
+    prewarmCtx.llm.registerAdapter(['prewarm'], new class extends CatalogAdapter {
+      override listModels(): Promise<readonly LlmModelInfo[]> {
+        prewarmCalls += 1
+        return Promise.resolve([{ provider: 'prewarm', id: 'm1', name: 'M1' }])
+      }
+    }('Prewarm', []))
+    await prewarmCtx.plugin(ModelController, { catalogCacheTtlMs: 60_000 })
+    try {
+      await vi.waitFor(() => { expect(prewarmCalls).toBe(1) })
+      expect((await prewarmCtx.modelController.catalog()).groups[0]?.id).toBe('prewarm')
+      expect(prewarmCalls).toBe(1)
+    } finally { await prewarmCtx.fiber.dispose() }
   })
 })
 

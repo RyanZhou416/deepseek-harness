@@ -18,11 +18,25 @@ import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typer
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { z } from 'zod'
 import { CredentialsController } from './credentials.ts'
-import { ModelController } from './models.ts'
+import {
+  DEFAULT_CATALOG_CACHE_TTL_MS,
+  DEFAULT_CATALOG_PROVIDER_TIMEOUT_MS,
+  DEFAULT_CATALOG_STALE_FALLBACK_MS,
+  ModelController,
+  ModelControllerConfigSchema,
+  type ModelControllerConfig,
+} from './models.ts'
 import type { SettingsDocumentOpenValue } from './types.ts'
 
 export { CredentialsController } from './credentials.ts'
-export { ModelController } from './models.ts'
+export {
+  DEFAULT_CATALOG_CACHE_TTL_MS,
+  DEFAULT_CATALOG_PROVIDER_TIMEOUT_MS,
+  DEFAULT_CATALOG_STALE_FALLBACK_MS,
+  ModelController,
+  ModelControllerConfigSchema,
+} from './models.ts'
+export type { ModelControllerConfig } from './models.ts'
 export type * from './types.ts'
 
 const settingsNamespaceRequestSchema = z.object({ ns: z.string().min(1) })
@@ -75,6 +89,7 @@ declare module '@deepseek-ai/cordis' {
  * `settings/conflict` or `settings/rejected` with the service's message.
  */
 export class SettingsController extends TypertRemoteService {
+  static Config = ModelControllerConfigSchema
   private readonly openTextFile: (path: string, signal: AbortSignal) => Promise<void>
 
   /**
@@ -84,12 +99,18 @@ export class SettingsController extends TypertRemoteService {
    * missing-provider diagnostic; models is registered only while the LLM
    * registry and the Agent default-model service are present.
    * @param ctx - Host context where settings and credential providers may be mounted.
+   * @param options - deployment configuration and optional test internals.
    */
-  constructor(ctx: Context, internals: SettingsControllerInternals = {}) {
+  constructor(ctx: Context, options: Partial<ModelControllerConfig> & SettingsControllerInternals = {}) {
     super(ctx, 'settingsController', { namespace: 'settings' })
-    this.openTextFile = internals.openTextFile ?? openNativeTextFile
+    this.openTextFile = options.openTextFile ?? openNativeTextFile
     ctx.plugin(CredentialsController)
-    ctx.plugin(ModelController)
+    const modelConfig = ModelControllerConfigSchema({
+      catalogProviderTimeoutMs: options.catalogProviderTimeoutMs ?? DEFAULT_CATALOG_PROVIDER_TIMEOUT_MS,
+      catalogCacheTtlMs: options.catalogCacheTtlMs ?? DEFAULT_CATALOG_CACHE_TTL_MS,
+      catalogStaleFallbackMs: options.catalogStaleFallbackMs ?? DEFAULT_CATALOG_STALE_FALLBACK_MS,
+    })
+    ctx.plugin(ModelController, modelConfig)
   }
 
   /**

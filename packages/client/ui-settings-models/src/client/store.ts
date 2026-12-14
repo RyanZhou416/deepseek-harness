@@ -301,25 +301,32 @@ export class ModelsSettingsStore {
         credential: undefined,
       }
     })
-    if (rows.some(row => row.entry.provider === 'deepseek-account')) {
-      const catalog = await this.ctx.remote.models.catalog()
-      for (const row of rows) {
-        if (row.entry.provider === 'deepseek-account') row.accountAvailable = catalog.ok
-          && catalog.value.groups.some(group => group.id === 'deepseek-account' && group.models.length > 0)
-      }
-    }
     const refs = [...new Set(rows.filter(row => row.entry.provider !== 'deepseek-account').flatMap(row =>
       row.apiKeyEnv === undefined ? [deriveKeyRef(row.entry.provider), ...row.entry.nativeAuth?.env ?? []] : [row.apiKeyEnv]))]
     const credentials: Record<string, CredentialInfo> = {}
     let credentialError: string | null = null
-    // credentials.describe accepts at most 64 references per request.
-    for (let index = 0; index < refs.length; index += 64) {
-      const response = await this.ctx.remote.credentials.describe(refs.slice(index, index + 64))
-      // Credential state is an enrichment for the Models page: a failure
-      // degrades the badge instead of failing the load. The onboarding
-      // projection below retains the failure distinction.
-      if (response.ok) Object.assign(credentials, response.value)
-      else { credentialError = response.error.message; break }
+    const needsAccountCatalog = rows.some(row => row.entry.provider === 'deepseek-account')
+    const describeCredentials = async (): Promise<void> => {
+      // credentials.describe accepts at most 64 references per request.
+      for (let index = 0; index < refs.length; index += 64) {
+        const response = await this.ctx.remote.credentials.describe(refs.slice(index, index + 64))
+        // Credential state is an enrichment for the Models page: a failure
+        // degrades the badge instead of failing the load. The onboarding
+        // projection below retains the failure distinction.
+        if (response.ok) Object.assign(credentials, response.value)
+        else { credentialError = response.error.message; break }
+      }
+    }
+    const [catalog] = await Promise.all([
+      needsAccountCatalog ? this.ctx.remote.models.catalog() : Promise.resolve(undefined),
+      describeCredentials(),
+    ])
+    if (catalog !== undefined) {
+      const available = catalog.ok
+        && catalog.value.groups.some(group => group.id === 'deepseek-account' && group.models.length > 0)
+      for (const row of rows) {
+        if (row.entry.provider === 'deepseek-account') row.accountAvailable = available
+      }
     }
     if (generation !== this.generation) return
     this.store.update((s) => {
