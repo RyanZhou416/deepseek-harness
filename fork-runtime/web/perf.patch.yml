@@ -103,3 +103,13 @@
     writeEveryEvents: 200
     writeIntervalMs: 5000
     compactionStartDelayMs: 300000
+
+# Keep model list opening at millisecond latency: warm the catalog on Host
+# readiness, serve fresh/SWR snapshots from Host memory, fall back to the
+# cached catalog within 150 ms if an invalidated refresh hits a slow upstream,
+# and bound any cold stalled provider to 3 s instead of 10 s.
+- id: settings-controller
+  config:
+    catalogProviderTimeoutMs: 3000
+    catalogCacheTtlMs: 300000
+    catalogStaleFallbackMs: 150

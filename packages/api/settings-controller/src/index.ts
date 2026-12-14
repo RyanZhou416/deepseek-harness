@@ -19,7 +19,9 @@ import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { z } from 'zod'
 import { CredentialsController } from './credentials.ts'
 import {
+  DEFAULT_CATALOG_CACHE_TTL_MS,
   DEFAULT_CATALOG_PROVIDER_TIMEOUT_MS,
+  DEFAULT_CATALOG_STALE_FALLBACK_MS,
   ModelController,
   ModelControllerConfigSchema,
   type ModelControllerConfig,
@@ -28,7 +30,9 @@ import type { SettingsDocumentOpenValue } from './types.ts'
 
 export { CredentialsController } from './credentials.ts'
 export {
+  DEFAULT_CATALOG_CACHE_TTL_MS,
   DEFAULT_CATALOG_PROVIDER_TIMEOUT_MS,
+  DEFAULT_CATALOG_STALE_FALLBACK_MS,
   ModelController,
   ModelControllerConfigSchema,
 } from './models.ts'
@@ -101,10 +105,12 @@ export class SettingsController extends TypertRemoteService {
     super(ctx, 'settingsController', { namespace: 'settings' })
     this.openTextFile = options.openTextFile ?? openNativeTextFile
     ctx.plugin(CredentialsController)
-    const { catalogProviderTimeoutMs } = ModelControllerConfigSchema({
+    const modelConfig = ModelControllerConfigSchema({
       catalogProviderTimeoutMs: options.catalogProviderTimeoutMs ?? DEFAULT_CATALOG_PROVIDER_TIMEOUT_MS,
+      catalogCacheTtlMs: options.catalogCacheTtlMs ?? DEFAULT_CATALOG_CACHE_TTL_MS,
+      catalogStaleFallbackMs: options.catalogStaleFallbackMs ?? DEFAULT_CATALOG_STALE_FALLBACK_MS,
     })
-    ctx.plugin(ModelController, { catalogProviderTimeoutMs })
+    ctx.plugin(ModelController, modelConfig)
   }
 
   /**
