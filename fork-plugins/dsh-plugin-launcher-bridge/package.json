@@ -1,0 +1,41 @@
+{
+  "name": "dsh-plugin-launcher-bridge",
+  "version": "0.1.0-dsh030rc1.1",
+  "private": true,
+  "description": "Trusted loopback bridge between DSH shell sessions, Launcher queued jobs, and ctx.jobs background job notifications",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "dsh": "0.3.0-rc.1"
+  },
+  "main": "src/index.js",
+  "types": "src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src/index.js",
+    "src/index.d.ts",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "test": "node --import ./test/register.mjs --test test/bridge.test.mjs"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.2.0",
+    "@deepseek-ai/dsh-host-webserver": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-jobs": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-shell-env": "0.3.0-rc.1",
+    "@deepseek-ai/schemastery": "^3.20.0"
+  }
+}

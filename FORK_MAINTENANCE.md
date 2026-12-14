@@ -2607,3 +2607,15 @@ Keeps model-list opening at millisecond latency across page reloads, new tabs, S
 **Preservation rule.** Always stamp `catalog.default` from `ctx.agentDefaultModel.currentSelection()` on cached returns; only substitute `lastKnownGroups` on `ProviderCatalogTimeoutError` (never on non-timeout errors or unregistered providers); keep `initializeDefaultModel()` reading live; keep `catalogCacheTtlMs: 0` disabling all caching.
 
 **Focused verification.** 100% per-file coverage on `packages/api/settings-controller/src/models.ts` (`models.host.spec.ts` 14/14), `run-oxlint.ts` (0 warnings, 0 errors), `verify-export-jsdoc.ts`, `pnpm run build:artifacts`, `pnpm run build:check`, `pnpm run test:bench:e2e-interactive`, and `git diff --check`.
+
+### Launcher queue bridge plugin (`fork-plugins/dsh-plugin-launcher-bridge`)
+
+Bridges queued external Launcher executions (build / test / arbitrary CLI commands coordinated over Blackboard V1) into native DSH `ctx.jobs` background jobs without letting an Agent spoof its session identity or waking the Agent while queued or executing:
+
+- **Trusted `ctx.shellEnv` session ticket injection (`fork-plugins/dsh-plugin-launcher-bridge/src/index.js`).** Registers a `shellEnv` contributor injecting `DSH_LAUNCHER_CALLBACK_URL` and an HMAC-SHA256 signed `DSH_LAUNCHER_SESSION_TICKET` bound strictly to `execution.agent.session.header.id` (signed with a persisted `0600` secret file so tickets survive Host restarts). Because `dshEnv` is applied last and inherited `DSH_*` vars are scrubbed by subprocess execution, Agents cannot supply or spoof another session id.
+- **Loopback `/start`, `/finish`, and `/health` ingress onto `ctx.jobs`.** `/start` verifies the ticket, resolves/resumes the owning Agent without waking it, and starts a `kind: 'launcher'` job on `ctx.jobs` that tails Launcher's log file (`JobOutputSource` + `spillPath`) and forwards `ctx.jobs.kill()` cancellations to Launcher's loopback `cancelUrl`. `/finish` settles that job idempotently (including restart-recovery when the Host restarted mid-execution) so `tool-jobs` wakes an idle Agent or injects into a busy Agent identically to native background jobs.
+- **Profile build wiring (`scripts/fork-plugins-build.ts`, `scripts/fork-plugins-build.spec.ts`).** Registered as `launcher-bridge` (`builder: 'copy'`) so `build.cmd` automatically stages and links it into the Web profile alongside `simflow-relay`.
+
+**Preservation rule.** Never accept an unsigned `sessionId` parameter on `/start` or `/finish`; enforce loopback-only remote addresses and loopback-only `cancelUrl` hosts; keep `/start` silent (no `agent.followup` or `agent.send`) so only `/finish` settlement via `ctx.jobs` wakes the owning Agent.
+
+**Focused verification.** `node --import ./test/register.mjs --test test/bridge.test.mjs` (3/3 passed), `vitest run scripts/fork-plugins-build.spec.ts`, `pnpm run build:check`, and `git diff --check`.

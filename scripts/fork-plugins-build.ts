@@ -82,7 +82,7 @@ const WORK_MARKER_FILE = '.fork-plugin-build.json'
 const DEPENDENCY_MARKER_FILE = '.fork-plugin-deps.json'
 
 /** Plugin ids this script stages or copies from the workspace, in installation order. */
-export type PluginId = 'subscriptions' | 'aether-shell' | 'agent-teams' | 'context' | 'relay' | 'simflow-relay' | 'llm-cc-pool'
+export type PluginId = 'subscriptions' | 'aether-shell' | 'agent-teams' | 'context' | 'relay' | 'simflow-relay' | 'launcher-bridge' | 'llm-cc-pool'
 
 /**
  * How a plugin's staged package obtains its runtime files. `copy` stages a
@@ -177,6 +177,17 @@ const PLUGIN_DEFINITIONS = [
     id: 'simflow-relay',
     name: 'dsh-plugin-simflow-relay',
     directory: join(REPOSITORY_ROOT, 'fork-plugins', 'dsh-plugin-simflow-relay'),
+    mode: 'build',
+    builder: 'copy',
+    outputs: ['lib/index.js', 'lib/index.d.ts'],
+    stage: ['cordis.patch.yml', 'README.md'],
+    workCopy: [],
+    installDependencies: false,
+  },
+  {
+    id: 'launcher-bridge',
+    name: 'dsh-plugin-launcher-bridge',
+    directory: join(REPOSITORY_ROOT, 'fork-plugins', 'dsh-plugin-launcher-bridge'),
     mode: 'build',
     builder: 'copy',
     outputs: ['lib/index.js', 'lib/index.d.ts'],
@@ -806,7 +817,7 @@ export function stagedManifest(source: PluginManifest, pluginId: PluginId): Plug
       './package.json': './package.json',
     }
     manifest.files = ['lib/**/*.js', 'cordis.patch.yml']
-  } else if (pluginId === 'simflow-relay') {
+  } else if (pluginId === 'simflow-relay' || pluginId === 'launcher-bridge') {
     // Plain-JavaScript source staged as `lib/`; harness services are peers.
     delete manifest.dependencies
     delete manifest.peerDependenciesMeta

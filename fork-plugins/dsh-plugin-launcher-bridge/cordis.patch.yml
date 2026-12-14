@@ -1,0 +1,9 @@
+# dsh-plugin-launcher-bridge bundle patch: injects trusted DSH callback tickets
+# into shell environments and bridges queued Launcher executions onto ctx.jobs.
+- insert:
+    - id: launcher-bridge
+      name: dsh-plugin-launcher-bridge
+      config:
+        path: /api/launcher-jobs
+        ticketTtlMs: 86400000
+        maxBodyBytes: 65536
