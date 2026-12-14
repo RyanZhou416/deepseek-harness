@@ -1,4 +1,4 @@
-import { describe, expect, it, onTestFinished } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed, ContextSnapshotSection } from '@deepseek-ai/dsh-llm'
@@ -170,5 +170,47 @@ describe('RuntimeContextProjection', () => {
     expect(message.source).toEqual({ kind: SOURCE, form: 'snapshot', sections: contributions })
     session.append('user/message', message, { surfaceOp: 'append' })
     expect(projection.project(contributions)).toBeUndefined()
+  })
+
+  it('restores the newest visible snapshot from a large log without materializing a full event snapshot', async () => {
+    const { ctx, session } = await harness()
+    const retained = session.append('user/message', contextMessage(INITIAL, sections('retained')), { surfaceOp: 'append' })
+    const shadowed = session.append('user/message', contextMessage('shadowed'), { surfaceOp: 'append' })
+    const summary = session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'summary' }],
+      source: { kind: 'test-compaction' },
+    }), {
+      surfaceOp: { op: 'replace', startSeq: shadowed.seq, endSeq: shadowed.seq },
+      sourceEventSeqs: [shadowed.seq],
+    })
+    // The reported large-Session scale: the restore once reversed a snapshot of
+    // every committed event before reading the newest owned message.
+    for (let step = 2; step < 180_002; step += 1) {
+      session.append('step/start', { turn: 1, step })
+    }
+
+    const snapshotEvents = vi.spyOn(session, 'snapshotEvents')
+    const projection = new RuntimeContextProjection(ctx, session)
+    expect(snapshotEvents).not.toHaveBeenCalled()
+    snapshotEvents.mockRestore()
+
+    expect(session.surface.nodes).toEqual([retained.seq, summary.seq])
+    expect(projection.project(sections('retained'))).toBeUndefined()
+  })
+
+  it('uses the checkpointed hadSnapshot flag without scanning below surface nodes', async () => {
+    const { ctx, session } = await harness()
+    session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } }), {
+      surfaceOp: 'append',
+    })
+    const eventAt = vi.spyOn(session, 'eventAt')
+    const seen = new RuntimeContextProjection(ctx, session, true)
+    expect(seen.project(sections('next'))?.content).toEqual([{ type: 'text', text: UPDATED }])
+    const unseen = new RuntimeContextProjection(ctx, session, false)
+    expect(unseen.project([])).toBeUndefined()
+    expect(unseen.project(sections('retained'))?.content).toEqual([{ type: 'text', text: INITIAL }])
+    // Only the single visible surface node was inspected per construction.
+    expect(eventAt).toHaveBeenCalledTimes(2)
+    eventAt.mockRestore()
   })
 })

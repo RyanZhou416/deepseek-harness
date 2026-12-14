@@ -1438,4 +1438,46 @@ describe('user-explicit invocation injection', () => {
       .map(message => (message.source as { name: string }).name)
     expect(invoked).toEqual(['shared-skill'])
   })
+
+  it('activates and tracks compacted catalog history when sessionProjections is not mounted', async () => {
+    const home = await tempDir('standalone-no-projections')
+    const ctx = new Context()
+    provideWorkingDirectoryFixture(ctx, home)
+    ctx.provide('agents', {} as never)
+    ctx.provide('tools', { register: () => () => {} } as never)
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SkillRegistry)
+    await ctx.plugin(SkillFileSystem, { dshHome: join(home, '.dsh'), agentsHome: join(home, '.agents'), watch: false })
+    await ctx.plugin(toolSkill)
+
+    const agent = await agentForCwd(ctx, home)
+    // Never published and no skills: stays silent (published: false fallback).
+    const initial = await proposeStep(ctx, agent, [])
+    if (initial.kind !== 'enter') throw new Error('expected enter')
+    expect(initial.messages).toHaveLength(0)
+
+    // Publish a skill catalog, then compact it off the visible surface and remove all skills.
+    ctx.skills.register({ name: 'ephemeral-skill', description: 'Temporary', source: 'runtime', content: 'body' })
+    const first = await proposeStep(ctx, agent, [])
+    if (first.kind !== 'enter') throw new Error('expected enter')
+    expect(first.messages).toHaveLength(1)
+    const appended = agent.session.append('user/message', first.messages[0]!, { surfaceOp: 'append' })
+    const malformed = agent.session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'malformed catalog' }],
+      source: { kind: 'skill-catalog', form: 'catalog', entries: 'bad' } as never,
+    }), { surfaceOp: 'append' })
+    agent.session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'summary' }],
+      source: checkpointSource('cmp-standalone'),
+    }), {
+      surfaceOp: { op: 'replace', startSeq: appended.seq, endSeq: malformed.seq },
+      sourceEventSeqs: [appended.seq, malformed.seq],
+    })
+
+    // Without sessionProjections, fallback scan detects the compacted catalog and emits an update.
+    const updated = await proposeStep(ctx, agent, [])
+    if (updated.kind !== 'enter') throw new Error('expected enter')
+    expect(updated.messages).toHaveLength(1)
+    expect(JSON.stringify(updated.messages[0]?.content)).toContain('The available skill catalog changed')
+  })
 })

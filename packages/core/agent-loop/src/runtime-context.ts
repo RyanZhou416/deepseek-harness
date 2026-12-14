@@ -5,10 +5,12 @@
 
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed, ContextSnapshotSection } from '@deepseek-ai/dsh-llm'
-import type { Session, SessionEvent, SessionSeq, UserMessage } from '@deepseek-ai/dsh-session'
-import { isReplacementSurfaceEvent } from '@deepseek-ai/dsh-session'
+import type { Session, UserMessage } from '@deepseek-ai/dsh-session'
+import { isReplacementSurfaceEvent, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 import { deepEqualJson } from '@deepseek-ai/dsh-util-values'
 import type { Context } from '@deepseek-ai/cordis'
+import { z } from 'zod'
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     'runtime-context': { kind: 'runtime-context' } & ContextFormed
@@ -27,11 +29,18 @@ function sectionsOf(message: UserMessage): readonly ContextSnapshotSection[] | u
   return message.source.kind === SOURCE && message.source.form === 'snapshot' ? message.source.sections : undefined
 }
 
-/** Committed events from the newest backward; the restore scans stop at the first match. */
-function eventsNewestFirst(session: Session): readonly SessionEvent[] {
-  // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-  return session.snapshotEvents().toReversed()
-}
+/**
+ * Host-only checkpointed projection recording whether a Session has ever committed
+ * a `runtime-context` snapshot so resume inspects only visible surface nodes
+ * instead of copying and scanning the entire Session log.
+ */
+export const runtimeContextProjectionDefinition = {
+  key: 'runtimeContext',
+  init: () => false,
+  apply: (seen, event) => seen || (event.type === 'user/message' && isOwned(event.data)),
+  stateVersion: 1,
+  stateSchema: z.boolean(),
+} satisfies ProjectionDefinition<'runtimeContext', boolean>
 
 /** Tracks the last retained runtime-context snapshot without owning its commit. */
 export class RuntimeContextProjection {
@@ -42,15 +51,36 @@ export class RuntimeContextProjection {
    * Restore projection state once, then follow authoritative session events.
    * @param ctx - agent-scoped event context.
    * @param session - session receiving projected messages.
+   * @param hadSnapshot - optional pre-folded boolean from {@link runtimeContextProjectionDefinition}
+   *   indicating whether any `runtime-context` message ever existed in the log; when supplied,
+   *   restoration inspects only visible surface nodes instead of scanning full log history.
    */
-  constructor(ctx: Context, session: Session) {
-    const surface = new Set(session.surface.nodes)
-    for (const event of eventsNewestFirst(session)) {
-      if (event.type !== 'user/message' || !isOwned(event.data)) continue
-      this.retained ??= null
-      if (surface.has(event.seq)) {
+  constructor(ctx: Context, session: Session, hadSnapshot?: boolean) {
+    const nodes = session.surface.nodes
+    // Walk only visible surface nodes newest-first instead of copying the full committed log.
+    for (let index = nodes.length - 1; index >= 0; index -= 1) {
+      const seq = nodes[index] as SessionSeq
+      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+      const event = session.eventAt(seq)
+      if (event?.type === 'user/message' && isOwned(event.data)) {
         this.retained = { seq: event.seq, sections: sectionsOf(event.data) }
         break
+      }
+    }
+    if (this.retained === undefined) {
+      if (hadSnapshot !== undefined) {
+        this.retained = hadSnapshot ? null : undefined
+      } else {
+        // Standalone callers without the registered projection scan history
+        // only to learn whether an earlier compacted snapshot existed.
+        for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
+          // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+          const event = session.eventAt(SessionSeq(seq))
+          if (event?.type === 'user/message' && isOwned(event.data)) {
+            this.retained = null
+            break
+          }
+        }
       }
     }
 
