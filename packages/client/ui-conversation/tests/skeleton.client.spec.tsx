@@ -1136,6 +1136,67 @@ describe('ConversationRoot resident composer', () => {
       ['--dsh-composer-height', '180px'], ['--dsh-conversation-viewport-height', '452px'],
     ])
     expect(write.mock.calls).toEqual([['--dsh-conversation-viewport-width', '993px']])
+    // Zero-size reports while hidden (e.g. Activity mode="hidden") retain the last non-zero measurements.
+    Object.defineProperty(seat, 'offsetHeight', { value: 0, configurable: true })
+    Object.defineProperty(scrollport, 'clientHeight', { value: 0, configurable: true })
+    Object.defineProperty(scrollport, 'clientWidth', { value: 0, configurable: true })
+    fireResize(seat)
+    expect(publish.mock.calls).toEqual([
+      ['--dsh-composer-height', '180px'], ['--dsh-conversation-viewport-height', '452px'],
+    ])
+    expect(write.mock.calls).toEqual([['--dsh-conversation-viewport-width', '993px']])
+    // Column-width observer skips duplicate widths and hidden zero widths after a positive width.
+    const colWrite = vi.spyOn(body.style, 'setProperty')
+    act(() => { fireResize(body, 1100) })
+    expect(colWrite).toHaveBeenCalledWith('--dsh-conversation-column-width', '1100px')
+    colWrite.mockClear()
+    act(() => { fireResize(body, 1100) })
+    act(() => { fireResize(body, 0) })
+    expect(colWrite).not.toHaveBeenCalled()
+  })
+
+  it('mirrors active view scrollport markers onto scrollBody and body without observing composer edits', async () => {
+    const b = mount(sessionSnapshotOf())
+    const body = b.view.container.querySelector('[data-conversation-content]') as HTMLElement
+    const scrollport = b.view.container.querySelector('[data-conversation-scroll]') as HTMLElement
+    const seat = b.view.container.querySelector('[data-composer-seat]') as HTMLElement
+    const active = document.createElement('div')
+    active.setAttribute('data-conversation-view-active', '')
+    const marker = document.createElement('div')
+    marker.setAttribute('data-conversation-composer-overlay', '')
+    marker.setAttribute('data-conversation-overscroll', 'none')
+    marker.setAttribute('data-conversation-scroll-anchor', 'none')
+    const probe = document.createElement('div')
+    probe.setAttribute('data-session-panel-moving', '')
+    active.append(marker, probe)
+    scrollport.insertBefore(active, seat)
+    await Promise.resolve()
+    expect(scrollport.hasAttribute('data-composer-overlay')).toBe(true)
+    expect(body.hasAttribute('data-composer-overlay')).toBe(true)
+    expect(scrollport.hasAttribute('data-overscroll-none')).toBe(true)
+    expect(scrollport.hasAttribute('data-scroll-anchor-none')).toBe(true)
+    expect(scrollport.hasAttribute('data-session-panel-moving')).toBe(true)
+
+    marker.removeAttribute('data-conversation-scroll-anchor')
+    probe.removeAttribute('data-session-panel-moving')
+    await Promise.resolve()
+    expect(scrollport.hasAttribute('data-scroll-anchor-none')).toBe(false)
+    expect(scrollport.hasAttribute('data-session-panel-moving')).toBe(false)
+
+    // Composer DOM edits do not disturb mirrored flags.
+    const spy = vi.spyOn(scrollport, 'querySelector')
+    const noise = document.createElement('span')
+    seat.append(noise)
+    await Promise.resolve()
+    expect(spy).not.toHaveBeenCalled()
+    spy.mockRestore()
+    noise.remove()
+
+    active.remove()
+    await Promise.resolve()
+    expect(scrollport.hasAttribute('data-composer-overlay')).toBe(false)
+    expect(body.hasAttribute('data-composer-overlay')).toBe(false)
+    expect(scrollport.hasAttribute('data-overscroll-none')).toBe(false)
   })
 
   it('forwards wheel scrolling from a width handle to the transcript', () => {

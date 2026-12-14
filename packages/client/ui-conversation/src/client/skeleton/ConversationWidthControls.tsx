@@ -184,19 +184,30 @@ export function ConversationWidthControls({ container, phase }: ConversationWidt
     // The axis registers these inputs without inheritance, so they belong on the body that derives from them.
     container.style.setProperty('--dsh-conversation-column-width', `${column}px`)
     const preference = readWidthPreference()
-    if (preference === null) container.style.removeProperty('--dsh-chat-user-width')
-    else container.style.setProperty('--dsh-chat-user-width', `${resolveContentWidth(column, preference)}px`)
+    if (preference === null) {
+      if (container.style.getPropertyValue('--dsh-chat-user-width') !== '') {
+        container.style.removeProperty('--dsh-chat-user-width')
+      }
+    } else {
+      container.style.setProperty('--dsh-chat-user-width', `${resolveContentWidth(column, preference)}px`)
+    }
   }, [])
 
   useLayoutEffect(() => {
     if (container === null) return
+    let lastColumn = container.offsetWidth
     const observer = new ResizeObserver((entries) => {
       for (const entry of entries) {
-        for (const size of entry.borderBoxSize) publishWidths(container, Math.round(size.inlineSize))
+        for (const size of entry.borderBoxSize) {
+          const nextColumn = Math.round(size.inlineSize)
+          if (nextColumn === lastColumn || (nextColumn === 0 && lastColumn > 0)) continue
+          lastColumn = nextColumn
+          publishWidths(container, nextColumn)
+        }
       }
     })
     observer.observe(container, { box: 'border-box' })
-    publishWidths(container, container.offsetWidth)
+    publishWidths(container, lastColumn)
     return () => { observer.disconnect() }
   }, [container, publishWidths])
 

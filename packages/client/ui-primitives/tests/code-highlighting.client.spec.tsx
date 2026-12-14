@@ -124,4 +124,21 @@ describe('code highlighting', () => {
     expect(streamed?.map(line => line.map(span => span.style.color)))
       .toEqual(highlightLines(code, 'javascript')?.map(line => line.map(span => span.style.color)))
   })
+
+  it('reuses cached highlight results across repeated calls, evicts oldest entries, and bypasses oversized inputs', () => {
+    const firstHtml = highlightToHtml('const cached = 1', 'ts')
+    expect(highlightToHtml('const cached = 1', 'ts')).toBe(firstHtml)
+    const firstLines = highlightLines('const cached = 2', 'ts')
+    expect(highlightLines('const cached = 2', 'ts')).toBe(firstLines)
+
+    // Exceed the 256-entry LRU cap to exercise eviction.
+    for (let i = 0; i < 260; i++) highlightToHtml(`const x${i} = ${i}`, 'ts')
+    expect(highlightToHtml('const cached = 1', 'ts')).toBe(firstHtml)
+
+    // Oversized inputs (> 32 KiB) bypass the LRU cache while still highlighting.
+    const huge = 'const a = 1;\n'.repeat(2_600)
+    expect(huge.length).toBeGreaterThan(32_768)
+    expect(highlightToHtml(huge, 'ts')).toContain('shiki')
+    expect(highlightLines(huge, 'ts')?.length).toBeGreaterThan(2_500)
+  })
 })

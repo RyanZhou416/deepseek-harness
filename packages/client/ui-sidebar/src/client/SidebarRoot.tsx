@@ -183,6 +183,11 @@ export function SidebarRoot({
     return () => { window.clearTimeout(timer) }
   }, [collapsed, drawer])
   const windowsTitlebar = document.documentElement.hasAttribute('data-windows-titlebar')
+  useLayoutEffect(() => {
+    const root = document.documentElement
+    root.toggleAttribute('data-windows-sidebar-collapsed', collapsed)
+    return () => { root.removeAttribute('data-windows-sidebar-collapsed') }
+  }, [collapsed])
   const wide = drawer || (windowsTitlebar ? !collapsed : !collapsed || !settled)
   const [scrollHandoff] = useState(createScrollHandoff)
   const sectionHookContext = useMemo<SidebarSectionHookContext>(

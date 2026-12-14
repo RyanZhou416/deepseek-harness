@@ -298,22 +298,25 @@ describe('AppFrame', () => {
     expect(queryByTestId('shell.leading-content')).toBeNull()
   })
 
-  it('switches only the keyed main outlet when the active panel changes', () => {
+  it('switches only the keyed main outlet when the active panel changes and retains visited panels', () => {
     selectedSessionTitle = 'Session title'
-    const { instance, frame, slotCalls, getByTestId } = mountFrame()
+    const { instance, frame, slotCalls } = mountFrame()
     const sessionId = selectedSession
     const layoutInfo = instance.getSnapshot().layoutInfo
     for (const panelId of ['panel-a' as MainPanelId, 'panel-b' as MainPanelId, null]) {
       slotCalls.length = 0
       act(() => { instance.actions.selectPanel(panelId) })
-      expect(slotCalls).toEqual([{ key: 'main', props: {}, options: { entryKey: panelId ?? 'conversation' } }])
-      expect(getByTestId('main-content').getAttribute('data-entry-key')).toBe(panelId ?? 'conversation')
+      expect(slotCalls.every(call => call.key === 'main')).toBe(true)
+      const activePane = frame.querySelector('[data-main-panel-active] [data-testid="main-content"]')
+      expect(activePane?.getAttribute('data-entry-key')).toBe(panelId ?? 'conversation')
       expect(instance.getSnapshot().panelInfo).toEqual({ activePanelId: panelId })
       expect(instance.getSnapshot().layoutInfo).toBe(layoutInfo)
       expect(tracks(frame)).toEqual([280, 0])
       expect(selectedSession).toBe(sessionId)
       expect(document.title).toBe(panelId === null ? 'Session title — DSH Local Build' : 'DSH Local Build')
     }
+    // Conversation stays mounted across panel switches so returning avoids remounting the active Session.
+    expect(frame.querySelectorAll('[data-testid="main-content"][data-entry-key="conversation"]')).toHaveLength(1)
   })
 })
 

@@ -380,13 +380,7 @@ export function TrajectoryView({
   const latestSearchLayouts = useRef(searchLayouts)
   latestSearchLayouts.current = searchLayouts
   useEffect(() => {
-    if (!searchIndexInitialized.current) {
-      searchIndexInitialized.current = true
-      if (searchIndex.update(searchLayouts)) {
-        setSearchIndexRevision(revision => revision + 1)
-      }
-      return
-    }
+    if (!searchIndexInitialized.current) return
     if (searchIndexTimer.current !== null) return
     searchIndexTimer.current = setTimeout(() => {
       searchIndexTimer.current = null
@@ -395,6 +389,15 @@ export function TrajectoryView({
       }
     }, SEARCH_INDEX_THROTTLE_MS)
   }, [searchIndex, searchLayouts])
+  const handleSearchQueryChange = useCallback((next: string) => {
+    if (next.trim() !== '' && !searchIndexInitialized.current) {
+      searchIndexInitialized.current = true
+      if (searchIndex.update(latestSearchLayouts.current)) {
+        setSearchIndexRevision(revision => revision + 1)
+      }
+    }
+    setSearchQuery(next)
+  }, [searchIndex])
   useEffect(() => () => {
     if (searchIndexTimer.current !== null) clearTimeout(searchIndexTimer.current)
   }, [])
@@ -585,7 +588,7 @@ export function TrajectoryView({
         allSubCallsCollapsed={allSubCallsCollapsed}
         onToggleAllSubCalls={toggleAllSubCalls}
         searchQuery={searchQuery}
-        onSearchQueryChange={setSearchQuery}
+        onSearchQueryChange={handleSearchQueryChange}
         t={t}
       />
       <TrajectoryTimeline

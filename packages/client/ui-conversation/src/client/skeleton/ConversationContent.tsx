@@ -1,10 +1,21 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import clsx from 'clsx'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { workspaceDisplayTitle } from '@deepseek-ai/dsh-api-workspace-controller/default-workspace'
 import type { ConversationContentProps, ConversationViewsProps, InputZone } from '../contract/slots.ts'
 import { HeroShell, WorkspaceChip, workspaceLabel } from './EmptyHero.tsx'
 import css from './ConversationRoot.module.css'
+
+/** Subscribes to per-keystroke input state in isolation so typing never re-renders the transcript body. */
+const ConversationInputDock = memo(function ConversationInputDock({
+  session, useInput, renderSlot,
+}: Pick<ConversationContentProps, 'useInput' | 'renderSlot'> & {
+  readonly session: InputZone['session'] | undefined
+}) {
+  const input = useInput(s => s)
+  if (session === undefined || input === undefined) return null
+  return renderSlot('conversation.input.dock', { session, input })
+})
 
 function ConversationSessionView({ renderSlot }: ConversationViewsProps) {
   return renderSlot('conversation.session', {})
@@ -31,7 +42,6 @@ export function ConversationContent(props: ConversationContentProps) {
   const [body, setBody] = useState<HTMLDivElement | null>(null)
   const pendingInteraction = useSessionStatus(snapshot =>
     sessionId === undefined ? undefined : snapshot.get(sessionId)?.pendingInteraction)
-  const inputState = useInput(s => s)
   const cwd = useSessions(s => sessionId === undefined ? undefined : s.byId[sessionId]?.cwd)
   const workspaces = useWorkspaces(s => s)
   // A plugin this package cannot import (ui-model-selection) says this session cannot
@@ -56,14 +66,70 @@ export function ConversationContent(props: ConversationContentProps) {
   // change it. Callback ref, not an effect; stable identity prevents observer
   // churn while the first blank session fills the resident body outlet.
   const seatObserver = useRef<ResizeObserver | null>(null)
+  const viewFlagsObserver = useRef<MutationObserver | null>(null)
   const seatResizeRef = useCallback((seat: HTMLDivElement | null): void => {
     seatObserver.current?.disconnect()
     seatObserver.current = null
+    viewFlagsObserver.current?.disconnect()
+    viewFlagsObserver.current = null
     const scroller = seat?.parentElement ?? null
     if (seat === null || scroller === null) return
     const content = scroller.closest<HTMLElement>('[data-conversation-content]')
     /* v8 ignore next -- the scroll body renders only inside the Conversation body. */
     if (content === null) return
+    // Mirror active View scrollport markers onto `.scrollBody` and `.body` as direct attributes
+    // so CSS rules never use ancestor `:has(...)` selectors that invalidate the entire transcript
+    // on every composer keystroke or menu DOM insertion.
+    const setFlag = (el: HTMLElement, name: string, active: boolean): void => {
+      if (el.hasAttribute(name) !== active) el.toggleAttribute(name, active)
+    }
+    const syncViewFlags = (): void => {
+      const overlay = scroller.querySelector('[data-conversation-view-active] [data-conversation-composer-overlay]') !== null
+      const overscrollNone = scroller.querySelector("[data-conversation-view-active] [data-conversation-overscroll='none']") !== null
+      const scrollAnchorNone = scroller.querySelector("[data-conversation-view-active] [data-conversation-scroll-anchor='none']") !== null
+      const panelMoving = scroller.querySelector('[data-session-panel-moving]') !== null
+      setFlag(scroller, 'data-composer-overlay', overlay)
+      setFlag(content, 'data-composer-overlay', overlay)
+      setFlag(scroller, 'data-overscroll-none', overscrollNone)
+      setFlag(scroller, 'data-scroll-anchor-none', scrollAnchorNone)
+      setFlag(scroller, 'data-session-panel-moving', panelMoving)
+    }
+    syncViewFlags()
+    const flagObserver = new MutationObserver((records) => {
+      for (const record of records) {
+        if (seat.contains(record.target)) continue
+        if (record.target === scroller && record.type === 'attributes') continue
+        if (record.type === 'attributes') {
+          syncViewFlags()
+          return
+        }
+        for (const node of record.addedNodes) {
+          if (node.nodeType === 1) {
+            syncViewFlags()
+            return
+          }
+        }
+        for (const node of record.removedNodes) {
+          if (node.nodeType === 1) {
+            syncViewFlags()
+            return
+          }
+        }
+      }
+    })
+    flagObserver.observe(scroller, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: [
+        'data-conversation-view-active',
+        'data-conversation-composer-overlay',
+        'data-conversation-overscroll',
+        'data-conversation-scroll-anchor',
+        'data-session-panel-moving',
+      ],
+    })
+    viewFlagsObserver.current = flagObserver
     let width: number | undefined
     // Each measurement is written only when its own value changes: the observer
     // reports both boxes whenever either moves, and repeating a value would
@@ -71,18 +137,22 @@ export function ConversationContent(props: ConversationContentProps) {
     let seatHeight: number | undefined
     let viewportHeight: number | undefined
     seatObserver.current = new ResizeObserver(() => {
-      if (seat.offsetHeight !== seatHeight) {
-        seatHeight = seat.offsetHeight
+      // Read every box measurement before writing any custom property so one write never forces a style pass for the next read.
+      const nextSeatHeight = seat.offsetHeight
+      const nextViewportHeight = scroller.clientHeight
+      const nextWidth = scroller.clientWidth
+      if ((nextSeatHeight > 0 || seatHeight === undefined) && nextSeatHeight !== seatHeight) {
+        seatHeight = nextSeatHeight
         scroller.style.setProperty('--dsh-composer-height', `${seatHeight}px`)
       }
-      if (scroller.clientHeight !== viewportHeight) {
-        viewportHeight = scroller.clientHeight
+      if ((nextViewportHeight > 0 || viewportHeight === undefined) && nextViewportHeight !== viewportHeight) {
+        viewportHeight = nextViewportHeight
         scroller.style.setProperty('--dsh-conversation-viewport-height', `${viewportHeight}px`)
       }
       // The body is an ancestor of the whole transcript: write its property only when the width changes,
-      // not on every report of the composer's height.
-      if (scroller.clientWidth === width) return
-      width = scroller.clientWidth
+      // not on every report of the composer's height, and preserve non-zero widths while hidden under Activity.
+      if ((nextWidth === 0 && width !== undefined) || nextWidth === width) return
+      width = nextWidth
       content.style.setProperty('--dsh-conversation-viewport-width', `${width}px`)
     })
     seatObserver.current.observe(seat)
@@ -106,9 +176,6 @@ export function ConversationContent(props: ConversationContentProps) {
       setPendingWorkspaceId(undefined)
     }
   }, [pendingWorkspaceId, sessionWorkspace?.workspaceId, workspaces.phase, pendingWorkspace])
-
-  const zone: InputZone | undefined =
-    session === undefined || inputState === undefined ? undefined : { session, input: inputState }
 
   // The chip is a selector; label resolution walks the flow top-down:
   //   1. a just-picked workspace (pending) → its title;
@@ -191,7 +258,7 @@ export function ConversationContent(props: ConversationContentProps) {
     <div className={clsx(css.composerStack, hero && css.composerHero)}>
       {hero && <HeroShell t={t} renderSlot={renderSlot} headline={props.headline} standalone={props.variant !== 'embedded'} />}
       {hero && heroWorkspaceRow}
-      {zone !== undefined && renderSlot('conversation.input.dock', zone)}
+      <ConversationInputDock session={session} useInput={useInput} renderSlot={renderSlot} />
       {inputBar}
     </div>
   )

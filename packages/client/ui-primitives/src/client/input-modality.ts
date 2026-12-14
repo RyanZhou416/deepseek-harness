@@ -18,7 +18,10 @@ let pointerOwnsFocus = false
 let keyFocusOrigin: EventTarget | undefined
 
 function publish(): void {
-  document.documentElement.setAttribute(INPUT_MODALITY_ATTRIBUTE, pointerOwnsFocus ? INPUT_MODALITY.pointer : INPUT_MODALITY.keyboard)
+  const next = pointerOwnsFocus ? INPUT_MODALITY.pointer : INPUT_MODALITY.keyboard
+  if (document.documentElement.getAttribute(INPUT_MODALITY_ATTRIBUTE) !== next) {
+    document.documentElement.setAttribute(INPUT_MODALITY_ATTRIBUTE, next)
+  }
 }
 
 /**

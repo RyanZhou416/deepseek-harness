@@ -400,7 +400,7 @@
 
 /* Views that elect a composer overlay (trajectory etc.) own their full-bleed
    scrollers; the strips would sit over their content and steal clicks. */
-.root:has([data-conversation-composer-overlay]) .widthHandle {
+.body[data-composer-overlay] .widthHandle {
   display: none;
 }
 
@@ -623,17 +623,19 @@
    on the Conversation body: the reserve request that the same press sets or
    clears once, as the motion starts, is what changes the padding this rule
    then animates. */
-.scrollBody:has([data-session-panel-moving]) {
+.scrollBody[data-session-panel-moving] {
   transition: padding-inline-end 160ms cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 /* A View turns off the scrollport's overscroll or its scroll anchoring by
-   marking one of its own elements inside it. */
-.scrollBody:has([data-conversation-overscroll='none']) {
+   marking one of its own elements inside it; ConversationContent mirrors those
+   markers onto the scrollport as direct attributes to avoid ancestor :has()
+   subtree invalidation on composer edits. */
+.scrollBody[data-overscroll-none] {
   overscroll-behavior-y: none;
 }
 
-.scrollBody:has([data-conversation-scroll-anchor='none']) {
+.scrollBody[data-scroll-anchor-none] {
   overflow-anchor: none;
 }
 
@@ -679,6 +681,10 @@
      layer has a translucent top, so Chromium renders the seat's text with
      grayscale antialiasing where it would otherwise use LCD text. */
   will-change: transform;
+  /* Already a stacking context and fixed containing block via z-index + will-change;
+     layout/style containment isolates composer typing and trigger-menu layout reads
+     from the transcript above without clipping upward-anchored menus. */
+  contain: layout style;
   /* Scroll anchoring never selects composer content as its anchor. */
   overflow-anchor: none;
   /* Input mask (figma 1205:27463): transcript fades out under a FIXED 36px
@@ -696,7 +702,11 @@
 
 /* Views may opt into a composer overlay while ConversationRoot retains
    ownership of the seat geometry and its active-phase precedence. */
-.scrollBody:has([data-conversation-composer-overlay]) {
+.viewPane:not([hidden]) {
+  display: contents;
+}
+
+.scrollBody[data-composer-overlay] {
   position: relative;
   /* A clipping box nothing scrolls out of, stated as a scroll container on both
      axes rather than `overflow: hidden`: a single-axis scroller computes the
@@ -712,14 +722,14 @@
   scrollbar-gutter: auto;
 }
 
-.scrollBody:has([data-conversation-composer-overlay]) > :global([data-slot='conversation.session']) > .viewArea,
-.scrollBody > :where([data-slot-factory-children='conversation.content:views']) > :global([data-slot='conversation.session']):where(:scope, *) > .viewArea:has([data-conversation-composer-overlay]) {
+.scrollBody[data-composer-overlay] > :global([data-slot='conversation.session']) > .viewArea,
+.scrollBody[data-composer-overlay] > :where([data-slot-factory-children='conversation.content:views']) > :global([data-slot='conversation.session']):where(:scope, *) > .viewArea {
   flex: 1 1 0;
   min-height: 0;
   overflow: hidden;
 }
 
-.scrollBody:has([data-conversation-composer-overlay]) > .composerSeat {
+.scrollBody[data-composer-overlay] > .composerSeat {
   position: absolute;
   /* Chat's seat rides this box's content box, which its own scrolling shortens
      by the bar's width; the overlay seat is against the padding box, so it

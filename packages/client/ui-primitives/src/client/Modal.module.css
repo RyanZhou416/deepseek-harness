@@ -12,6 +12,7 @@
   align-items: center;
   justify-content: center;
   padding: max(24px, var(--dsh-frame-overlay-top, 24px)) 24px;
+  contain: layout style;
 }
 
 /* Only paint excludes the native caption; the root still blocks background clicks. */

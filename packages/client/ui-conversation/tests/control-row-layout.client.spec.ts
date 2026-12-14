@@ -74,28 +74,33 @@ describe('composer control row measurement', () => {
   })
 
   it('remeasures changed text while collapsed without a row resize', async () => {
-    const { row, label, sizes } = fixture()
+    const { row, label, sizes, frame } = fixture()
     sizes.trailing = 100
     label.firstChild!.textContent = 'Short'
     await Promise.resolve()
+    frame()
     expect(row.hasAttribute('data-model-compact')).toBe(false)
     sizes.trailing = 250
     label.replaceChildren('Another long model')
     await Promise.resolve()
+    frame()
     expect(row.hasAttribute('data-model-compact')).toBe(true)
   })
 
   it('accounts for inserted controls and hidden groups', async () => {
-    const { row, tools, sizes } = fixture()
+    const { row, tools, sizes, frame } = fixture()
     tools.hidden = true
     await Promise.resolve()
+    frame()
     expect(row.hasAttribute('data-model-compact')).toBe(false)
     tools.hidden = false
     await Promise.resolve()
+    frame()
     expect(row.hasAttribute('data-model-compact')).toBe(true)
     sizes.tools = 100
     tools.append(document.createElement('button'))
     await Promise.resolve()
+    frame()
     expect(row.hasAttribute('data-model-compact')).toBe(false)
   })
 

@@ -121,7 +121,7 @@ export class ChatViewport {
     const spacer = list.querySelector<HTMLElement>('[data-chat-turn-spacer]')
     const elements = { list, column, scroller, composer, spacer }
     this.elements = elements
-    if (spacer !== null) spacer.style.height = ''
+    if (spacer !== null && spacer.style.height !== '') spacer.style.height = ''
     scroller.addEventListener('scroll', this.onHistoryScroll, { passive: true, capture: true })
     scroller.addEventListener('pointerdown', this.onHistoryPointerDown, { passive: true, capture: true })
     scroller.addEventListener('touchstart', this.onHistoryTouch, { passive: true, capture: true })
@@ -134,10 +134,26 @@ export class ChatViewport {
     if (typeof ResizeObserver !== 'undefined') {
       this.observer = new ResizeObserver((entries) => {
         if (this.elements !== elements) return
+        // Hidden view panes (Activity / tab switch) collapse column size to zero; skip work until visible.
+        if (elements.list.closest('[hidden]') !== null) return
         // Read while layout is still clean, before this callback writes room or scroll positions. Those writes
         // leave the content height unchanged, so it is also the content this frame paints.
-        if (entries.some(entry => entry.target === elements.scroller)) this.historyHeight = elements.scroller.clientHeight
-        this.settledContent = elements.scroller.scrollHeight - this.spacerHeight()
+        const clientHeight = entries.some(entry => entry.target === elements.scroller)
+          ? elements.scroller.clientHeight
+          : undefined
+        if (clientHeight !== undefined) this.historyHeight = clientHeight
+        const scrollHeight = elements.scroller.scrollHeight
+        const spacer = this.spacerHeight()
+        this.settledContent = scrollHeight - spacer
+        // Skip redundant initial-observation resize cascades when a landing was just committed at identical geometry.
+        const landing = this.observation.landing
+        if (landing !== null && this.closing === null && this.paging === null && spacer === 0 && !this.motion.foldActive()) {
+          const height = clientHeight ?? elements.scroller.clientHeight
+          if (height === landing.metrics.height && Math.max(0, scrollHeight - height) === landing.metrics.floor) {
+            this.pruneHistoryScrolling()
+            return
+          }
+        }
         this.keepAboveClosing()
         this.reclaimBelow()
         this.invalidate()
@@ -622,8 +638,8 @@ export class ChatViewport {
     const scroll = this.readScroll()
     // Trimming the range before sampling could misclassify a reader's move as a layout clamp.
     if (scroll === null || scroll.movedByReader) return
-    const floorWithoutSpacer = scroll.metrics.floor - current
-    this.setSpacer(Math.min(current, Math.max(0, scroll.metrics.top - floorWithoutSpacer)))
+    const next = Math.min(current, Math.max(0, scroll.metrics.top - (scroll.metrics.floor - current)))
+    if (next !== current) this.setSpacer(next)
   }
 
   /**
@@ -941,9 +957,11 @@ export class ChatViewport {
     const metrics = this.metrics()
     if (metrics === null || this.elements === null) return null
     this.observation = { top: metrics.top, landing: null }
+    const spacerBefore = this.spacerHeight()
     this.reclaimBelow()
+    const currentMetrics = this.spacerHeight() !== spacerBefore ? scrollMetrics(this.elements.scroller) : metrics
     const landing: ViewportLanding = {
-      metrics: follow.toBottom(this.elements.scroller, scrollMetrics(this.elements.scroller), behavior),
+      metrics: follow.toBottom(this.elements.scroller, currentMetrics, behavior),
       position: null,
       turn: this.latestTurn,
     }
@@ -964,8 +982,9 @@ export class ChatViewport {
   ): ViewportLanding | null {
     if (this.elements === null) return null
     const top = Math.max(0, Math.min(metrics.floor, target))
-    if (top !== metrics.top) this.elements.scroller.scrollTop = top
-    const actual = this.elements.scroller.scrollTop
+    const changed = top !== metrics.top
+    if (changed) this.elements.scroller.scrollTop = top
+    const actual = changed ? this.elements.scroller.scrollTop : metrics.top
     const landing: ViewportLanding = {
       metrics: { ...metrics, top: actual },
       turn,

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { startTransition, useCallback, useEffect, useState } from 'react'
 import type { RefObject } from 'react'
 import { supportsHighlighting } from './highlight.ts'
 
@@ -58,7 +58,7 @@ export function useViewportHighlighting(
 ): boolean {
   const supported = supportsHighlighting(lang)
   const [activated, setActivated] = useState(false)
-  const activate = useCallback(() => { setActivated(true) }, [])
+  const activate = useCallback(() => { startTransition(() => { setActivated(true) }) }, [])
 
   useEffect(() => {
     if (activated || !supported) return

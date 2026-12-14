@@ -33,12 +33,17 @@ export function useAnchoredMaxHeight(ref: RefObject<HTMLElement | null>, cap: nu
     const fit = () => {
       setMaxHeight(Math.min(cap, Math.max(0, el.getBoundingClientRect().bottom - overlayTopMargin(margin))))
     }
+    const onScroll = (event: Event) => {
+      // Scrolling inside the overlay itself cannot move its bottom edge.
+      if (event.target instanceof Node && el.contains(event.target)) return
+      fit()
+    }
     fit()
     window.addEventListener('resize', fit)
-    window.addEventListener('scroll', fit, true)
+    window.addEventListener('scroll', onScroll, true)
     return () => {
       window.removeEventListener('resize', fit)
-      window.removeEventListener('scroll', fit, true)
+      window.removeEventListener('scroll', onScroll, true)
     }
   }, [ref, cap, signal, margin])
   return maxHeight

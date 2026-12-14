@@ -89,7 +89,11 @@ function SettingsPanel({ rows, renderSlot, renderFactorySlot, activeId, onSelect
                 className={clsx(css.navCell, row.id === active && css.active)}
                 aria-current={row.id === active ? 'true' : undefined}
                 data-modal-autofocus={row.id === active ? '' : undefined}
-                onFocus={(event) => { event.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' }) }}
+                onFocus={(event) => {
+                  if (row.id !== rows[0]?.id || !event.currentTarget.hasAttribute('data-dsh-automatic-focus')) {
+                    event.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+                  }
+                }}
                 onClick={() => { onSelect(row.id) }}
               >
                 <span className={css.navIcon} aria-hidden="true">

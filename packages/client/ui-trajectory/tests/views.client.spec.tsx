@@ -554,7 +554,7 @@ describe('tab switching in ConversationRoot', () => {
     expect(view.container.querySelector('[data-collapsed-summary="turn"]')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '展开所有轮次' }))
     expect(screen.getByRole('row', { name: /用户/ })).toBeTruthy()
-    expect(screen.queryByTestId('chat-body')).toBeNull()
+    expect(screen.getByTestId('chat-body').closest('[data-conversation-view-hidden]')).not.toBeNull()
     expect(b.loadOlder).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole('tab', { name: 'Chat' }))
     expect(b.loadOlder).not.toHaveBeenCalled()

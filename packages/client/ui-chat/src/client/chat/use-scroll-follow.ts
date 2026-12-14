@@ -117,9 +117,15 @@ export class ScrollFollow {
     const animated = this.animating
     this.target = null
     const target = Math.max(0, Math.min(metrics.floor, top))
-    if (animated) element.scrollTo({ top: target, behavior: 'instant' })
-    else if (target !== metrics.top) element.scrollTop = target
-    const landed = { ...metrics, top: element.scrollTop }
+    let landedTop = metrics.top
+    if (animated) {
+      element.scrollTo({ top: target, behavior: 'instant' })
+      landedTop = element.scrollTop
+    } else if (target !== metrics.top) {
+      element.scrollTop = target
+      landedTop = element.scrollTop
+    }
+    const landed = { ...metrics, top: landedTop }
     this.sampledTop = landed.top
     this.following = this.nearBottom(landed)
     return landed

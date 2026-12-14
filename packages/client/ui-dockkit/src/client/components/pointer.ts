@@ -40,9 +40,13 @@ export function followPointer(element: HTMLElement, pointerId: number, followers
   capturePointer(element, pointerId)
   const controller = new AbortController()
   const { signal } = controller
-  element.dataset.dockkitPointer = String(pointerId)
+  const id = String(pointerId)
+  const root = element.ownerDocument.documentElement
+  element.dataset.dockkitPointer = id
+  root.dataset.dockkitPointer = id
   signal.addEventListener('abort', () => {
-    if (element.dataset.dockkitPointer === String(pointerId)) delete element.dataset.dockkitPointer
+    if (element.dataset.dockkitPointer === id) delete element.dataset.dockkitPointer
+    if (root.dataset.dockkitPointer === id) delete root.dataset.dockkitPointer
   }, { once: true })
   const own = (event: PointerEvent): boolean => event.pointerId === pointerId
   window.addEventListener('pointermove', (event) => { if (own(event)) followers.move(event) }, { signal })

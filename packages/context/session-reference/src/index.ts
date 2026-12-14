@@ -111,6 +111,15 @@ export class SessionReferenceResolver extends TypertRemoteService {
   private readonly config: Required<Omit<Config, 'maxReferenceBytes'>> & { maxReferenceBytes: number | undefined }
   /** The latest candidate search index; each discovery call updates it with the complete current list. */
   private candidateIndex: TextSearchIndex<LabelledCandidate> | undefined
+  /**
+   * Event-invalidated session listing reused by remote keystroke refinement (`query !== ''`) so
+   * typing `@foo` does not walk persistence on every character. Opening `@` (`query === ''`)
+   * refreshes it from `sessionQuery.listSessions`, and live `session/created`/`session/disposed`
+   * invalidate it immediately.
+   */
+  private remoteListing: readonly SessionRecord[] | undefined
+  private remoteListingEpoch = 0
+  private useRemoteListingCache = false
 
   constructor(ctx: Context, config: Config = {}) {
     super(ctx, 'sessionReferenceResolver')
@@ -141,6 +150,9 @@ export class SessionReferenceResolver extends TypertRemoteService {
         'SESSION_REFERENCE_INVALID_CONFIG',
       )
     }
+    ctx.on('session/created', () => { this.invalidateRemoteListing() })
+    ctx.on('session/disposed', () => { this.invalidateRemoteListing() })
+    ctx.effect(() => () => { this.invalidateRemoteListing() }, 'session-reference: listing cache')
     ctx.on('agent/pre-step', async ({ agent, signal, modelSelection }, next): Promise<PreStepDecision> => {
       const decision = await next()
       if (decision.kind === 'reject') return decision
@@ -187,6 +199,27 @@ export class SessionReferenceResolver extends TypertRemoteService {
     return prepared.flat()
   }
 
+  private invalidateRemoteListing(): void {
+    this.remoteListingEpoch += 1
+    this.remoteListing = undefined
+  }
+
+  private async readSessionRecords(
+    reuseCached: boolean,
+    query: string,
+    signal?: AbortSignal,
+  ): Promise<readonly SessionRecord[]> {
+    if (reuseCached && query !== '' && this.remoteListing !== undefined) {
+      return this.remoteListing
+    }
+    const epoch = this.remoteListingEpoch
+    const records = await settleWithCancellation(this.ctx.sessionQuery.listSessions(signal), signal)
+    if (reuseCached && epoch === this.remoteListingEpoch) {
+      this.remoteListing = records
+    }
+    return records
+  }
+
   /**
    * List reference candidates, ranked by working-directory affinity.
    *
@@ -213,12 +246,13 @@ export class SessionReferenceResolver extends TypertRemoteService {
     limit: number = this.config.candidateLimit,
     signal?: AbortSignal,
   ): Promise<SessionReferenceCandidate[]> {
+    const reuseCached = this.useRemoteListingCache
     if (!Number.isSafeInteger(limit) || limit <= 0) {
       throw new SessionReferenceError('candidate limit must be a positive safe integer', 'SESSION_REFERENCE_INVALID_REFERENCE')
     }
     const targetCwd = agent.session.header.cwd
     assertNotCancelled(signal)
-    const records = (await settleWithCancellation(this.ctx.sessionQuery.listSessions(signal), signal))
+    const records = (await this.readSessionRecords(reuseCached, query, signal))
       .filter(record => record.header.id !== agent.id)
       .map(record => ({ record }))
     const labelled = this.projectedLabels(records)
@@ -300,7 +334,14 @@ export class SessionReferenceResolver extends TypertRemoteService {
     query: string,
     signal: AbortSignal,
   ): Promise<SessionReferenceMentionCandidate[]> {
-    const candidates = await this.listCandidates(agent, query, this.config.candidateLimit, signal)
+    this.useRemoteListingCache = true
+    let pending: Promise<SessionReferenceCandidate[]>
+    try {
+      pending = this.listCandidates(agent, query, this.config.candidateLimit, signal)
+    } finally {
+      this.useRemoteListingCache = false
+    }
+    const candidates = await pending
     return candidates.map(candidate => ({
       ...candidate,
       mention: formatSessionReferenceMention({

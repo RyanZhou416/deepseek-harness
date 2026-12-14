@@ -14,7 +14,7 @@
  * track but hides the outer resize handle. Everything arrives through the framework
  * shares — zero cordis or framework imports, zero self-made hooks.
  */
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Activity, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import type {
   HostObservable, InjectFace, PropsLocale, PropsRenderSlots, PropsRuntime, PropsStore,
@@ -55,12 +55,37 @@ function CenterColumn(props: { children?: ReactNode; inert: boolean }) {
   return <div className={css.centerCol} {...inertProps(props.inert)}>{props.children}</div>
 }
 
+const MAX_RETAINED_GLOBAL_PANELS = 4
+
 /** Subscribe to the main key without subscribing the column frame to each panel id. */
 function MainPanel({ usePanelInfo, renderSlot }: Pick<PropsRuntime<'root'>, 'usePanelInfo'> & PropsRenderSlots<'main'>) {
   const panelId = usePanelInfo(info => info.activePanelId)
-  return <div className={css.mainPanel} data-global-panel={panelId !== null || undefined}>
-    {renderSlot('main', {}, { entryKey: panelId ?? 'conversation' })}
-  </div>
+  const activeKey = panelId ?? 'conversation'
+  const [retainedKeys, setRetainedKeys] = useState<readonly string[]>(() => [activeKey])
+  const mountedKeys = retainedKeys.includes(activeKey)
+    ? retainedKeys
+    : [
+      ...retainedKeys.filter(key => key === 'conversation'),
+      ...retainedKeys.filter(key => key !== 'conversation').slice(-(MAX_RETAINED_GLOBAL_PANELS - 1)),
+      activeKey,
+    ]
+  if (mountedKeys !== retainedKeys) {
+    setRetainedKeys(mountedKeys)
+  }
+  return (
+    <div className={css.mainPanel} data-global-panel={panelId !== null || undefined}>
+      {mountedKeys.map((key) => {
+        const isActive = key === activeKey
+        return (
+          <div key={key} className={css.mainPanelPane} data-main-panel-active={isActive ? '' : undefined} hidden={!isActive}>
+            <Activity mode={isActive ? 'visible' : 'hidden'}>
+              {renderSlot('main', {}, { entryKey: key })}
+            </Activity>
+          </div>
+        )
+      })}
+    </div>
+  )
 }
 
 /**
