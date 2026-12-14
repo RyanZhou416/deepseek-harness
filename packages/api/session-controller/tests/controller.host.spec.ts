@@ -150,6 +150,10 @@ describe('SessionController facade', () => {
       resolve: () => undefined,
       bindPrompt: () => ({ commit: () => {}, [Symbol.dispose]: () => {} }),
       retirePrompt: () => {},
+      hasInFlightUpload: () => false,
+      parkResidencyReceipts: () => {},
+      restoreResidencyReceipts: () => {},
+      discardParkedReceipts: () => {},
     } as never)
     const controller = await createSessionTestController(ctx, defaults)
     const status = vi.fn()

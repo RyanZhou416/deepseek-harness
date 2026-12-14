@@ -66,7 +66,13 @@ async function fixture(origin?: 'subagent') {
     currentSelection: () => ({ provider: 'unused', model: 'unused' }),
     saveSelection: async () => {},
   } as never)
-  ctx.provide('fileUploads', { registerAgentResolver: () => () => {} } as never)
+  ctx.provide('fileUploads', {
+    registerAgentResolver: () => () => {},
+    hasInFlightUpload: () => false,
+    parkResidencyReceipts: () => {},
+    restoreResidencyReceipts: () => {},
+    discardParkedReceipts: () => {},
+  } as never)
   const sessions = await createSessionTestController(ctx, {
     cwd: root, defaultModelSelection: () => ({ provider: 'unused', model: 'unused' }),
   })

@@ -247,6 +247,7 @@ export class SessionController extends TypertRemoteService {
     })
     ctx.on('session/disposed', (session) => {
       if (this.agents.isResidencyEviction(session)) return
+      ctx.fileUploads.discardParkedReceipts(session.id)
       ctx.emit('api-session/removed', session.id)
     })
     const publishAgentAvailability = ({ agent }: { agent: Agent }): undefined => {

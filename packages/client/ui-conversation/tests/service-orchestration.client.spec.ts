@@ -900,6 +900,164 @@ describe('sendSession submission echo', () => {
     await b.runtime.dispose()
   })
 
+  it('automatically re-uploads staged image and file drafts and retries once on FILE_NOT_STAGED', async () => {
+    const b = await echoBench()
+    try {
+      const session = b.runtime.sessions.binding('s1')!.session
+      const uploadImage = vi.fn()
+        .mockResolvedValueOnce({ ok: true as const, value: { receiptId: 'img-r1', image: IMAGE_REF } })
+        .mockResolvedValueOnce({ ok: true as const, value: { receiptId: 'img-r2', image: IMAGE_REF } })
+      const uploadFile = vi.fn()
+        .mockResolvedValueOnce({
+          ok: true as const,
+          value: { receiptId: 'file-r1', file: { attachmentId: 'f1', name: 'note.txt', bytes: 1 } },
+        })
+        .mockResolvedValueOnce({
+          ok: true as const,
+          value: { receiptId: 'file-r2', file: { attachmentId: 'f2', name: 'note.txt', bytes: 1 } },
+        })
+      ;(session as { uploadImage?: unknown; uploadFile?: unknown }).uploadImage = uploadImage
+      ;(session as { uploadImage?: unknown; uploadFile?: unknown }).uploadFile = uploadFile
+      const drafts = b.root.createDrafts(session.sessionId, [
+        new File([Uint8Array.of(1)], 'shot.png', { type: 'image/png' }),
+        new File([Uint8Array.of(2)], 'note.txt', { type: 'text/plain' }),
+      ], UPLOAD_IMAGES)
+      await vi.waitFor(() => {
+        expect(b.root.fileUploads.getSnapshot()[drafts[0]!.id]?.status).toBe('ready')
+        expect(b.root.fileUploads.getSnapshot()[drafts[1]!.id]?.status).toBe('ready')
+      })
+      b.prompt
+        .mockResolvedValueOnce({
+          ok: false,
+          error: new RemoteError('session/attachment-invalid', 'File was not uploaded for this session.', { reason: 'FILE_NOT_STAGED' }),
+        } as never)
+        .mockResolvedValueOnce({ ok: true, value: { accepted: true } } as never)
+      const outcome = await b.root.sendSession(session, 'hi', drafts.map(d => d.id), 'queue')
+      expect(outcome).toEqual({ kind: 'success' })
+      expect(uploadImage).toHaveBeenCalledTimes(2)
+      expect(uploadFile).toHaveBeenCalledTimes(2)
+      expect(b.prompt).toHaveBeenCalledTimes(2)
+      expect(b.prompt.mock.calls[1]?.[0]).toEqual([
+        { type: 'file', receiptId: 'img-r2' },
+        { type: 'file', receiptId: 'file-r2' },
+        { type: 'text', text: 'hi' },
+      ])
+    } finally {
+      b.restore()
+    }
+    await b.runtime.dispose()
+  })
+
+  it('surfaces re-upload failure, retry failure, inline mix, and aborted or removed drafts cleanly on FILE_NOT_STAGED', async () => {
+    const b = await echoBench()
+    try {
+      const session = b.runtime.sessions.binding('s1')!.session
+      // Case 1: re-upload fails -> attachment enters error state and sendSession returns error without a second prompt.
+      const uploadImage = vi.fn()
+        .mockResolvedValueOnce({ ok: true as const, value: { receiptId: 'stale-1', image: IMAGE_REF } })
+        .mockResolvedValueOnce({
+          ok: false as const,
+          error: new RemoteError('gateway/internal', 'offline', {}),
+        })
+      ;(session as { uploadImage?: unknown }).uploadImage = uploadImage
+      const [img] = b.root.createDrafts(session.sessionId, [
+        new File([Uint8Array.of(1)], 'shot.png', { type: 'image/png' }),
+      ], UPLOAD_IMAGES)
+      await vi.waitFor(() => { expect(b.root.fileUploads.getSnapshot()[img!.id]?.status).toBe('ready') })
+      b.prompt.mockResolvedValueOnce({
+        ok: false,
+        error: new RemoteError('session/attachment-invalid', 'not staged', { reason: 'FILE_NOT_STAGED' }),
+      } as never)
+      await expect(b.root.sendSession(session, '', [img!.id], 'queue')).resolves.toEqual({ kind: 'error' })
+      expect(b.prompt).toHaveBeenCalledTimes(1)
+      expect(b.root.fileUploads.getSnapshot()[img!.id]?.status).toBe('error')
+      b.root.releaseDraftAttachment(img!.id)
+
+      // Case 2: mixed inline image + staged file where retry succeeds unobserved or fails on second prompt.
+      const uploadFile = vi.fn()
+        .mockResolvedValueOnce({
+          ok: true as const,
+          value: { receiptId: 'f-1', file: { attachmentId: 'af1', name: 'a.txt', bytes: 1 } },
+        })
+        .mockResolvedValueOnce({
+          ok: true as const,
+          value: { receiptId: 'f-2', file: { attachmentId: 'af2', name: 'a.txt', bytes: 1 } },
+        })
+        .mockResolvedValueOnce({
+          ok: true as const,
+          value: { receiptId: 'f-3', file: { attachmentId: 'af3', name: 'a.txt', bytes: 1 } },
+        })
+      ;(session as { uploadFile?: unknown }).uploadFile = uploadFile
+      const mixed = b.root.createDrafts(session.sessionId, [
+        new File([Uint8Array.of(3)], 'inline.png', { type: 'image/png' }),
+        new File([Uint8Array.of(4)], 'a.txt', { type: 'text/plain' }),
+      ], INLINE_IMAGES)
+      await vi.waitFor(() => { expect(b.root.fileUploads.getSnapshot()[mixed[1]!.id]?.status).toBe('ready') })
+      b.prompt
+        .mockResolvedValueOnce({
+          ok: false,
+          error: new RemoteError('session/attachment-invalid', 'not staged', { reason: 'FILE_NOT_STAGED' }),
+        } as never)
+        .mockResolvedValueOnce({
+          ok: false,
+          error: new RemoteError('session/attachment-invalid', 'still failing', { reason: 'FILE_NOT_STAGED' }),
+        } as never)
+      await expect(b.root.sendSession(session, '', mixed.map(d => d.id), 'queue')).resolves.toEqual({ kind: 'error' })
+      // Retry also retires unobserved cleanly when echo retires before prompt resolves.
+      b.prompt
+        .mockResolvedValueOnce({
+          ok: false,
+          error: new RemoteError('session/attachment-invalid', 'not staged', { reason: 'FILE_NOT_STAGED' }),
+        } as never)
+        .mockImplementationOnce(async () => {
+          b.retire.onRetire?.({ reason: 'failed' })
+          return { ok: true, value: { accepted: true } } as never
+        })
+      await expect(b.root.sendSession(session, '', mixed.map(d => d.id), 'queue')).resolves.toEqual({ kind: 'success' })
+      expect(b.root.resolveDraftAttachments(mixed.map(d => d.id))).toEqual([])
+
+      // Case 3: draft removed during initial prompt OR signal aborted during re-upload aborts retry cleanly.
+      const slowUpload = Promise.withResolvers<unknown>()
+      const uploadFile2 = vi.fn()
+        .mockResolvedValueOnce({
+          ok: true as const,
+          value: { receiptId: 'f-4', file: { attachmentId: 'af4', name: 'b.txt', bytes: 1 } },
+        })
+        .mockReturnValueOnce(slowUpload.promise)
+      ;(session as { uploadFile?: unknown }).uploadFile = uploadFile2
+      const [abortDraft] = b.root.createDrafts(session.sessionId, [
+        new File([Uint8Array.of(5)], 'b.txt', { type: 'text/plain' }),
+      ], UPLOAD_IMAGES)
+      await vi.waitFor(() => { expect(b.root.fileUploads.getSnapshot()[abortDraft!.id]?.status).toBe('ready') })
+      const ac = new AbortController()
+      b.prompt.mockResolvedValueOnce({
+        ok: false,
+        error: new RemoteError('session/attachment-invalid', 'not staged', { reason: 'FILE_NOT_STAGED' }),
+      } as never)
+      const pendingAbort = b.root.sendSession(session, '', [abortDraft!.id], 'queue', ac.signal)
+      await vi.waitFor(() => { expect(uploadFile2).toHaveBeenCalledTimes(2) })
+      ac.abort()
+      slowUpload.resolve({
+        ok: true as const,
+        value: { receiptId: 'f-5', file: { attachmentId: 'af5', name: 'b.txt', bytes: 1 } },
+      })
+      await expect(pendingAbort).resolves.toEqual({ kind: 'error' })
+
+      // Draft released while first prompt is in-flight -> restage sees missing draft and returns error cleanly.
+      b.prompt.mockImplementationOnce(async () => {
+        b.root.releaseDraftAttachment(abortDraft!.id)
+        return {
+          ok: false,
+          error: new RemoteError('session/attachment-invalid', 'not staged', { reason: 'FILE_NOT_STAGED' }),
+        } as never
+      })
+      await expect(b.root.sendSession(session, '', [abortDraft!.id], 'queue')).resolves.toEqual({ kind: 'error' })
+    } finally {
+      b.restore()
+    }
+    await b.runtime.dispose()
+  })
+
   it('abandons the echo when encoding fails before the prompt', async () => {
     const b = await echoBench()
     class FailingReader {

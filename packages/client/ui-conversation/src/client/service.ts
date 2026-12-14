@@ -262,7 +262,9 @@ export class ConversationController extends Service implements IConversation {
     // An image draft without an upload, such as a subagent continuation's, sends its bytes inline.
     const imageReceipts = new Map(attachments.flatMap(attachment => attachment.kind === 'image'
       && uploads[attachment.id] !== undefined ? [[attachment.id, uploadFor(attachment).receiptId] as const] : []))
-    const pendingAttachments = attachments.map(attachment => attachment.kind === 'image'
+    const buildPendingAttachments = (
+      snapshot: Readonly<Record<DraftAttachmentId, DraftFileUpload>>,
+    ) => attachments.map(attachment => attachment.kind === 'image'
       ? {
         type: 'image' as const,
         value: {
@@ -272,7 +274,35 @@ export class ConversationController extends Service implements IConversation {
           ...(attachment.height === undefined ? {} : { height: attachment.height }),
         },
       }
-      : { type: 'file' as const, value: storedFileOf(attachment) })
+      : {
+        type: 'file' as const,
+        value: (snapshot[attachment.id] as Extract<DraftFileUpload, { readonly file: FileAttachmentRef }>).file,
+      })
+    // Validate every file draft has finished uploading before starting the submission echo.
+    for (const attachment of attachments) {
+      if (attachment.kind === 'file') storedFileOf(attachment)
+    }
+    const beginTracked = (snapshot: Readonly<Record<DraftAttachmentId, DraftFileUpload>>) => {
+      // The composer owns the attachments until the Host accepts the prompt.
+      const ownership = { accepted: false, retiredUnobserved: false }
+      const acceptance = Promise.withResolvers<undefined>()
+      const submission = session.beginSubmission({
+        mode,
+        text,
+        attachments: buildPendingAttachments(snapshot),
+        onAccept: () => {
+          ownership.accepted = true
+          accept?.()
+          acceptance.resolve(undefined)
+        },
+        onRetire: (settlement) => {
+          if (settlement.reason === 'observed') this.settleSubmittedAttachments(session.sessionId, attachments, settlement)
+          else if (ownership.accepted) this.releaseDraftAttachments(attachments)
+          else ownership.retiredUnobserved = true
+        },
+      })
+      return { ownership, acceptance, submission }
+    }
     const serializeAttachments = (): Promise<Parameters<SessionFace['prompt']>[0]> => Promise.all(
       attachments.map(async (attachment) => {
         if (attachment.kind === 'file') return { type: 'file' as const, receiptId: uploadFor(attachment).receiptId }
@@ -282,24 +312,7 @@ export class ConversationController extends Service implements IConversation {
           : { type: 'file' as const, receiptId }
       }),
     )
-    // The composer owns the attachments until the Host accepts the prompt.
-    const ownership = { accepted: false, retiredUnobserved: false }
-    const acceptance = Promise.withResolvers<undefined>()
-    const submission = session.beginSubmission({
-      mode,
-      text,
-      attachments: pendingAttachments,
-      onAccept: () => {
-        ownership.accepted = true
-        accept?.()
-        acceptance.resolve(undefined)
-      },
-      onRetire: (settlement) => {
-        if (settlement.reason === 'observed') this.settleSubmittedAttachments(session.sessionId, attachments, settlement)
-        else if (ownership.accepted) this.releaseDraftAttachments(attachments)
-        else ownership.retiredUnobserved = true
-      },
-    })
+    const { ownership, acceptance, submission } = beginTracked(uploads)
     // Inline image encoding holds the main thread, so the echo paints first; other content is sent at once instead of
     // waiting for a frame that a busy conversation render delays.
     const encodesImages = attachments.some(attachment => attachment.kind === 'image' && !imageReceipts.has(attachment.id))
@@ -317,11 +330,64 @@ export class ConversationController extends Service implements IConversation {
     // An Inbox row can show the acceptance before the receipt; a receipt that fails afterwards changes
     // nothing here because the Host already holds the message.
     const result = await Promise.race([session.prompt(content, mode, signal, submission.requestId), acceptance.promise])
-    if (result !== undefined && !result.ok) return { kind: 'error' }
+    if (result !== undefined && !result.ok) {
+      const stagedAttachments = attachments.filter(
+        attachment => attachment.kind === 'file' || imageReceipts.has(attachment.id),
+      )
+      if (
+        result.error.code === 'session/attachment-invalid'
+        && result.error.details.reason === 'FILE_NOT_STAGED'
+        && stagedAttachments.length > 0
+        && !signal?.aborted
+        && await this.restageDraftAttachments(session.sessionId, stagedAttachments, signal)
+      ) {
+        const refreshed = this.fileUploads.getSnapshot()
+        const retryContent: Parameters<SessionFace['prompt']>[0] = content.map((part, index) => {
+          const attachment = attachments[index]
+          const upload = attachment === undefined ? undefined : refreshed[attachment.id]
+          return upload?.status === 'ready'
+            ? { type: 'file' as const, receiptId: upload.receiptId }
+            : part
+        })
+        const retry = beginTracked(refreshed)
+        const retryResult = await Promise.race([
+          session.prompt(retryContent, mode, signal, retry.submission.requestId),
+          retry.acceptance.promise,
+        ])
+        if (retryResult !== undefined && !retryResult.ok) return { kind: 'error' }
+        retry.ownership.accepted = true
+        if (retry.ownership.retiredUnobserved) this.releaseDraftAttachments(attachments)
+        return { kind: 'success' }
+      }
+      return { kind: 'error' }
+    }
     ownership.accepted = true
     // An accepted prompt whose echo already retired unobserved, as when its queue entry was removed.
     if (ownership.retiredUnobserved) this.releaseDraftAttachments(attachments)
     return { kind: 'success' }
+  }
+
+  /** Re-upload draft attachments whose Host receipts expired (e.g. after a Host restart) before retrying one prompt. */
+  private async restageDraftAttachments(
+    sessionId: SessionId,
+    attachments: readonly ComposerAttachment[],
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const pending: Promise<void>[] = []
+    for (const attachment of attachments) {
+      if (this.draftAttachments.get(attachment.id) !== attachment) return false
+      this.beginFileUpload(sessionId, attachment)
+      const operation = this.fileUploadOperations.get(attachment.id)
+      /* v8 ignore next -- beginFileUpload registers the active operation synchronously before queueing. */
+      if (operation !== undefined) pending.push(operation.done)
+    }
+    await Promise.all(pending)
+    if (signal?.aborted) return false
+    const uploads = this.fileUploads.getSnapshot()
+    return attachments.every(attachment => (
+      this.draftAttachments.get(attachment.id) === attachment
+      && uploads[attachment.id]?.status === 'ready'
+    ))
   }
 
   /**

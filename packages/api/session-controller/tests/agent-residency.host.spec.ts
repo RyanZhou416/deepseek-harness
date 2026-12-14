@@ -310,4 +310,44 @@ describe('Session Controller idle Agent residency', () => {
     await vi.advanceTimersByTimeAsync(100)
     expect(disposeHandle).toHaveBeenCalledOnce()
   })
+
+  it('defers idle eviction while a file upload is in flight, parks receipts on eviction, and restores on failed disposal or resume', async () => {
+    vi.useFakeTimers()
+    const { ctx, controller, agent, disposeHandle } = await harness(100)
+    let inFlight = true
+    const parkResidencyReceipts = vi.fn()
+    const restoreResidencyReceipts = vi.fn()
+    const discardParkedReceipts = vi.fn()
+    ctx.provide('fileUploads', {
+      hasInFlightUpload: () => inFlight,
+      parkResidencyReceipts,
+      restoreResidencyReceipts,
+      discardParkedReceipts,
+    } as never)
+
+    // While an upload is in flight, eviction defers and reschedules.
+    await vi.advanceTimersByTimeAsync(100)
+    expect(disposeHandle).not.toHaveBeenCalled()
+    expect(parkResidencyReceipts).not.toHaveBeenCalled()
+
+    // Once upload finishes, if disposal throws while Session stays live, receipts are restored.
+    inFlight = false
+    disposeHandle.mockRejectedValueOnce(new Error('transient dispose error'))
+    await vi.advanceTimersByTimeAsync(100)
+    expect(parkResidencyReceipts).toHaveBeenCalledWith(agent.session)
+    expect(restoreResidencyReceipts).toHaveBeenCalledWith(agent)
+
+    // On the next eviction attempt, disposal succeeds and parks receipts for later resume.
+    await vi.advanceTimersByTimeAsync(100)
+    expect(parkResidencyReceipts).toHaveBeenCalledTimes(2)
+    expect(controller.isResidencyEviction(agent.session)).toBe(true)
+
+    // Adopting a resumed handle restores parked receipts onto the new Agent.
+    const { session: resumedSession } = await publishSession(ctx, sessionId, {
+      createdAt: 2, cwd: '/project', isSeeded: false,
+    })
+    const resumedAgent = fakeAgent(ctx, resumedSession)
+    controller.adoptHandle({ agent: resumedAgent, dispose: async () => {} })
+    expect(restoreResidencyReceipts).toHaveBeenLastCalledWith(resumedAgent)
+  })
 })

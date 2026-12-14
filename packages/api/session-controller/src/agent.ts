@@ -368,6 +368,7 @@ export class ApiSessionAgentController {
       throw new Error(`api-session: session "${agent.id}" already has another owned AgentHandle`)
     }
     this.ownedHandles.set(agent.id, handle)
+    this.ctx.get('fileUploads')?.restoreResidencyReceipts(agent)
     for (const candidate of this.ctx.agents.list()) {
       if (candidate !== agent && isSubagentChildOf(candidate, agent)) {
         this.runtimeParents.set(candidate, agent)
@@ -456,16 +457,20 @@ export class ApiSessionAgentController {
       const participated = await this.ctx.sessions.flush(agent.session)
       if (!participated) return
       const persisted = await persistence.stat(agent.id)
-      if (persisted === undefined || this.hasActiveOwnedWork(agent)) return
+      const fileUploads = this.ctx.get('fileUploads')
+      if (persisted === undefined || this.hasActiveOwnedWork(agent)
+        || fileUploads?.hasInFlightUpload(agent.session) === true) return
       if (this.ownedHandles.get(agent.id) !== owned
         || this.ctx.agents.get(agent.id) !== agent
         || this.ctx.sessions.get(agent.id) !== agent.session) return
       this.residencyEvictions.add(agent.session)
+      fileUploads?.parkResidencyReceipts(agent.session)
       try {
         await owned.dispose()
       } catch (error: unknown) {
         if (this.ctx.sessions.get(agent.id) === agent.session) {
           this.residencyEvictions.delete(agent.session)
+          fileUploads?.restoreResidencyReceipts(agent)
         }
         throw error
       }

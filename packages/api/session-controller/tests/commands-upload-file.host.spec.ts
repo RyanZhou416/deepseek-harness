@@ -796,4 +796,62 @@ describe('Session file uploads', () => {
         message: 'failed to store file upload: Error: disk unavailable',
       })
   })
+
+  it('parks uncommitted staged receipts across residency eviction, restores them on resume, tracks in-flight uploads, and discards on permanent disposal', async () => {
+    const owner = await uploadHarness()
+    const resumed = await uploadHarness()
+    // No staged receipts -> park/restore/discard are clean no-ops
+    owner.uploads.parkResidencyReceipts(owner.agent.session)
+    owner.uploads.restoreResidencyReceipts(resumed.agent)
+    owner.uploads.discardParkedReceipts(owner.agent.id)
+    expect(owner.uploads.hasInFlightUpload(owner.agent.session)).toBe(false)
+
+    // Track concurrent in-flight uploads cleanly
+    const firstSave = Promise.withResolvers<FileAttachmentRef>()
+    const secondSave = Promise.withResolvers<FileAttachmentRef>()
+    owner.saveFile.mockReturnValueOnce(firstSave.promise).mockReturnValueOnce(secondSave.promise)
+    const up1 = owner.uploads.upload(owner.agent, { data: 'AAAA', name: 'a.bin' }, new AbortController().signal)
+    const up2 = owner.uploads.upload(owner.agent, { data: 'BBBB', name: 'b.bin' }, new AbortController().signal)
+    await vi.waitFor(() => { expect(owner.saveFile).toHaveBeenCalledTimes(2) })
+    expect(owner.uploads.hasInFlightUpload(owner.agent.session)).toBe(true)
+    firstSave.resolve({ attachmentId: brandString<AttachmentId>(`sha256:${'11'.repeat(32)}`), name: 'a.bin', bytes: 3 })
+    const r1 = await up1
+    expect(owner.uploads.hasInFlightUpload(owner.agent.session)).toBe(true)
+    secondSave.resolve({ attachmentId: brandString<AttachmentId>(`sha256:${'22'.repeat(32)}`), name: 'b.bin', bytes: 3 })
+    const r2 = await up2
+    expect(owner.uploads.hasInFlightUpload(owner.agent.session)).toBe(false)
+
+    // Bind r2 to an active prompt; only uncommitted r1 is parked across residency eviction
+    const binding = owner.uploads.bindPrompt(owner.agent, [r2.receiptId], 'committed-req')
+    binding.commit()
+    owner.uploads.parkResidencyReceipts(owner.agent.session)
+    expect(owner.uploads.resolve(owner.agent, r1.receiptId)).toBeUndefined()
+    expect(owner.uploads.resolve(owner.agent, r2.receiptId)).toBeUndefined()
+
+    // Restoring onto a resumed Agent recovers r1 (creating the table) and keeps existing receipts intact.
+    owner.uploads.restoreResidencyReceipts(resumed.agent)
+    expect(owner.uploads.resolve(resumed.agent, r1.receiptId)).toEqual({ type: 'file', attachment: r1.file })
+    expect(owner.uploads.resolve(resumed.agent, r2.receiptId)).toBeUndefined()
+
+    // Re-parking r1 and restoring onto an Agent that already staged a fresh receipt merges without overwriting.
+    owner.uploads.parkResidencyReceipts(resumed.agent.session)
+    const fresh = await owner.uploads.upload(owner.agent, { data: 'CCCC', name: 'c.bin' }, new AbortController().signal)
+    owner.uploads.restoreResidencyReceipts(owner.agent)
+    expect(owner.uploads.resolve(owner.agent, r1.receiptId)).toEqual({ type: 'file', attachment: r1.file })
+    expect(owner.uploads.resolve(owner.agent, fresh.receiptId)).toEqual({ type: 'file', attachment: fresh.file })
+
+    // Parking a Session whose receipts are all already bound parks nothing.
+    const onlyBound = owner.uploads.bindPrompt(owner.agent, [r1.receiptId, fresh.receiptId], 'all-bound')
+    onlyBound.commit()
+    owner.uploads.parkResidencyReceipts(owner.agent.session)
+    owner.uploads.restoreResidencyReceipts(resumed.agent)
+    expect(owner.uploads.resolve(resumed.agent, r1.receiptId)).toBeUndefined()
+
+    // Discard clears parked receipts when a Session is permanently disposed.
+    const r3 = await owner.uploads.upload(owner.agent, { data: 'DDDD', name: 'd.bin' }, new AbortController().signal)
+    owner.uploads.parkResidencyReceipts(owner.agent.session)
+    owner.uploads.discardParkedReceipts(owner.agent.id)
+    owner.uploads.restoreResidencyReceipts(resumed.agent)
+    expect(owner.uploads.resolve(resumed.agent, r3.receiptId)).toBeUndefined()
+  })
 })

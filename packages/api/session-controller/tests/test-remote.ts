@@ -390,6 +390,10 @@ async function installControllers(
       resolve: () => undefined,
       bindPrompt: () => ({ commit: () => {}, [Symbol.dispose]: () => {} }),
       retirePrompt: () => {},
+      hasInFlightUpload: () => false,
+      parkResidencyReceipts: () => {},
+      restoreResidencyReceipts: () => {},
+      discardParkedReceipts: () => {},
     } as never)
   }
   await installSessionReadTestServices(ctx)

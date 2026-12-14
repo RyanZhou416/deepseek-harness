@@ -59,6 +59,8 @@ export class FileUploads extends TypertRemoteService {
   static inject = ['agents', 'attachments', 'commands', 'connection']
 
   private readonly stagedFiles = new WeakMap<Session, Map<FileUploadReceiptId, StagedFileUpload>>()
+  private readonly inFlightUploads = new WeakMap<Session, { count: number }>()
+  private readonly parkedResidencyFiles = new Map<SessionId, Map<FileUploadReceiptId, StagedFileUpload>>()
   // Inside a method called through `ctx.fileUploads`, Cordis returns a new proxy
   // for every function-valued property read from `this`, so `===` against the
   // registered resolver would always be false; a plain object is returned as is.
@@ -87,6 +89,7 @@ export class FileUploads extends TypertRemoteService {
     )
     ctx.on('session/event', (session, event) => { this.observeSessionEvent(session, event) })
     ctx.on('session/disposed', (session) => { this.stagedFiles.delete(session) })
+    ctx.effect(() => () => { this.parkedResidencyFiles.clear() }, 'file-upload: parked residency receipts')
   }
 
   /**
@@ -232,9 +235,65 @@ export class FileUploads extends TypertRemoteService {
     this.retire(agent.session, requestId)
   }
 
+  /**
+   * Test whether an upload storage operation is actively running for this Session.
+   * @param session - resident Session being evaluated for idle eviction.
+   * @returns whether at least one upload is in flight for `session`.
+   */
+  hasInFlightUpload(session: Session): boolean {
+    return (this.inFlightUploads.get(session)?.count ?? 0) > 0
+  }
+
+  /**
+   * Park uncommitted staged receipts before a residency eviction disposes `session` so
+   * resuming the same Session id restores draft uploads without invalidating browser receipts.
+   * @param session - Session about to undergo idle residency eviction.
+   */
+  parkResidencyReceipts(session: Session): void {
+    const staged = this.stagedFiles.get(session)
+    if (staged === undefined) return
+    const uncommitted = new Map<FileUploadReceiptId, StagedFileUpload>()
+    for (const [receiptId, upload] of staged) {
+      if (upload.requestId === undefined) uncommitted.set(receiptId, upload)
+    }
+    this.stagedFiles.delete(session)
+    if (uncommitted.size > 0) this.parkedResidencyFiles.set(session.id, uncommitted)
+  }
+
+  /**
+   * Reattach parked residency receipts to a resumed (or eviction-aborted) Agent's Session.
+   * @param agent - resident Agent that now owns the Session identity.
+   */
+  restoreResidencyReceipts(agent: Agent): void {
+    const parked = this.parkedResidencyFiles.get(agent.id)
+    if (parked === undefined) return
+    this.parkedResidencyFiles.delete(agent.id)
+    let staged = this.stagedFiles.get(agent.session)
+    if (staged === undefined) {
+      staged = new Map()
+      this.stagedFiles.set(agent.session, staged)
+    }
+    for (const [receiptId, upload] of parked) staged.set(receiptId, upload)
+  }
+
+  /**
+   * Drop any residency-parked receipts for a Session that was permanently disposed.
+   * @param sessionId - Session identity leaving the Host outside residency eviction.
+   */
+  discardParkedReceipts(sessionId: SessionId): void {
+    this.parkedResidencyFiles.delete(sessionId)
+  }
+
   /** Store one upload for an ordinary Agent; storage failures become Remote failures. */
   private async store<T>(agent: Agent, save: () => Promise<T>): Promise<T> {
     this.assertOrdinaryAgent(agent)
+    const session = agent.session
+    let active = this.inFlightUploads.get(session)
+    if (active === undefined) {
+      active = { count: 0 }
+      this.inFlightUploads.set(session, active)
+    }
+    active.count += 1
     try {
       return await save()
     } catch (error) {
@@ -248,6 +307,8 @@ export class FileUploads extends TypertRemoteService {
         {},
         { cause: error },
       )
+    } finally {
+      active.count -= 1
     }
   }
 
