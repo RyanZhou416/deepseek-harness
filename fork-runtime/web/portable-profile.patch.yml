@@ -39,6 +39,8 @@
 - id: llm-subscriptions
   disabled: false
   config:
+    # Antigravity 路由由 fork-plugins/dsh-llm-antigravity-acp 提供，订阅插件只保留其余五个 provider。
+    providers: [ codex, claude, grok, copilot, cursor ]
     # 禁止一次请求在限流队列里默认等待最长 6 小时。
     rateLimit:
       wait: false
@@ -46,6 +48,15 @@
     # LOCAL_CONTINUATION_STATE_UNAVAILABLE 拒绝请求；放宽到 5s。
     continuationStateDeadlineMs: 5000
     continuationStateLockTimeoutMs: 5000
+
+# 与官方订阅 512K 有效上限严格对齐（不修改官方二进制，遵守 ToS）：
+# 插件默认关闭 autoPatch、预置 settings=512K 并注入 AGY_CLI_AUTO_COMPACT_OVERRIDE=500K，
+# DSH 侧在 512K×80%（~409K）主导压缩，防止 agy 在 512K 内抢先静默压缩或 256K 提前压缩。
+- id: llm-antigravity-acp
+  config:
+    contextWindow: 512000
+    autoPatch: false
+    engineMode: native
 
 # 主 Host 使用 16 GiB V8 heap；持续压力接近上限时先 dispose/flush，
 # 后端保持离线等待手动启动。隔离 process worker 仍各自使用 4 GiB。

@@ -82,7 +82,7 @@ const WORK_MARKER_FILE = '.fork-plugin-build.json'
 const DEPENDENCY_MARKER_FILE = '.fork-plugin-deps.json'
 
 /** Plugin ids this script stages or copies from the workspace, in installation order. */
-export type PluginId = 'subscriptions' | 'aether-shell' | 'agent-teams' | 'context' | 'relay' | 'simflow-relay' | 'launcher-bridge' | 'llm-cc-pool'
+export type PluginId = 'subscriptions' | 'aether-shell' | 'agent-teams' | 'context' | 'relay' | 'simflow-relay' | 'launcher-bridge' | 'antigravity-acp' | 'llm-cc-pool'
 
 /**
  * How a plugin's staged package obtains its runtime files. `copy` stages a
@@ -192,6 +192,17 @@ const PLUGIN_DEFINITIONS = [
     builder: 'copy',
     outputs: ['lib/index.js', 'lib/index.d.ts'],
     stage: ['cordis.patch.yml', 'README.md'],
+    workCopy: [],
+    installDependencies: false,
+  },
+  {
+    id: 'antigravity-acp',
+    name: 'dsh-llm-antigravity-acp',
+    directory: join(REPOSITORY_ROOT, 'fork-plugins', 'dsh-llm-antigravity-acp'),
+    mode: 'build',
+    builder: 'copy',
+    outputs: ['lib/index.js', 'lib/client.js'],
+    stage: ['locale', 'cordis.patch.yml', 'icon.svg', 'README.md', 'LICENSE'],
     workCopy: [],
     installDependencies: false,
   },
@@ -674,7 +685,7 @@ export function sourcePaths(plugin: PluginDefinition): string[] {
   if (plugin.builder === 'relay') {
     return ['src', 'package.json', 'cordis.patch.yml', 'tsconfig.json', 'tsdown.config.ts', 'tsdown.client.options.mjs']
   }
-  if (plugin.builder === 'copy') return ['src', 'package.json', 'cordis.patch.yml', 'README.md']
+  if (plugin.builder === 'copy') return ['src', 'package.json', ...plugin.stage]
   return ['src', 'package.json', 'cordis.patch.yml', 'tsconfig.json', 'tsdown.config.ts']
 }
 
@@ -828,6 +839,16 @@ export function stagedManifest(source: PluginManifest, pluginId: PluginId): Plug
       './package.json': './package.json',
     }
     manifest.files = ['lib/index.js', 'lib/index.d.ts', 'cordis.patch.yml', 'README.md']
+  } else if (pluginId === 'antigravity-acp') {
+    delete manifest.dependencies
+    manifest.main = 'lib/index.js'
+    manifest.exports = {
+      '.': './lib/index.js',
+      './client': './lib/client.js',
+      './package.json': './package.json',
+      './locale/*.json': './locale/*.json',
+    }
+    manifest.files = ['lib', 'locale', 'cordis.patch.yml', 'icon.svg', 'README.md', 'LICENSE']
   } else if (pluginId === 'context') {
     // zod is a real runtime dependency of the context host half; the profile
     // link resolves it from the repository install.
