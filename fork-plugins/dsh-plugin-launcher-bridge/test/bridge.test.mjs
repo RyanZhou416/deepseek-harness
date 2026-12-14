@@ -6,45 +6,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
+import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import { apply as applyShellEnv } from '@deepseek-ai/dsh-shell-env'
 import * as launcherBridge from '../src/index.js'
-
-function createFakeJobs(onSettled) {
-  const jobs = new Map()
-  let seq = 0
-  return {
-    jobs,
-    start(spec) {
-      seq += 1
-      const id = `${spec.kind}-${seq}`
-      const record = { id, spec, status: 'running', outcome: null, chunks: [], hooks: null }
-      const handle = {
-        append(text) { record.chunks.push(text) },
-        setProgress() {},
-      }
-      const hooks = spec.start(handle)
-      record.hooks = hooks
-      jobs.set(id, record)
-      void hooks.done.then((outcome) => {
-        if (spec.sources) {
-          for (const src of spec.sources) {
-            const read = src.read(0)
-            if (read.text) record.chunks.push(read.text)
-            record.spillPath = read.spillPath
-          }
-        }
-        record.status = outcome.status
-        record.outcome = outcome
-        onSettled?.(record)
-      })
-      return id
-    },
-    kill(id, reason) {
-      const record = jobs.get(id)
-      record?.hooks?.cancel?.(reason)
-    },
-  }
-}
 
 async function bootBridge(options = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-launcher-bridge-'))
@@ -53,30 +17,43 @@ async function bootBridge(options = {}) {
   await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
   applyShellEnv(ctx, { dshHome: dir })
   const liveAgents = new Map()
+  const sessionEvents = []
   const settled = []
   const archivedSessionIds = options.archived ?? []
-  const fakeJobs = createFakeJobs((rec) => { settled.push(rec) })
+
+  function makeAgent(id) {
+    return {
+      id,
+      status: 'idle',
+      ctx,
+      session: {
+        header: { id },
+        append(type, data) { sessionEvents.push({ sessionId: id, type, data }) },
+      },
+      woken: false,
+      followup() { this.woken = true },
+    }
+  }
 
   ctx.provide('agents', {
     get(id) { return liveAgents.get(id) },
+    withoutInitiator(fn) { return fn() },
+  })
+  await ctx.plugin(LocalJobRegistry, { pumpPollMs: 20 })
+  ctx.jobs.attachController('test-controller')
+  ctx.jobs.events.subscribe({ owners: 'all' }, (event) => {
+    if (event.type === 'settled') settled.push(event)
   })
   ctx.provide('sessionController', {
     async resolveAgent(id) {
       if (options.missing?.includes(id)) {
         return { error: { code: 'session/not-found', message: `missing ${id}` } }
       }
-      const agent = {
-        id,
-        status: 'idle',
-        session: { header: { id } },
-        woken: false,
-        followup() { this.woken = true },
-      }
+      const agent = makeAgent(id)
       liveAgents.set(id, agent)
       return { agent }
     },
   })
-  ctx.provide('jobs', fakeJobs)
   ctx.provide('workspaceRegistry', { archivedSessionIds })
   await ctx.plugin(launcherBridge, { path: '/api/launcher-jobs', secretFile, ...options.config })
   return {
@@ -84,7 +61,7 @@ async function bootBridge(options = {}) {
     ctx,
     secretFile,
     liveAgents,
-    fakeJobs,
+    sessionEvents,
     settled,
     origin: ctx.webServer.getOrigin(),
     async cleanup() {
@@ -162,10 +139,10 @@ test('/start resumes cold session without waking it, tails logPath, forwards can
     assert.equal(startRes.status, 200)
     const started = await startRes.json()
     assert.equal(started.ok, true)
-    assert.equal(started.jobId, 'launcher-1')
+    assert.match(started.jobId, /^launcher-[0-9a-f]{16}$/)
     // Cold session resumed silently without waking.
     assert.equal(h.liveAgents.get('sess-cold')?.woken, false)
-    assert.equal(h.fakeJobs.jobs.get('launcher-1')?.status, 'running')
+    assert.equal(h.ctx.jobs.get(started.jobId, 'sess-cold').status, 'running')
 
     // Duplicate /start is idempotent.
     const dupStart = await (await fetch(`${env.DSH_LAUNCHER_CALLBACK_URL}/start`, {
@@ -178,10 +155,10 @@ test('/start resumes cold session without waking it, tails logPath, forwards can
       }),
     })).json()
     assert.equal(dupStart.duplicate, true)
-    assert.equal(dupStart.jobId, 'launcher-1')
+    assert.equal(dupStart.jobId, started.jobId)
 
     // Killing the DSH job forwards cancel to Launcher's loopback cancelUrl.
-    h.fakeJobs.kill('launcher-1', 'user stopped')
+    assert.equal(h.ctx.jobs.kill(started.jobId, 'sess-cold', 'user stopped'), 'requested')
     await new Promise(resolve => setTimeout(resolve, 50))
     assert.equal(cancelReceived.length, 1)
     assert.equal(cancelReceived[0].token, 'cancel-secret-123')
@@ -215,13 +192,14 @@ test('/start resumes cold session without waking it, tails logPath, forwards can
       }),
     })
     assert.equal(finishRes.status, 200)
-    await new Promise(resolve => setTimeout(resolve, 20))
+    await new Promise(resolve => setTimeout(resolve, 50))
     assert.equal(h.settled.length, 1)
-    assert.equal(h.settled[0].status, 'completed')
-    assert.equal(h.settled[0].outcome.exitCode, 0)
-    assert.equal(h.settled[0].outcome.result, 'Editor build succeeded in 12s')
-    assert.equal(h.settled[0].spillPath, logPath)
-    assert.match(h.settled[0].chunks.join(''), /BUILD SUCCEEDED/)
+    assert.equal(h.settled[0].job.status, 'completed')
+    assert.equal(h.settled[0].job.exitCode, 0)
+    const read = h.ctx.jobs.read(started.jobId, 'sess-cold')
+    assert.equal(read.result, 'Editor build succeeded in 12s')
+    assert.deepEqual(read.job.output.spillPaths, [logPath])
+    assert.match(read.chunks.map(c => c.text).join(''), /compiling\.\.\.[\s\S]*BUILD SUCCEEDED/)
 
     // Duplicate /finish is idempotent and does not settle a second job.
     const dupFinish = await (await fetch(`${env.DSH_LAUNCHER_CALLBACK_URL}/finish`, {
@@ -263,9 +241,12 @@ test('/finish recovers across a Host restart using the persisted secretFile and 
     assert.equal(res.status, 200)
     const payload = await res.json()
     assert.equal(payload.recovered, true)
-    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.match(payload.jobId, /^launcher-[0-9a-f]{16}$/)
+    await new Promise(resolve => setTimeout(resolve, 50))
     assert.equal(h.settled.length, 1)
-    assert.equal(h.settled[0].outcome.result, 'All tests passed')
+    const recoveredRead = h.ctx.jobs.read(payload.jobId, 'sess-restart')
+    assert.equal(recoveredRead.result, 'All tests passed')
+    assert.equal(recoveredRead.job.status, 'completed')
 
     // Archived session is refused with 410.
     const archivedEnv = h.ctx.shellEnv.collect({
@@ -281,6 +262,35 @@ test('/finish recovers across a Host restart using the persisted secretFile and 
     // Health check reports 0 active jobs.
     const health = await (await fetch(`${env.DSH_LAUNCHER_CALLBACK_URL}/health`)).json()
     assert.deepEqual(health, { ok: true, activeJobs: 0 })
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test('unreachable cancelUrl falls back to local killed settlement so owner teardown never hangs', async () => {
+  const h = await bootBridge()
+  try {
+    const agent = { id: 'sess-cancel', status: 'idle', session: { header: { id: 'sess-cancel' } } }
+    const env = h.ctx.shellEnv.collect({ agent })
+    const startRes = await fetch(`${env.DSH_LAUNCHER_CALLBACK_URL}/start`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ticket: env.DSH_LAUNCHER_SESSION_TICKET,
+        queueJobId: 'q-cancel-fallback',
+        label: 'build cancel fallback',
+        cancelUrl: 'http://127.0.0.1:1/cancel',
+        cancelToken: 'dead-token',
+      }),
+    })
+    assert.equal(startRes.status, 200)
+    const started = await startRes.json()
+    assert.equal(h.ctx.jobs.kill(started.jobId, 'sess-cancel', 'user cancelled'), 'requested')
+    const settledView = await h.ctx.jobs.wait(started.jobId, 3000, 'sess-cancel')
+    assert.equal(settledView.status, 'killed')
+    assert.match(settledView.detail ?? '', /user cancelled/)
+    assert.ok(h.sessionEvents.some(e => e.type === 'job/registered' && e.data.jobId === started.jobId))
+    assert.ok(h.sessionEvents.some(e => e.type === 'job/settled' && e.data.jobId === started.jobId))
   } finally {
     await h.cleanup()
   }

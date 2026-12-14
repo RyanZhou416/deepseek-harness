@@ -258,6 +258,16 @@ function resolveFailure(error) {
   return new BridgeHttpError(503, `target session unavailable: ${text}`, 'unavailable')
 }
 
+function mapJobError(error) {
+  const code = typeof error?.code === 'string' ? error.code : ''
+  const text = String(error?.message ?? error)
+  if (code === 'JOB_LIMIT_REACHED') return new BridgeHttpError(429, text, 'job-limit')
+  if (code === 'JOB_OWNER_NOT_LIVE') return new BridgeHttpError(409, text, 'stopped')
+  if (code === 'JOB_CONTROLLER_UNAVAILABLE') return new BridgeHttpError(503, text, 'controller-unavailable')
+  if (code === 'JOB_OWNER_REGISTRY_UNAVAILABLE') return new BridgeHttpError(503, text, 'unavailable')
+  return undefined
+}
+
 async function resolveTargetAgent(ctx, sessionId) {
   const live = ctx.agents.get(sessionId)
   if (live !== undefined) return live
@@ -282,14 +292,16 @@ async function requestLauncherCancel(ctx, cancelUrl, cancelToken, queueJobId, re
   try {
     const headers = { 'content-type': 'application/json' }
     if (cancelToken !== undefined) headers['x-launcher-cancel-token'] = cancelToken
-    await fetch(cancelUrl, {
+    const res = await fetch(cancelUrl, {
       method: 'POST',
       headers,
       body: JSON.stringify({ queueJobId, reason: reason ?? 'cancelled by DSH' }),
       signal: controller.signal,
     })
+    return res.ok
   } catch (error) {
     ctx.logger.warn(`launcher-bridge: cancel forward failed for ${queueJobId}: ${String(error?.message ?? error)}`)
+    return false
   } finally {
     clearTimeout(timer)
   }
@@ -383,22 +395,28 @@ export function apply(ctx, rawConfig = {}) {
       let settleFn
       const done = new Promise((resolve) => { settleFn = resolve })
       const entry = { jobId: '', sessionId, settle: settleFn, settled: false }
+      const settleLocallyKilled = (reason) => {
+        if (entry.settled) return
+        entry.settled = true
+        activeJobs.delete(queueJobId)
+        rememberSettled(queueJobId, entry.jobId)
+        entry.settle({ status: 'killed', detail: reason ?? 'cancelled by DSH' })
+      }
       const jobId = ctx.jobs.start({
         kind: 'launcher',
         label,
-        owner,
-        ...(logPath === undefined ? {} : { sources: [createLogFileSource(logPath)] }),
-        start() {
+        owner: owner.id,
+        ...(logPath === undefined ? {} : { output: [createLogFileSource(logPath)] }),
+        run() {
           return {
             done,
             cancel(reason) {
               if (cancelUrl !== undefined) {
-                void requestLauncherCancel(ctx, cancelUrl, cancelToken, queueJobId, reason)
-              } else if (!entry.settled) {
-                entry.settled = true
-                activeJobs.delete(queueJobId)
-                rememberSettled(queueJobId, entry.jobId)
-                entry.settle({ status: 'killed', detail: reason ?? 'cancelled by DSH' })
+                void requestLauncherCancel(ctx, cancelUrl, cancelToken, queueJobId, reason).then((forwarded) => {
+                  if (!forwarded) settleLocallyKilled(reason)
+                })
+              } else {
+                settleLocallyKilled(reason)
               }
             },
           }
@@ -410,6 +428,11 @@ export function apply(ctx, rawConfig = {}) {
     } catch (error) {
       if (error instanceof BridgeHttpError) {
         respond(response, error.status, { ok: false, reason: error.reason, error: error.message })
+        return
+      }
+      const mapped = mapJobError(error)
+      if (mapped !== undefined) {
+        respond(response, mapped.status, { ok: false, reason: mapped.reason, error: mapped.message })
         return
       }
       ctx.logger.warn(`launcher-bridge: start failed: ${String(error?.message ?? error)}`)
@@ -464,9 +487,9 @@ export function apply(ctx, rawConfig = {}) {
       const recoveredJobId = ctx.jobs.start({
         kind: 'launcher',
         label,
-        owner,
-        ...(logPath === undefined ? {} : { sources: [createLogFileSource(logPath)] }),
-        start() {
+        owner: owner.id,
+        ...(logPath === undefined ? {} : { output: [createLogFileSource(logPath)] }),
+        run() {
           return { done: Promise.resolve(outcome), cancel() {} }
         },
       })
@@ -475,6 +498,11 @@ export function apply(ctx, rawConfig = {}) {
     } catch (error) {
       if (error instanceof BridgeHttpError) {
         respond(response, error.status, { ok: false, reason: error.reason, error: error.message })
+        return
+      }
+      const mapped = mapJobError(error)
+      if (mapped !== undefined) {
+        respond(response, mapped.status, { ok: false, reason: mapped.reason, error: mapped.message })
         return
       }
       ctx.logger.warn(`launcher-bridge: finish failed: ${String(error?.message ?? error)}`)

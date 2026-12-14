@@ -2616,9 +2616,9 @@ Bridges queued external Launcher executions (build / test / arbitrary CLI comman
 - **Loopback `/start`, `/finish`, and `/health` ingress onto `ctx.jobs`.** `/start` verifies the ticket, resolves/resumes the owning Agent without waking it, and starts a `kind: 'launcher'` job on `ctx.jobs` that tails Launcher's log file (`JobOutputSource` + `spillPath`) and forwards `ctx.jobs.kill()` cancellations to Launcher's loopback `cancelUrl`. `/finish` settles that job idempotently (including restart-recovery when the Host restarted mid-execution) so `tool-jobs` wakes an idle Agent or injects into a busy Agent identically to native background jobs.
 - **Profile build wiring (`scripts/fork-plugins-build.ts`, `scripts/fork-plugins-build.spec.ts`).** Registered as `launcher-bridge` (`builder: 'copy'`) so `build.cmd` automatically stages and links it into the Web profile alongside `simflow-relay`.
 
-**Preservation rule.** Never accept an unsigned `sessionId` parameter on `/start` or `/finish`; enforce loopback-only remote addresses and loopback-only `cancelUrl` hosts; keep `/start` silent (no `agent.followup` or `agent.send`) so only `/finish` settlement via `ctx.jobs` wakes the owning Agent.
+**Preservation rule.** Never accept an unsigned `sessionId` parameter on `/start` or `/finish`; enforce loopback-only remote addresses and loopback-only `cancelUrl` hosts; keep `/start` silent (no `agent.followup` or `agent.send`) so only `/finish` settlement via `ctx.jobs` wakes the owning Agent; pass the real `dsh-jobs` `JobSpec` fields (`owner: owner.id`, `output`, `run()`) and settle locally when `cancelUrl` forwarding fails so owner teardown never hangs.
 
-**Focused verification.** `node --import ./test/register.mjs --test test/bridge.test.mjs` (3/3 passed), `vitest run scripts/fork-plugins-build.spec.ts`, `pnpm run build:check`, and `git diff --check`.
+**Focused verification.** `node --import ./test/register.mjs --test test/bridge.test.mjs` (4/4 passed against real `@deepseek-ai/dsh-jobs-local`), live cross-process Launcher `queue_worker.py` ↔ `launcher-bridge` E2E, `vitest run scripts/fork-plugins-build.spec.ts`, `pnpm run build:check`, and `git diff --check`.
 
 ### Antigravity ACP 512K subscription alignment & false/premature compaction fixes (`fork-plugins/dsh-llm-antigravity-acp`)
 
