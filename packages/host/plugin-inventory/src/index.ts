@@ -70,7 +70,7 @@ export class PluginInventoryGateway extends TypertRemoteService {
    */
   @Remote('list')
   async list(): Promise<PluginInventorySnapshot> {
-    return readPluginInventory(this.ctx, (specifier, parentURL) => this.ctx.get('pluginPackages')?.metaOf(specifier, parentURL))
+    return readPluginInventory(this.ctx, (specifier, parentURL) => this.ctx.get('pluginPackages')?.metaOfAsync(specifier, parentURL))
   }
 }
 
@@ -83,43 +83,44 @@ export default PluginInventoryGateway
  */
 export async function readPluginInventory(
   ctx: Context,
-  metaOf: (specifier: string, parentURL: string) => PluginLocalizedMeta | undefined,
+  metaOf: (specifier: string, parentURL: string) => PluginLocalizedMeta | undefined | Promise<PluginLocalizedMeta | undefined>,
 ): Promise<PluginInventorySnapshot> {
-  const entries: PluginInventoryEntry[] = []
-  for (const entry of ctx.loader.entries()) {
-    if (entry.options.group) continue
+  const loaderEntries = [...ctx.loader.entries()].filter(entry => !entry.options.group)
+  const entriesPromise = Promise.all(loaderEntries.map(async (entry): Promise<PluginInventoryEntry> => {
     const base = entry.parent.tree.ctx.baseUrl
-    const meta = base === undefined ? undefined : metaOf(entry.options.name, base)
     const fiber = entry.fiber
     const fiberPhase = fiber === undefined ? null : FIBER_PHASE[fiber.state]
+    const metaPromise = base === undefined ? Promise.resolve(undefined) : Promise.resolve(metaOf(entry.options.name, base))
     let diagnostic: string | undefined
     if (fiber !== undefined && fiberPhase === 'failed') {
       try { await fiber.await() } catch (error) { diagnostic = error instanceof Error ? error.message : String(error) }
     }
-    entries.push({
+    const meta = await metaPromise
+    return {
       entryId: pluginEntryId(entry.id),
       moduleName: entry.options.name,
       enabled: !entry.disabled,
       fiberPhase,
       ...diagnostic === undefined ? {} : { diagnostic },
       ...meta === undefined ? {} : { meta },
-    })
-  }
+    }
+  }))
   const presets = ctx.get('agentPresets')
   const management = ctx.get('pluginManager') === undefined ? {} : { managementAvailable: true }
-  if (presets === undefined) return { entries, ...management }
-  const agentPresets: AgentPresetPluginGroup[] = (await presets.compositionInventory()).map(
-    composition => ({
+  if (presets === undefined) return { entries: await entriesPromise, ...management }
+  const [entries, compositions] = await Promise.all([entriesPromise, presets.compositionInventory()])
+  const agentPresets: AgentPresetPluginGroup[] = await Promise.all(compositions.map(
+    async (composition): Promise<AgentPresetPluginGroup> => ({
       ...composition,
-      rows: composition.rows.map(({ fiberState, ...row }) => {
-        const meta = ctx.baseUrl === undefined ? undefined : metaOf(row.moduleName, ctx.baseUrl)
+      rows: await Promise.all(composition.rows.map(async ({ fiberState, ...row }) => {
+        const meta = ctx.baseUrl === undefined ? undefined : await metaOf(row.moduleName, ctx.baseUrl)
         return {
           ...row,
           fiberPhase: fiberState === undefined ? null : FIBER_PHASE[fiberState],
           ...meta === undefined ? {} : { meta },
         }
-      }),
+      })),
     }),
-  )
+  ))
   return { entries, agentPresets, ...management }
 }

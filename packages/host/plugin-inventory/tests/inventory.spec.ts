@@ -8,7 +8,7 @@ import { PluginPackages, readPluginMeta, type RuntimeResolution } from '@deepsee
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import { remoteMethods } from '@deepseek-ai/dsh-typert-protocol'
 import type { AgentPresetRegistry } from '@deepseek-ai/dsh-agent-preset-registry'
-import PluginInventoryGateway from '../src/index.ts'
+import PluginInventoryGateway, { readPluginInventory } from '../src/index.ts'
 
 const contexts: Context[] = []
 const roots: string[] = []
@@ -250,5 +250,13 @@ describe('PluginInventoryGateway', () => {
       },
       { id: 'damaged', isDefault: false, broken: 'the composition file is missing', rows: [] },
     ])
+
+    // Exercise both defined and undefined ctx.baseUrl for preset rows.
+    ctx.baseUrl = 'file:///workspace/cordis.yml'
+    const withMeta = await readPluginInventory(ctx, async name => ({ title: `meta:${name}` }))
+    expect(withMeta.agentPresets?.[0]?.rows[0]?.meta).toEqual({ title: 'meta:pkg-alpha' })
+    ctx.baseUrl = undefined
+    const withoutBase = await readPluginInventory(ctx, async name => ({ title: `meta:${name}` }))
+    expect(withoutBase.agentPresets?.[0]?.rows[0]?.meta).toBeUndefined()
   })
 })

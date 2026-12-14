@@ -621,7 +621,9 @@ it('keeps listed display metadata until a change or a new runtime resolution, an
   await manager.setBundleEnabled('extra', true)
   expect((await listed())?.error).toContain('Plugin metadata for extra')
   write('{"meta":{"title":"Repaired"}}')
-  expect(await listed()).toEqual({ title: { en: 'Repaired' } })
+  const [firstRepaired, secondRepaired] = await Promise.all([listed(), listed()])
+  expect(firstRepaired).toEqual({ title: { en: 'Repaired' } })
+  expect(secondRepaired).toEqual({ title: { en: 'Repaired' } })
 })
 
 it.each([

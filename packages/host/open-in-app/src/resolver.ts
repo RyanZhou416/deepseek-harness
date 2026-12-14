@@ -267,6 +267,14 @@ const UNINSTALL_ROOTS = [
   'HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
 ] as const
 
+/** Distinct `install-record` DisplayName prefixes declared by the Windows catalog. */
+const CATALOG_INSTALL_PREFIXES: readonly string[] = [...new Set(
+  OPEN_IN_APP_CATALOG.flatMap((app) => {
+    const win = app.platforms.win32
+    if (win === undefined) return []
+    return win.locators.flatMap(loc => loc.kind === 'install-record' ? [loc.displayNamePrefix] : [])
+  }),
+)]
 /**
  * Parse `reg.exe query <root> /s` output into per-subkey string values.
  * `reg.exe` prints one key path line per subkey followed by indented value
@@ -295,21 +303,14 @@ export function parseRegistryDump(dump: string): ReadonlyMap<string, ReadonlyMap
   return keys
 }
 
-/**
- * Build the Windows registry facts for one resolution pass: the `App Paths`
- * table and the Uninstall records, one `reg.exe query /s` per root. A root
- * that fails or is absent contributes nothing.
- * @param timeoutMs - per-`reg.exe` deadline.
- * @param internals - completed platform facts.
- * @returns the parsed view.
- */
-export async function readWindowsRegistryView(
+async function readWindowsAppPaths(
   timeoutMs: number, internals: ResolvedInternals,
-): Promise<WindowsRegistryView> {
+): Promise<ReadonlyMap<string, string>> {
+  const dumps = await Promise.all(
+    APP_PATHS_ROOTS.map(root => output('reg.exe', ['query', root, '/s'], timeoutMs, internals)),
+  )
   const appPaths = new Map<string, string>()
-  const installRecords: WindowsInstallRecord[] = []
-  for (const root of APP_PATHS_ROOTS) {
-    const dump = await output('reg.exe', ['query', root, '/s'], timeoutMs, internals)
+  for (const dump of dumps) {
     if (dump === null) continue
     for (const [key, values] of parseRegistryDump(dump)) {
       // Registry keys separate with '\' on every host this parser runs on
@@ -321,31 +322,95 @@ export async function readWindowsRegistryView(
       if (expanded !== null) appPaths.set(exe, expanded)
     }
   }
-  for (const root of UNINSTALL_ROOTS) {
-    const dump = await output('reg.exe', ['query', root, '/s'], timeoutMs, internals)
+  return appPaths
+}
+
+async function readWindowsInstallRecords(
+  timeoutMs: number,
+  internals: ResolvedInternals,
+  displayNamePrefixes?: readonly string[],
+): Promise<readonly WindowsInstallRecord[]> {
+  // When catalog prefixes are known, query only DisplayName recursively first (~15x faster on Windows)
+  // and fetch InstallLocation/DisplayIcon only for the few subkeys that match a catalog prefix.
+  const queryArgs = (root: string): readonly string[] =>
+    displayNamePrefixes === undefined ? ['query', root, '/s'] : ['query', root, '/s', '/v', 'DisplayName']
+  const dumps = await Promise.all(
+    UNINSTALL_ROOTS.map(root => output('reg.exe', queryArgs(root), timeoutMs, internals)),
+  )
+  const installRecords: WindowsInstallRecord[] = []
+  const pendingDetails: { readonly key: string; readonly displayName: string; readonly index: number }[] = []
+  for (const dump of dumps) {
     if (dump === null) continue
-    for (const values of parseRegistryDump(dump).values()) {
+    for (const [key, values] of parseRegistryDump(dump)) {
       const displayName = values.get('DisplayName')
       if (displayName === undefined) continue
-      installRecords.push({
-        displayName,
-        installLocation: values.get('InstallLocation'),
-        displayIcon: values.get('DisplayIcon'),
-      })
+      if (displayNamePrefixes !== undefined && !displayNamePrefixes.some(prefix => displayName.startsWith(prefix))) {
+        continue
+      }
+      const installLocation = values.get('InstallLocation')
+      const displayIcon = values.get('DisplayIcon')
+      const index = installRecords.length
+      installRecords.push({ displayName, installLocation, displayIcon })
+      if (displayNamePrefixes !== undefined && installLocation === undefined && displayIcon === undefined) {
+        pendingDetails.push({ key, displayName, index })
+      }
     }
   }
+  if (pendingDetails.length > 0) {
+    const details = await Promise.all(
+      pendingDetails.map(async item => ({
+        item,
+        dump: await output('reg.exe', ['query', item.key], timeoutMs, internals),
+      })),
+    )
+    for (const { item, dump } of details) {
+      if (dump === null) continue
+      const values = parseRegistryDump(dump).get(item.key)
+      if (values === undefined) continue
+      installRecords[item.index] = {
+        displayName: item.displayName,
+        installLocation: values.get('InstallLocation'),
+        displayIcon: values.get('DisplayIcon'),
+      }
+    }
+  }
+  return installRecords
+}
+
+/**
+ * Build the Windows registry facts for one resolution pass: the `App Paths`
+ * table and the Uninstall records, one `reg.exe query /s` per root. A root
+ * that fails or is absent contributes nothing.
+ * @param timeoutMs - per-`reg.exe` deadline.
+ * @param internals - completed platform facts.
+ * @returns the parsed view.
+ */
+export async function readWindowsRegistryView(
+  timeoutMs: number, internals: ResolvedInternals,
+): Promise<WindowsRegistryView> {
+  const [appPaths, installRecords] = await Promise.all([
+    readWindowsAppPaths(timeoutMs, internals),
+    readWindowsInstallRecords(timeoutMs, internals),
+  ])
   return { appPaths, installRecords }
 }
 
 /** Pass-scoped lazy holder so one detection pass reads the registry at most once. */
 class RegistryViewOnce {
-  private view: Promise<WindowsRegistryView> | undefined
+  private appPathsPromise: Promise<ReadonlyMap<string, string>> | undefined
+  private installRecordsPromise: Promise<readonly WindowsInstallRecord[]> | undefined
   constructor(private readonly timeoutMs: number, private readonly internals: ResolvedInternals) {}
 
-  /** The pass's registry view, read on first use. */
-  read(): Promise<WindowsRegistryView> {
-    this.view ??= readWindowsRegistryView(this.timeoutMs, this.internals)
-    return this.view
+  /** The pass's `App Paths` table, read on first use without scanning Uninstall hives. */
+  appPaths(): Promise<ReadonlyMap<string, string>> {
+    this.appPathsPromise ??= readWindowsAppPaths(this.timeoutMs, this.internals)
+    return this.appPathsPromise
+  }
+
+  /** The pass's catalog-matched Uninstall records, read on first use. */
+  installRecords(): Promise<readonly WindowsInstallRecord[]> {
+    this.installRecordsPromise ??= readWindowsInstallRecords(this.timeoutMs, this.internals, CATALOG_INSTALL_PREFIXES)
+    return this.installRecordsPromise
   }
 }
 
@@ -550,12 +615,12 @@ async function locate(
       return null
     }
     case 'app-paths': {
-      const target = (await registry.read()).appPaths.get(locator.exe.toLowerCase())
+      const target = (await registry.appPaths()).get(locator.exe.toLowerCase())
       if (target === undefined || !await isFile(target)) return null
       return { launch: { kind: 'argv', command: target, args: locator.args }, icon: { kind: 'executable', path: target } }
     }
     case 'install-record': {
-      for (const record of (await registry.read()).installRecords) {
+      for (const record of await registry.installRecords()) {
         if (!record.displayName.startsWith(locator.displayNamePrefix)) continue
         const launcher = await recordLauncher(record, locator.relativeLauncher, internals)
         if (launcher !== null) {

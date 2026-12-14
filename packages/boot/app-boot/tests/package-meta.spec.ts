@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { ModuleLoader } from '@deepseek-ai/cordis-plugin-loader'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { readPluginMeta, resolvePluginResource } from '../src/package-meta.ts'
+import { readPluginMeta, readPluginMetaAsync, resolvePluginResource, type ResolvedPackageHint } from '../src/package-meta.ts'
 import { installRuntimeInterception } from '../src/profile-resolution/resolver.ts'
 import { registerHooksThreadStacks } from './hooks-thread-stack.ts'
 
@@ -590,5 +590,161 @@ describe('plugin display metadata with read-only resolver stacks', () => {
       name: 'plain', exports: { './locale/*.json': '../outside/*.json' },
     }))
     expect(readPluginMeta('plain', profileURL)?.error).toContain('Invalid "exports" target')
+  })
+})
+
+describe('readPluginMetaAsync and pre-resolved package hints', () => {
+  function hintOf(manifestObj: Record<string, unknown>): ResolvedPackageHint {
+    return { dir, manifestPath: join(dir, 'package.json'), manifest: manifestObj }
+  }
+
+  it('resolves locale dictionaries and icons asynchronously via plain exports without calling ModuleLoader', async () => {
+    const manifestObj = {
+      name: 'localized',
+      description: 'Async package',
+      type: 'module',
+      exports: {
+        '.': './index.js',
+        './package.json': './package.json',
+        './locale/*.json': './locale/*.json',
+        './locale/blocked.json': null,
+        './icon': './icon.svg',
+      },
+    }
+    file(join(dir, 'package.json'), JSON.stringify(manifestObj))
+    file(join(dir, 'icon.svg'), '<svg/>')
+    dictionary('en', { meta: { title: 'Async title' } })
+    dictionary('zh', { meta: { title: '异步标题' } })
+    const resolver = vi.spyOn(ModuleLoader, 'fromInternal')
+    try {
+      const meta = await readPluginMetaAsync('localized', parentURL, hintOf(manifestObj))
+      expect(meta).toEqual({
+        title: { en: 'Async title', zh: '异步标题' },
+        description: 'Async package',
+        icon: `data:image/svg+xml;base64,${Buffer.from('<svg/>').toString('base64')}`,
+      })
+      expect(resolver).not.toHaveBeenCalled()
+    } finally {
+      resolver.mockRestore()
+    }
+  })
+
+  it('handles non-package specifiers, missing files, null exports, pattern precedence, and fallback exports cleanly', async () => {
+    expect(await readPluginMetaAsync('./local.js', parentURL)).toBeUndefined()
+
+    // Null exact target, unmatched subpath, and non-existing file under simple exports
+    const simpleManifest = {
+      name: 'localized',
+      type: 'module',
+      exports: {
+        './package.json': null,
+        './locale/*.json': './locale/*.json',
+        './locale/e*.json': './locale/e*.json',
+        './multi/*/*': './a/*/*',
+        './sub/*': null,
+        './bad-star/*': './no-star.json',
+        './unsafe/*': '../outside/*.json',
+        './exact-bad': '../outside.json',
+      },
+    }
+    file(join(dir, 'package.json'), JSON.stringify(simpleManifest))
+    // No en.json on disk yet -> undefined
+    expect(await readPluginMetaAsync('localized', parentURL, hintOf(simpleManifest))).toBeUndefined()
+    // Longest prefix './locale/e*.json' matches en.json; missing file under './sub/locale/en.json' hits null pattern
+    dictionary('en', { meta: { title: 'Longest prefix' } })
+    expect(await readPluginMetaAsync('localized', parentURL, hintOf(simpleManifest))).toEqual({
+      title: { en: 'Longest prefix' },
+    })
+    expect(await readPluginMetaAsync('localized/sub', parentURL, hintOf(simpleManifest))).toBeUndefined()
+    // Patterns that cannot be resolved statically fall back to Node resolver cleanly
+    expect(await readPluginMetaAsync('localized/bad-star', parentURL, hintOf(simpleManifest))).toBeUndefined()
+    expect((await readPluginMetaAsync('localized/unsafe', parentURL, hintOf(simpleManifest)))?.error).toContain('Invalid "exports" target')
+    expect(readPluginMeta('localized/exact-bad', parentURL, hintOf(simpleManifest))).toBeUndefined()
+
+    // Sync hint fast paths: exact target with star/missing file, pattern suffix tie-break, '..' match, and direct manifest reuse
+    const syncCases = {
+      name: 'localized',
+      description: 'Direct reuse',
+      type: 'module',
+      exports: {
+        './package.json': './package.json',
+        './locale/*.json': './locale/*.json',
+        './locale/*': './locale/*',
+        './*': './*',
+        './icon': './missing.svg',
+      },
+    }
+    file(join(dir, 'package.json'), JSON.stringify(syncCases))
+    expect(readPluginMeta('localized', parentURL, hintOf(syncCases))).toEqual({
+      title: { en: 'Longest prefix' },
+      description: 'Direct reuse',
+    })
+    // Shorter prefix after longer prefix + longer suffix tie-break
+    const tieBreak = {
+      name: 'localized',
+      type: 'module',
+      exports: {
+        './locale/*': './locale/*',
+        './locale/*.json': './locale/*.json',
+        './*': './*',
+      },
+    }
+    expect(readPluginMeta('localized', parentURL, hintOf(tieBreak))).toEqual({
+      title: { en: 'Longest prefix' },
+    })
+    expect(readPluginMeta('localized/..', parentURL, hintOf(syncCases))).toBeUndefined()
+    // Missing pattern-matched file in sync readPluginMeta
+    unlinkSync(join(dir, 'locale', 'en.json'))
+    expect(readPluginMeta('localized', parentURL, hintOf(syncCases))).toEqual({
+      title: 'localized',
+      description: 'Direct reuse',
+    })
+    // Exact export containing '*' falls back cleanly
+    const exactStar = { name: 'localized', type: 'module', exports: { './icon': './*.svg' } }
+    expect(readPluginMeta('localized', parentURL, hintOf(exactStar))).toBeUndefined()
+  })
+
+  it('falls back to Node resolver for conditional exports in readPluginMetaAsync', async () => {
+    const condManifest = { name: 'localized', description: 'Cond', type: 'module', exports: { import: './index.js' } }
+    file(join(dir, 'package.json'), JSON.stringify(condManifest))
+    expect(await readPluginMetaAsync('localized', parentURL, hintOf(condManifest))).toBeUndefined()
+  })
+
+  it('reads absent-exports manifests asynchronously', async () => {
+    const noExportsManifest = { name: 'localized', description: 'No exports', type: 'module' }
+    file(join(dir, 'package.json'), JSON.stringify(noExportsManifest))
+    expect(await readPluginMetaAsync('localized', parentURL, hintOf(noExportsManifest))).toEqual({
+      title: 'localized',
+      description: 'No exports',
+    })
+  })
+
+  it('reads remapped package.json asynchronously and reports malformed JSON', async () => {
+    // Remapped manifest read asynchronously + malformed JSON error reporting
+    const remapped = { name: 'localized', type: 'module', exports: { './package.json': './alt.json' } }
+    file(join(dir, 'package.json'), JSON.stringify(remapped))
+    file(join(dir, 'alt.json'), JSON.stringify({ name: 'Remapped', description: 'From alt' }))
+    expect(await readPluginMetaAsync('localized', parentURL, hintOf(remapped))).toEqual({
+      title: 'Remapped',
+      description: 'From alt',
+    })
+    file(join(dir, 'alt.json'), '{')
+    expect((await readPluginMetaAsync('localized', parentURL, hintOf(remapped)))?.error).toContain('alt.json')
+  })
+
+  it('falls back to Node resolver when a locale file is blocked or non-trivial in exports', async () => {
+    const blockedLocale = {
+      name: 'localized',
+      type: 'module',
+      exports: {
+        './locale/en.json': './locale/en.json',
+        './locale/zh.json': null,
+      },
+    }
+    file(join(dir, 'package.json'), JSON.stringify(blockedLocale))
+    dictionary('en', { meta: { title: 'Only EN' } })
+    dictionary('zh', { meta: { title: 'Blocked ZH' } })
+    const meta = await readPluginMetaAsync('localized', parentURL, hintOf(blockedLocale))
+    expect(meta?.error).toContain('ERR_PACKAGE_PATH_NOT_EXPORTED')
   })
 })
