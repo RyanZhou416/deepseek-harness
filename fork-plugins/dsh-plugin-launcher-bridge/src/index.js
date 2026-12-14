@@ -295,6 +295,14 @@ async function requestLauncherCancel(ctx, cancelUrl, cancelToken, queueJobId, re
   }
 }
 
+/** Normalize a URL origin so wildcard listeners (`0.0.0.0` / `[::]`) advertise a reachable loopback callback URL. */
+function toLoopbackCallbackOrigin(origin) {
+  const parsed = new URL(origin)
+  if (parsed.hostname === '0.0.0.0') parsed.hostname = '127.0.0.1'
+  else if (parsed.hostname === '[::]' || parsed.hostname === '::') parsed.hostname = '[::1]'
+  return parsed.origin
+}
+
 /** Register trusted shellEnv variables and loopback job lifecycle routes. */
 export function apply(ctx, rawConfig = {}) {
   const config = Config(rawConfig)
@@ -333,7 +341,7 @@ export function apply(ctx, rawConfig = {}) {
       if (execution.agent === undefined || ctx.webServer.port === undefined) return {}
       let origin
       try {
-        origin = ctx.webServer.getOrigin()
+        origin = toLoopbackCallbackOrigin(ctx.webServer.getOrigin())
       } catch {
         return {}
       }
