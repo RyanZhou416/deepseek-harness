@@ -914,4 +914,35 @@ describe('QueueDock', () => {
     expect(appendToDraft('kept edit')).toBe(false)
     expect(requestDraftInitialization).toHaveBeenCalledTimes(2)
   })
+
+  it('marks the active queued row with aria-busy and action kind while remove or steer is in flight', async () => {
+    const snap = snapshotWith([row('i-busy', 'pending item')])
+    const source = liveSession(snap)
+    let finish: (() => void) | undefined
+    const updateQueue = vi.fn(() => new Promise<void>((resolve) => { finish = resolve }))
+    const view = render(
+      <QueueDock {...kitFor(snap, { updateQueue })} useSession={source.useSession} useProjection={source.useProjection} />,
+    )
+
+    fireEvent.click(view.getByLabelText('删除排队消息'))
+    const rowEl = view.getByRole('listitem')
+    expect(rowEl.getAttribute('aria-busy')).toBe('true')
+    expect(rowEl.getAttribute('data-queue-busy')).toBe('remove')
+
+    await act(async () => {
+      finish?.()
+      await Promise.resolve()
+    })
+    await waitFor(() => {
+      expect(rowEl.getAttribute('data-queue-busy')).toBeNull()
+    })
+
+    fireEvent.click(view.getByLabelText('插话发送'))
+    expect(rowEl.getAttribute('aria-busy')).toBe('true')
+    expect(rowEl.getAttribute('data-queue-busy')).toBe('steer')
+    await act(async () => {
+      finish?.()
+      await Promise.resolve()
+    })
+  })
 })

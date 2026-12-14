@@ -1190,4 +1190,44 @@ describe('Agent.cancel()', () => {
       .toEqual({ kind: 'aborted', reason: { kind: 'user' } })
     await ctx.fiber.dispose()
   })
+
+  it('settles immediately on cancel even when an adapter ignores signal and stalls next() / return()', async () => {
+    const streamEntered = Promise.withResolvers<undefined>()
+    const lateNext = Promise.withResolvers<IteratorResult<never>>()
+    const ctx = await harness(new MockAdapter([]))
+    ctx.llm.registerAdapter(['stalled'], new class extends MockAdapter {
+      constructor() { super([]) }
+      override stream(): AsyncIterable<never> {
+        return {
+          [Symbol.asyncIterator]: () => ({
+            next: () => {
+              streamEntered.resolve(undefined)
+              return lateNext.promise
+            },
+            return: () => new Promise(() => {}),
+          }),
+        }
+      }
+    }())
+    try {
+      const agent = await ctx.agentLoop.create(brandString<SessionId>('cancel-stalled-stream'), {
+        provider: 'stalled',
+        model: 'stalled',
+      })
+      send(agent, 'cancel hung stream')
+      await streamEntered.promise
+      const idle = agent.whenIdle()
+      agent.cancel({ kind: 'user' }, { keepInbox: true })
+      await idle
+      expect(agent.status).toBe('idle')
+      const turnEnd = agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')
+      expect(turnEnd?.type === 'turn/end' && turnEnd.data.reason)
+        .toEqual({ kind: 'aborted', reason: { kind: 'user' } })
+      // A late rejection from the abandoned adapter settles without unhandled rejection.
+      lateNext.reject(new Error('late transport teardown error'))
+      await Promise.resolve()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
 })

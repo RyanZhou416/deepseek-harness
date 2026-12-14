@@ -421,9 +421,10 @@ export class SessionCommandController {
       this.promptReceipts.set(session, receipts)
     }
     if (receipts.offset !== session.seq) {
-      // oxlint-disable-next-line typescript/no-deprecated -- Existing prompt retry history read, retained for acceptance recovery.
-      for (const event of session.snapshotEvents(receipts.offset)) {
-        if (event.type !== 'agent/inbox/spliced' && event.type !== 'user/message') continue
+      for (let seq = Number(receipts.offset); seq < session.seq; seq++) {
+        // oxlint-disable-next-line typescript/no-deprecated -- Existing prompt retry history read without O(N) array copy.
+        const event = session.eventAt(SessionSeq(seq))
+        if (event === undefined || (event.type !== 'agent/inbox/spliced' && event.type !== 'user/message')) continue
         const messages = event.type === 'agent/inbox/spliced' ? event.data.inserted : [event.data]
         for (const message of messages) {
           if (receipts.messages.has(message.id)) continue
