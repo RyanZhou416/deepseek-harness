@@ -59,6 +59,13 @@ export interface JsonlHandleStorage {
   acquireWriteLease(header: SessionHeader): Promise<SessionWriteLease>
   /** Drop the handle's bookkeeping on close. */
   releaseHandle(handle: JsonlSessionHandle, materialized: boolean): void
+  /** Build a synchronous prefix reader for a materialized current-format log. */
+  createPrefixReader(
+    id: SessionId,
+    header: SessionHeader,
+    count: number,
+    path?: string,
+  ): (() => SessionHandleReadResult) | undefined
 }
 
 /** Mutable per-handle log state; a write handle is its session's single mutator. */
@@ -77,6 +84,8 @@ export interface StorageHandleState {
   primed?: SessionHandleReadResult | undefined
   /** Sequence of the first primed event; a window open primes only the trailing events. */
   primedBase?: number | undefined
+  /** Resolved physical path of an opened current-format artifact, when known. */
+  path?: string | undefined
 }
 
 /**
@@ -109,6 +118,19 @@ export class JsonlSessionHandle implements SessionHandle {
   /** Exact fork-inherited prefix length stored with this session's log. */
   get inheritedEventCount(): SessionLogOffset {
     return this.state.inheritedEventCount
+  }
+
+  /** Count of leading events durably persisted through this handle. */
+  get flushedEventCount(): number {
+    return this.state.materialized ? this.state.cursor : 0
+  }
+
+  /** Build a lazy synchronous prefix reader once `count` events are durably persisted. */
+  createPrefixReader(count: number): (() => SessionHandleReadResult) | undefined {
+    if (this.access !== 'write' || !this.state.materialized || this.state.cursor < count || count < 1) {
+      return undefined
+    }
+    return this.storage.createPrefixReader(this.id, this.header, count, this.state.path)
   }
 
   /** Completion of an already-started close, including its final durability drain. */
@@ -266,6 +288,7 @@ export class JsonlSessionHandle implements SessionHandle {
         failures.push(releaseFailure instanceof Error ? releaseFailure : new Error(errorChain(releaseFailure)))
       }
       this.storage.releaseHandle(this, this.state.materialized)
+      this.state.primed = undefined
       if (failures.length > 1) throw new AggregateError(failures, `session "${this.id}": close failed to drain and to release its write lock`)
       if (failures[0] !== undefined) throw failures[0]
     })()

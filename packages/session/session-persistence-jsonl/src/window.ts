@@ -108,6 +108,35 @@ function collectingContext(): { events: SessionEvent[]; context: SessionFormatMi
 }
 
 /**
+ * Synchronously parse the physical header line from a stored JSONL or Zstandard
+ * generation without decoding subsequent event frames.
+ * @param bytes - complete bytes of the current generation file.
+ * @param compression - configured physical encoding.
+ * @returns parsed JSON header value, or `undefined` when missing or malformed.
+ */
+export function parseStoredHeaderSync(bytes: Buffer, compression: JsonlCompression): unknown {
+  try {
+    if (compression === 'zstd') {
+      const { frames } = scanZstdFrames(bytes)
+      const first = frames[0]
+      if (first === undefined) return undefined
+      for (const plaintext of createZstdFrameDecoder().decode(bytes, [first])) {
+        const newline = plaintext.indexOf(0x0A)
+        if (newline === -1) return undefined
+        return JSON.parse(plaintext.subarray(0, newline).toString('utf8')) as unknown
+      }
+      /* v8 ignore next -- single-frame decode yields once or throws */
+      return undefined
+    }
+    const newline = bytes.indexOf(0x0A)
+    if (newline === -1) return undefined
+    return JSON.parse(bytes.subarray(0, newline).toString('utf8')) as unknown
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * Synchronously read the first `count` events of one current generation, validated row by row like a window. A torn
  * final frame or line is ignored: only complete records before it are read.
  * @param bytes - bytes of the generation, possibly longer than when the window was read.

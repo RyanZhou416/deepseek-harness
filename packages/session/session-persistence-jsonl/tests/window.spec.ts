@@ -13,7 +13,7 @@ import { eventLines, generationLogPath, toHeaderLine } from '../src/format.ts'
 import { readWindowIndex, readWindowIndexSource, windowIndexPath } from '../src/window-index.ts'
 import type { JsonlWindowIndex } from '../src/window-index.ts'
 import { WindowIndexMemo } from '../src/window-index-memo.ts'
-import { readJsonlIndexedWindow } from '../src/window.ts'
+import { parseStoredHeaderSync, readJsonlIndexedWindow } from '../src/window.ts'
 import { compressZstdFrame } from '../src/zstd.ts'
 import { meta } from '../../session-persistence/tests/contract.ts'
 
@@ -386,5 +386,43 @@ describe('bounded parsed-index memo', () => {
     expect(await readJsonlIndexedWindow(path, 'zstd', headerValue, headerLine, 100, 5, undefined, memo))
       .toBeUndefined()
     expect(memo.size).toBe(0)
+  })
+
+  it('parses stored headers synchronously and builds prefix readers for flushed write handles', async () => {
+    expect(parseStoredHeaderSync(Buffer.alloc(0), 'zstd')).toBeUndefined()
+    expect(parseStoredHeaderSync(await compressZstdFrame('no-newline'), 'zstd')).toBeUndefined()
+    expect(parseStoredHeaderSync(await compressZstdFrame('{bad\n'), 'zstd')).toBeUndefined()
+    expect(parseStoredHeaderSync(Buffer.from('no-newline', 'utf8'), 'none')).toBeUndefined()
+    expect(parseStoredHeaderSync(Buffer.from('{bad\n', 'utf8'), 'none')).toBeUndefined()
+
+    for (const compression of ['zstd', 'none'] as const) {
+      const ctx = new Context()
+      const root = await mkdtemp(join(tmpdir(), 'dsh-prefix-reader-'))
+      try {
+        await ctx.plugin(JsonlSessionPersistence, { root, compression })
+        const id = SessionId(`prefix-reader-${compression}`)
+        const events = turnLog(6)
+        const writer = await ctx.sessionPersistence.create(meta(id))
+        expect(writer.flushedEventCount).toBe(0)
+        expect(writer.createPrefixReader?.(1)).toBeUndefined()
+        await writer.append(events)
+        expect(writer.flushedEventCount).toBe(events.length)
+        expect(writer.createPrefixReader?.(0)).toBeUndefined()
+        expect(writer.createPrefixReader?.(events.length + 1)).toBeUndefined()
+        const reader = writer.createPrefixReader?.(4)
+        expect(reader).toBeDefined()
+        const read = reader!()
+        expect(read.eventState).toBe('shared-frozen')
+        expect(read.events).toStrictEqual(events.slice(0, 4))
+
+        const readOnly = await ctx.sessionPersistence.open(id, 'read')
+        expect(readOnly.createPrefixReader?.(2)).toBeUndefined()
+        await readOnly.close()
+        await writer.close()
+      } finally {
+        await ctx.fiber.dispose()
+        await rm(root, { recursive: true, force: true })
+      }
+    }
   })
 })

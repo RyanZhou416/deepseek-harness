@@ -50,7 +50,9 @@ import {
 import { ensureDurableDirectoryWin32, publishNewFileWin32 } from './win32.ts'
 import { verifyCurrentGenerationInWorker } from './migration-verifier.ts'
 import { prepareCatalogFacts } from './catalog-migration.ts'
-import { readJsonlFrameTableTailOutcome, readJsonlIndexedWindow, readJsonlPrefixSync, readJsonlTailWindow, windowEventLimit } from './window.ts'
+import {
+  parseStoredHeaderSync, readJsonlFrameTableTailOutcome, readJsonlIndexedWindow, readJsonlPrefixSync, readJsonlTailWindow, windowEventLimit,
+} from './window.ts'
 import { FrameTables } from './frame-table.ts'
 import type { ZstdFrameRange } from './zstd.ts'
 import { WindowIndexMemo } from './window-index-memo.ts'
@@ -700,22 +702,12 @@ export class JsonlSessionPersistence extends SessionPersistence {
         inheritedEventCount: SessionLogOffset(0),
         primed: adopted,
         primedBase: fromSeq,
+        path,
       }, lease))
-      const compression = this.compression
       opened = {
         handle,
         window: adopted,
-        readPrefix: () => {
-          const prefix = readJsonlPrefixSync(readFileSync(path), compression, headerValue, fromSeq)
-          if (prefix === undefined) throw new Error(`session "${id}": stored log no longer holds its first ${fromSeq} events (raw log: ${path})`)
-          assertStoredEventTypes(meta, prefix, this.locate(meta))
-          for (const [index, event] of prefix.entries()) {
-            const stored = adoptStoredEvent(meta, event)
-            freezeStoredEvent(stored)
-            prefix[index] = stored
-          }
-          return { eventState: 'shared-frozen', events: Object.freeze(prefix) }
-        },
+        readPrefix: () => this.readStoredPrefixSync(path, id, meta, fromSeq, headerValue),
       }
       return opened
     } finally {
@@ -787,6 +779,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
         recoveredTail: stored.recoveredTail,
         inheritedEventCount: stored.inheritedEventCount,
         primed: stored,
+        path: resolved.currentPath,
       }, lease))
     } catch (error) {
       // Free the in-process claim no matter how the kernel-lock release
@@ -1556,6 +1549,47 @@ export class JsonlSessionPersistence extends SessionPersistence {
    */
   releaseHandle(handle: JsonlSessionHandle, materialized: boolean): void {
     this.tracker.release(handle, materialized)
+  }
+
+  /**
+   * Create a lazy synchronous prefix reader for a materialized current-format
+   * log, allowing live resident-window trimming to retain lossless fallback.
+   * @param id - session identity of the materialized log.
+   * @param meta - stored session header.
+   * @param count - exclusive sequence bound of the prefix to read.
+   * @param path - optional resolved path of the current generation file.
+   * @returns a lazy synchronous reader for the first `count` stored events.
+   */
+  createPrefixReader(
+    id: SessionId,
+    meta: SessionHeader,
+    count: number,
+    path = logPath(this.root, meta.cwd, meta.id, this.compression),
+  ): (() => SessionHandleReadResult) {
+    return () => this.readStoredPrefixSync(path, id, meta, count)
+  }
+
+  /** Decode, validate, and deep-freeze the first `count` stored events from `path`. */
+  private readStoredPrefixSync(
+    path: string,
+    id: SessionId,
+    meta: SessionHeader,
+    count: number,
+    knownHeader?: unknown,
+  ): SessionHandleReadResult {
+    const bytes = readFileSync(path)
+    const headerValue = knownHeader ?? parseStoredHeaderSync(bytes, this.compression)
+    const prefix = headerValue === undefined ? undefined : readJsonlPrefixSync(bytes, this.compression, headerValue, count)
+    if (prefix === undefined) {
+      throw new Error(`session "${id}": stored log no longer holds its first ${count} events (raw log: ${path})`)
+    }
+    assertStoredEventTypes(meta, prefix, this.locate(meta))
+    for (const [index, event] of prefix.entries()) {
+      const stored = adoptStoredEvent(meta, event)
+      freezeStoredEvent(stored)
+      prefix[index] = stored
+    }
+    return { eventState: 'shared-frozen', events: Object.freeze(prefix) }
   }
 
   /**

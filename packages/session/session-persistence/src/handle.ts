@@ -69,6 +69,20 @@ export interface SessionHandle extends AsyncDisposable {
   readonly inheritedEventCount: SessionLogOffset
   /** Whether this handle may mutate the log. */
   readonly access: SessionAccess
+  /**
+   * Number of leading events from seq 0 already durably persisted on storage,
+   * when the backend tracks a contiguous durable cursor; omitted otherwise.
+   */
+  readonly flushedEventCount?: number
+
+  /**
+   * Return a synchronous reader for the first `count` stored events when this
+   * handle has durably persisted at least `count` events to a current-format
+   * artifact, or `undefined` when unavailable.
+   * @param count - exclusive sequence bound of the prefix to read.
+   * @returns a lazy reader closure, or `undefined` when the backend cannot serve it.
+   */
+  createPrefixReader?(count: number): (() => SessionHandleReadResult) | undefined
 
   /**
    * Read a slice of the valid contiguous logical log. The slice is a legal log

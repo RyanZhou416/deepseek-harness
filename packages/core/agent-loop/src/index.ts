@@ -30,7 +30,7 @@ import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import { ReactLoopAgent } from './agent.ts'
 import { inboxProjectionDefinition, type InboxProjectionState } from './inbox.ts'
 import { DEFAULT_MAX_PARALLEL_TOOL_CALLS, DEFAULT_WINDOW_RESUME_MIN_EVENTS } from './constants.ts'
-import type {} from './runtime-context.ts'
+import { runtimeContextProjectionDefinition } from './runtime-context.ts'
 
 /** Fiber states that cannot own or serve a new lifecycle. */
 const INACTIVE_STATES: ReadonlySet<FiberState> = new Set([
@@ -201,6 +201,7 @@ export class AgentLoop extends Service {
   }
   private modelProjectionHandle!: ProjectionHandle<ModelSelectionProjectionState>
   private inboxProjectionHandle!: ProjectionHandle<InboxProjectionState>
+  private runtimeContextProjectionHandle!: ProjectionHandle<boolean>
 
   constructor(ctx: Context, config: Config) {
     super(ctx, 'agentLoop')
@@ -220,6 +221,7 @@ export class AgentLoop extends Service {
     ctx.effect(() => () => ownership.dispose(), 'agentLoop.transactions()')
     this.modelProjectionHandle = await ctx.sessionProjections.register(modelSelectionProjectionDefinition)
     this.inboxProjectionHandle = await ctx.sessionProjections.register(inboxProjectionDefinition)
+    this.runtimeContextProjectionHandle = await ctx.sessionProjections.register(runtimeContextProjectionDefinition)
     ctx.effect(() => ctx.agents.setFactory(this.factory), 'agentLoop.setFactory()')
     ctx.systemPrompt.variable('provider', context => context.modelSelection?.provider ?? context.agent?.options.provider)
     ctx.systemPrompt.variable('model', context => context.modelSelection?.model ?? context.agent?.options.model)
@@ -347,6 +349,7 @@ export class AgentLoop extends Service {
         modelSelection: this.modelProjectionHandle.readerFor(session),
         inbox: this.inboxProjectionHandle.readerFor(session),
         inboxRegistered: () => projectionRegistry.wireKeys().includes('inbox'),
+        runtimeContextSeen: this.runtimeContextProjectionHandle.readerFor(session),
       }
       unfollowOwner = ownerCtx.effect(function* () {
         const created = machine = new ReactLoopAgent(

@@ -24,7 +24,10 @@ import type {
   SessionSeqCursor,
   SurfaceOp,
 } from '@deepseek-ai/dsh-session'
+import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
+import type { ProjectionDefinition, ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import { z as zod } from 'zod'
 import { CUSTOM_ENDPOINTS_ENV, parseCustomEndpoints } from './custom-endpoints.ts'
 import type { DeepSeekSessionLogWireEnvironment } from './types.ts'
 import type {
@@ -85,6 +88,63 @@ const acceptanceFolds = new WeakMap<Session, AcceptanceFold>()
 /** Event each Session's upload was last reported blocked at; a block is logged once. */
 const blockedWarnings = new WeakMap<Session, SessionSeqType>()
 
+/**
+ * Fold one committed event into the highest confirmed DeepSeek upload sequence
+ * for `header`, rejecting malformed acceptance records with the exact diagnostic
+ * contract of {@link acceptedThrough}.
+ */
+function foldAcceptanceEvent(
+  throughSeq: SessionSeqCursor,
+  sessionId: SessionId,
+  headerVersion: number,
+  event: SessionEvent,
+): SessionSeqCursor {
+  if (event.type !== 'session-log-deepseek/delivery-accepted') return throughSeq
+  const acceptedFormatVersion = event.data.sessionFormatVersion ?? 0
+  if (!Number.isSafeInteger(acceptedFormatVersion)
+    || acceptedFormatVersion < 0
+    || Object.is(acceptedFormatVersion, -0)) {
+    throw new Error(`session-log-deepseek: malformed acceptance format version at seq ${event.seq}`)
+  }
+  if (acceptedFormatVersion !== headerVersion) return throughSeq
+  let acceptedSeq: SessionSeqType
+  try {
+    acceptedSeq = SessionSeq(event.data.throughSeq)
+  } catch {
+    throw new Error(`session-log-deepseek: malformed acceptance watermark at seq ${event.seq}`)
+  }
+  if (typeof event.data.sessionId !== 'string' || event.data.sessionId.length === 0
+    || acceptedSeq >= event.seq) {
+    throw new Error(`session-log-deepseek: malformed acceptance watermark at seq ${event.seq}`)
+  }
+  if (event.data.sessionId !== sessionId) return throughSeq
+  return acceptedSeq > throughSeq ? acceptedSeq : throughSeq
+}
+
+/**
+ * Host-only checkpointed projection recording the highest confirmed
+ * `session-log-deepseek/delivery-accepted` sequence so window-resumed and
+ * trimmed Sessions never materialize their prefix to compute `afterSeq`.
+ */
+export const sessionLogDeepSeekAcceptedProjectionDefinition = {
+  key: 'sessionLogDeepSeekAccepted',
+  init: (header: SessionHeader) => ({ throughSeq: -1, headerVersion: header.version, sessionId: header.id }),
+  apply: (state, event) => {
+    if (event.type !== 'session-log-deepseek/delivery-accepted') return state
+    const next = foldAcceptanceEvent(state.throughSeq, state.sessionId, state.headerVersion, event)
+    return next === state.throughSeq ? state : { ...state, throughSeq: next }
+  },
+  stateVersion: 1,
+  stateSchema: zod.object({
+    throughSeq: zod.number().int().min(-1).transform(value => value as SessionSeqCursor),
+    headerVersion: zod.number().int().min(0),
+    sessionId: zod.string().transform(value => brandString<SessionId>(value)),
+  }),
+} satisfies ProjectionDefinition<'sessionLogDeepSeekAccepted', {
+  readonly throughSeq: SessionSeqCursor
+  readonly headerVersion: number
+  readonly sessionId: SessionId
+}>
 /** Translate logical Session metadata to raw external request fields. */
 function wireHeader(session: Session): DeepSeekSessionLogWireHeader {
   const header = session.header
@@ -174,26 +234,7 @@ export function acceptedThrough(session: Session): SessionSeqCursor {
     if (event === undefined) {
       throw new Error(`session-log-deepseek: missing event ${String(index)} below captured length ${String(length)}`)
     }
-    if (event.type !== 'session-log-deepseek/delivery-accepted') continue
-    const acceptedFormatVersion = event.data.sessionFormatVersion ?? 0
-    if (!Number.isSafeInteger(acceptedFormatVersion)
-      || acceptedFormatVersion < 0
-      || Object.is(acceptedFormatVersion, -0)) {
-      throw new Error(`session-log-deepseek: malformed acceptance format version at seq ${event.seq}`)
-    }
-    if (acceptedFormatVersion !== session.header.version) continue
-    let acceptedSeq: SessionSeqType
-    try {
-      acceptedSeq = SessionSeq(event.data.throughSeq)
-    } catch {
-      throw new Error(`session-log-deepseek: malformed acceptance watermark at seq ${event.seq}`)
-    }
-    if (typeof event.data.sessionId !== 'string' || event.data.sessionId.length === 0
-      || acceptedSeq >= event.seq) {
-      throw new Error(`session-log-deepseek: malformed acceptance watermark at seq ${event.seq}`)
-    }
-    if (event.data.sessionId !== session.id) continue
-    if (acceptedSeq > throughSeq) throughSeq = acceptedSeq
+    throughSeq = foldAcceptanceEvent(throughSeq, session.id, session.header.version, event)
   }
   acceptanceFolds.set(session, { scannedEvents: length, throughSeq })
   return throughSeq
@@ -207,6 +248,12 @@ export class SessionLogDeepSeekService extends Service {
   private readonly environmentLifetime = new AbortController()
   private readonly environmentQuery: Omit<HostFactsOptions, 'signal'>
   private environmentSnapshot: Promise<DeepSeekSessionLogWireEnvironment> | undefined
+  private acceptedProjectionHandle: ProjectionHandle<{
+    readonly throughSeq: SessionSeqCursor
+    readonly headerVersion: number
+    readonly sessionId: SessionId
+  }> | undefined
+  private acceptedProjectionReady: Promise<void> = Promise.resolve()
 
   constructor(ctx: Context, config: Config) {
     super(ctx, 'sessionLogDeepSeek')
@@ -217,6 +264,13 @@ export class SessionLogDeepSeekService extends Service {
     }
     const environmentLifetime = this.environmentLifetime
     ctx.effect(() => () => { environmentLifetime.abort() }, 'sessionLogDeepSeek.hostFacts()')
+    ctx.inject(['sessionProjections'], (projCtx) => {
+      const ready = projCtx.sessionProjections.register(sessionLogDeepSeekAcceptedProjectionDefinition)
+      this.acceptedProjectionReady = ready.then((handle) => {
+        this.acceptedProjectionHandle = handle
+        projCtx.effect(() => () => { this.acceptedProjectionHandle = undefined }, 'sessionLogDeepSeek.acceptedProjection')
+      })
+    })
     const customEndpoints = parseCustomEndpoints(launchEnvironmentOf(ctx).getFrom(CUSTOM_ENDPOINTS_ENV, ['process'])?.value)
     if (customEndpoints.size > 0) {
       ctx.logger.warn('%s permits session-log uploads to %s. The upload switch and request exclusions still apply.',
@@ -251,9 +305,12 @@ export class SessionLogDeepSeekService extends Service {
           if (exclude(upload)) return undefined
         }
 
-        const afterSeq = acceptedThrough(session)
-        // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-        const pending = session.snapshotEvents(SessionLogOffset(afterSeq + 1))
+        await this.acceptedProjectionReady
+        const afterSeq = this.acceptedProjectionHandle !== undefined
+          ? this.acceptedProjectionHandle.stateOf(session).throughSeq
+          : acceptedThrough(session)
+        const fromSeq = SessionLogOffset(afterSeq + 1)
+        const pending = await this.readPendingEvents(ctx, session, fromSeq)
         const envelope = {
           version: 1,
           sessionFormatVersion: session.header.version,
@@ -313,6 +370,55 @@ export class SessionLogDeepSeekService extends Service {
   private hostEnvironment(): Promise<DeepSeekSessionLogWireEnvironment> {
     this.environmentSnapshot ??= environmentOf({ ...this.environmentQuery, signal: this.environmentLifetime.signal })
     return this.environmentSnapshot
+  }
+
+  /**
+   * Read unuploaded events from `fromSeq` without materializing a trimmed or
+   * window-resumed Session prefix back into long-lived memory when persistence
+   * can serve the pre-window slice transiently.
+   */
+  private async readPendingEvents(
+    ctx: Context,
+    session: Session,
+    fromSeq: SessionLogOffsetType,
+  ): Promise<readonly SessionEvent[]> {
+    if (fromSeq >= session.firstResidentSeq) {
+      // oxlint-disable-next-line typescript/no-deprecated -- Reads only the resident tail; never materializes prefix.
+      return session.snapshotEvents(fromSeq)
+    }
+    const persistence = ctx.get('sessionPersistence')
+    if (persistence !== undefined) {
+      const stored = await this.readPreWindowSlice(persistence, session.id, fromSeq, session.firstResidentSeq)
+      if (stored !== undefined) {
+        // oxlint-disable-next-line typescript/no-deprecated -- Reads only the resident tail; never materializes prefix.
+        return [...stored, ...session.snapshotEvents(session.firstResidentSeq)]
+      }
+    }
+    // oxlint-disable-next-line typescript/no-deprecated -- Fallback when no persistence backend serves the pre-window slice.
+    return session.snapshotEvents(fromSeq)
+  }
+
+  private async readPreWindowSlice(
+    persistence: SessionPersistence,
+    sessionId: SessionId,
+    fromSeq: SessionLogOffsetType,
+    endResident: SessionLogOffsetType,
+  ): Promise<readonly SessionEvent[] | undefined> {
+    let handle: Awaited<ReturnType<typeof persistence.open>>
+    try {
+      handle = await persistence.open(sessionId, 'read')
+    } catch (_openError) {
+      return undefined
+    }
+    try {
+      const needed = Number(endResident) - Number(fromSeq)
+      const read = await handle.read(Number(fromSeq), needed)
+      return read.events.length === needed ? read.events : undefined
+    } catch (_readError) {
+      return undefined
+    } finally {
+      await handle.close()
+    }
   }
 
   /**

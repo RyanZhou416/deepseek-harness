@@ -189,6 +189,10 @@ export interface ReadonlySessionData {
   readonly windowCheckpointRows?: SessionStoredStateRows | undefined
   /** Subscribe to prefix materialization so an owning Session can rebase its resident log and surface. */
   onMaterializePrefix?(listener: (prefix: readonly SessionEvent[]) => void): () => void
+  /** Subscribe to live resident-prefix trimming so an owning Session can drop the trimmed prefix in sync. */
+  onTrimResidentPrefix?(
+    listener: (newBase: SessionLogOffset, pinnedEvents: readonly SessionEvent<'system/message'>[] | undefined) => void,
+  ): () => void
   /** Events read from storage, excluding in-memory interrupted-turn closers; only data opened for reading has it. */
   readonly persistedEventCount?: SessionLogOffset
   /**
@@ -270,6 +274,15 @@ export interface SessionData extends ReadonlySessionData {
   flush(): Promise<void>
   /** Release the write handle; idempotent. The view stays readable. */
   close(): Promise<void>
+  /**
+   * Release leading resident events below `newBase` once durably stored on disk,
+   * retaining a lazy prefix loader and optional pinned system events so later
+   * reads below `newBase` remain lossless.
+   * @param newBase - new first resident sequence (`firstResidentSeq < newBase <= seq`).
+   * @param pinnedEvents - pre-window system messages that remain on the active surface.
+   * @returns `true` when the resident prefix was trimmed; `false` when ineligible.
+   */
+  trimResidentPrefix?(newBase: SessionLogOffset, pinnedEvents?: readonly SessionEvent<'system/message'>[]): boolean
   /**
    * Return this data's read-only view.
    * @returns the same object on every call; it shares the events and sees later appends.

@@ -5,7 +5,7 @@
  */
 
 import { SessionLogOffset } from '@deepseek-ai/dsh-session'
-import type { CheckSessionLogResult, SessionId } from '@deepseek-ai/dsh-session'
+import type { CheckSessionLogResult, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { buildForkCreation, ReadonlyArraySessionData } from '@deepseek-ai/dsh-session-data'
 import type { SessionData, SessionDataService, SessionDataWindow, SessionForkOptions } from '@deepseek-ai/dsh-session-data'
 import type { SessionHandle } from '@deepseek-ai/dsh-session-persistence'
@@ -76,6 +76,29 @@ export class ReadonlyPersistedSessionData extends ReadonlyArraySessionData {
     const handle = this.handle
     if (handle === undefined) return Promise.resolve()
     return this.closing ??= this.serial(() => handle.close())
+  }
+
+  /**
+   * Trim resident events below `newBase` once the owned write handle has durably
+   * persisted at least `newBase` events and can re-read them lazily from disk.
+   * @param newBase - new first resident sequence (`firstResidentSeq < newBase <= seq`).
+   * @param pinnedEvents - pre-window system messages that remain on the active surface.
+   * @returns `true` when the resident prefix was trimmed; `false` when ineligible.
+   */
+  trimResidentPrefix(
+    newBase: SessionLogOffset,
+    pinnedEvents?: readonly SessionEvent<'system/message'>[],
+  ): boolean {
+    if (!this.writable || this.handle === undefined) return false
+    if ((this.handle.flushedEventCount ?? 0) < newBase) return false
+    const readPrefix = this.handle.createPrefixReader?.(newBase)
+    if (readPrefix === undefined) return false
+    const trimmed = this.trimResidentPrefixWith(newBase, pinnedEvents, () => {
+      const prefix = readPrefix()
+      return { events: prefix.events, eventState: prefix.eventState }
+    })
+    if (trimmed && this.storedCount < newBase) this.storedCount = newBase
+    return trimmed
   }
 
   /**

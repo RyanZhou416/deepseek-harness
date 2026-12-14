@@ -205,7 +205,13 @@ const rowMeta = (seq: number, stateVersion = 1): ProjectionStateMeta =>
 
 interface HarnessOptions {
   root?: string
-  config?: { writeEveryEvents: number; writeIntervalMs: number; auditChunkSize?: number }
+  config?: {
+    writeEveryEvents: number
+    writeIntervalMs: number
+    auditChunkSize?: number
+    liveTrimMinResidentEvents?: number
+    liveTrimMinReclaimEvents?: number
+  }
   stateVersion?: number
   /** Register no projection unit. */
   noUnits?: boolean
@@ -2075,5 +2081,52 @@ describe('resume-row audit', () => {
     await ctx.sessionProjectionCache.write(session)
     badSurface.mockRestore()
     expect((await storedRows(root, session.id))?.['$resume']).toBeUndefined()
+  })
+
+  it('trims live resident prefix in place after a durable post-compaction checkpoint and honors config thresholds', async () => {
+    const { ctx } = await harness({
+      config: {
+        writeEveryEvents: 1000,
+        writeIntervalMs: 60_000,
+        liveTrimMinResidentEvents: 6,
+        liveTrimMinReclaimEvents: 2,
+      },
+    })
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('live-trim-cache') })
+    const u1 = session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'old 1' }], source: { kind: 'user' } }), {
+      surfaceOp: 'append',
+    })
+    const u2 = session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'old 2' }], source: { kind: 'user' } }), {
+      surfaceOp: 'append',
+    })
+    session.append('request/header', { reason: 'initial', header: { config: { provider: 'mock', model: 'mock' } } })
+    const summary = session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'summary' }], source: { kind: 'user' } }), {
+      surfaceOp: { op: 'replace', startSeq: u1.seq, endSeq: u2.seq },
+      sourceEventSeqs: [u1.seq, u2.seq],
+    })
+    session.append('request/header', { reason: 'series', header: { config: { provider: 'mock', model: 'mock' } } })
+    session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'new' }], source: { kind: 'user' } }), {
+      surfaceOp: 'append',
+    })
+    const trimSpy = vi.fn(() => true)
+    Object.defineProperty(session, 'trimResidentPrefix', { value: trimSpy, configurable: true })
+    await ctx.sessionProjectionCache.write(session)
+    expect(trimSpy).toHaveBeenCalledTimes(1)
+    expect(trimSpy).toHaveBeenCalledWith(SessionLogOffset(summary.seq), undefined)
+
+    // Below threshold or disabled (`0`) never calls trimResidentPrefix.
+    trimSpy.mockClear()
+    ctx.sessionProjectionCache.config.liveTrimMinReclaimEvents = 100
+    await ctx.sessionProjectionCache.write(session)
+    expect(trimSpy).not.toHaveBeenCalled()
+
+    ctx.sessionProjectionCache.config.liveTrimMinReclaimEvents = 1
+    ctx.sessionProjectionCache.config.liveTrimMinResidentEvents = 100
+    await ctx.sessionProjectionCache.write(session)
+    expect(trimSpy).not.toHaveBeenCalled()
+
+    ctx.sessionProjectionCache.config.liveTrimMinResidentEvents = 0
+    await ctx.sessionProjectionCache.write(session)
+    expect(trimSpy).not.toHaveBeenCalled()
   })
 })

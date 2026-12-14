@@ -727,4 +727,45 @@ describe('with the JSONL backend', () => {
     await created.close()
     expect((await ctx.sessionPersistence.list()).map(entry => entry.header.id)).not.toContain('never-written')
   })
+
+  it('trims flushed resident events in place and lazily re-materializes them on demand', async () => {
+    const { ctx, data } = await service()
+    await ctx.plugin(JsonlPersistence, { root: await jsonlRoot(), compression: 'none' })
+    const seed: SessionEvent[] = [
+      ...turn(0),
+      { type: 'turn/start', seq: SessionSeq(2), time: 2, data: { turn: 2 } },
+      { type: 'turn/end', seq: SessionSeq(3), time: 3, data: { turn: 2, reason: { kind: 'completed' } } },
+    ]
+    const created = await data.create(buildSessionHeader(id('live-trim')), { seed })
+    // Unflushed handle cannot trim.
+    expect(created.trimResidentPrefix?.(SessionLogOffset(2))).toBe(false)
+    await created.flush()
+    // Out-of-range bounds refuse cleanly.
+    expect(created.trimResidentPrefix?.(SessionLogOffset(0))).toBe(false)
+    expect(created.trimResidentPrefix?.(SessionLogOffset(seed.length + 1))).toBe(false)
+
+    const observedTrims: SessionLogOffset[] = []
+    const stopTrim = created.readonlyView().onTrimResidentPrefix?.((base) => { observedTrims.push(base) })
+    const trimmed = created.trimResidentPrefix?.(SessionLogOffset(2))
+    expect(trimmed).toBe(true)
+    expect(created.firstResidentSeq).toBe(2)
+    expect(observedTrims).toEqual([2])
+    expect(created.eventAt(SessionSeq(2))).toEqual(seed[2])
+    stopTrim?.()
+
+    // Reading below the trimmed base transparently materializes from disk.
+    expect(created.eventAt(SessionSeq(0))).toEqual(seed[0])
+    expect(created.firstResidentSeq).toBe(0)
+    expect(created.snapshotEvents()).toEqual(seed)
+
+    // Read-only data and handleless data refuse trimming cleanly.
+    const ro = await data.open(id('live-trim'), { mode: 'read' })
+    expect((ro as { trimResidentPrefix?: (n: SessionLogOffset) => boolean }).trimResidentPrefix?.(SessionLogOffset(2))).toBe(false)
+    await created.close()
+
+    const bareCtx = await service()
+    const noHandle = await bareCtx.data.create(buildSessionHeader(id('no-handle')), { seed })
+    expect(noHandle.trimResidentPrefix?.(SessionLogOffset(2))).toBe(false)
+    await noHandle.close()
+  })
 })

@@ -1019,4 +1019,60 @@ describe('byte-bounded DeepSeek session-log upload', () => {
       + " this session's upload stays at event 0"
     expect(warnings).toEqual([[warning]])
   })
+
+  it('uses the checkpointed acceptance projection and reads pre-window slices from persistence without materializing the Session prefix', async () => {
+    const { ctx, session } = await harness('windowed-upload', userMessages(['first', 'second', 'third']))
+    const allEvents = session.snapshotEvents()
+    // Validate the projection schema round-trip and unchanged-watermark apply path.
+    const parsed = SessionLogDeepSeek.sessionLogDeepSeekAcceptedProjectionDefinition.stateSchema.parse({
+      throughSeq: 1,
+      headerVersion: session.header.version,
+      sessionId: session.id,
+    })
+    expect(parsed).toEqual({ throughSeq: 1, headerVersion: session.header.version, sessionId: session.id })
+    const unchanged = SessionLogDeepSeek.sessionLogDeepSeekAcceptedProjectionDefinition.apply(parsed, {
+      type: 'session-log-deepseek/delivery-accepted',
+      seq: SessionSeq(2),
+      time: 0,
+      data: { sessionId: session.id, sessionFormatVersion: session.header.version, throughSeq: SessionSeq(0) },
+    })
+    expect(unchanged).toBe(parsed)
+
+    // Simulate a windowed Session whose resident floor is 2; reading [0..2) must use persistence instead of snapshotEvents(0).
+    const residentFloorSpy = vi.spyOn(session, 'firstResidentSeq', 'get').mockReturnValue(SessionLogOffset(2))
+    const snapshotSpy = vi.spyOn(session, 'snapshotEvents')
+    try {
+      // Absent persistence falls back cleanly to Session.snapshotEvents(0).
+      expect((await prepareField(ctx, session))?.events.map(e => e.seq)).toEqual([0, 1, 2, 3])
+      snapshotSpy.mockClear()
+
+      // Persistence serves [0..2) -> Session.snapshotEvents is only called at resident floor 2.
+      const close = vi.fn(async () => {})
+      const read = vi.fn(async (offset: number, length: number) => ({
+        eventState: 'shared-frozen' as const,
+        events: allEvents.slice(offset, offset + length),
+      }))
+      const open = vi.fn(async () => ({ read, close }))
+      ctx.provide('sessionPersistence', { open } as never)
+      const prepared = await prepareField(ctx, session)
+      expect(prepared?.events.map(e => e.seq)).toEqual([0, 1, 2, 3])
+      expect(open).toHaveBeenCalledWith(session.id, 'read')
+      expect(read).toHaveBeenCalledWith(0, 2)
+      expect(close).toHaveBeenCalledTimes(1)
+      expect(snapshotSpy).not.toHaveBeenCalledWith(SessionLogOffset(0))
+
+      // Short read, read error, and open error all fall back cleanly.
+      read.mockResolvedValueOnce({ eventState: 'shared-frozen', events: allEvents.slice(0, 1) })
+      expect((await prepareField(ctx, session))?.events.map(e => e.seq)).toEqual([0, 1, 2, 3])
+
+      read.mockRejectedValueOnce(new Error('disk io'))
+      expect((await prepareField(ctx, session))?.events.map(e => e.seq)).toEqual([0, 1, 2, 3])
+
+      open.mockRejectedValueOnce(new Error('missing'))
+      expect((await prepareField(ctx, session))?.events.map(e => e.seq)).toEqual([0, 1, 2, 3])
+    } finally {
+      residentFloorSpy.mockRestore()
+      snapshotSpy.mockRestore()
+    }
+  })
 })

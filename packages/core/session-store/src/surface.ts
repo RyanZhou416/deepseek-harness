@@ -334,12 +334,17 @@ export class SurfaceManager implements SessionSurface {
   }
 
   /**
-   * Update the resident base sequence after prefix materialization prepends events to `log`.
-   * @param baseSeq - new first resident sequence (0 after full materialization).
+   * Update the resident base sequence and pre-window pinned system events after
+   * prefix materialization (`baseSeq = 0`) or live resident-prefix trimming (`baseSeq > 0`).
+   * @param baseSeq - new first resident sequence.
+   * @param pinnedEvents - pre-window pinned system messages when `baseSeq > 0`.
    */
-  rebase(baseSeq: SessionLogOffset): void {
+  rebase(
+    baseSeq: SessionLogOffset,
+    pinnedEvents?: ReadonlyMap<SessionSeq, SessionEvent<'system/message'>>,
+  ): void {
     this.baseSeq = baseSeq
-    if (baseSeq === 0) this.pinnedEvents = undefined
+    this.pinnedEvents = baseSeq === 0 ? undefined : pinnedEvents
   }
 
   /**

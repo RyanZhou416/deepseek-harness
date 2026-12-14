@@ -13,6 +13,8 @@ import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type UserMessage } from '@deepseek-ai/dsh-session'
+import type { ProjectionDefinition, ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
+import { z as zod } from 'zod'
 import {
   escapeText,
   isModelInvocable,
@@ -27,7 +29,18 @@ import {
 } from '@deepseek-ai/dsh-skill'
 
 export const name = 'tool-skill'
-export const inject = ['agents', 'tools', 'skills', 'workingDirectory']
+export const inject = ['agents', 'tools', 'skills', 'workingDirectory', 'sessionProjections']
+
+const skillCatalogProjectionDefinition = {
+  key: 'skillCatalog',
+  init: () => false,
+  apply: (published, event) => published
+    || (event.type === 'user/message'
+      && event.data.source.kind === 'skill-catalog'
+      && readCatalogEntries(event.data.source) !== undefined),
+  stateVersion: 1,
+  stateSchema: zod.boolean(),
+} satisfies ProjectionDefinition<'skillCatalog', boolean>
 
 const DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH = 500
 /**
@@ -93,7 +106,7 @@ export const Config: z<Config> = z.object({
  * resolves this plugin's exact tool registration; a restriction or scoped
  * same-name shadow therefore removes both the schema and its call guidance.
  */
-export function apply(ctx: Context, config: Config = {}): void {
+export async function apply(ctx: Context, config: Config = {}): Promise<void> {
   const catalogDescriptionMaxLength = config.catalogDescriptionMaxLength ?? DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH
   assertPositiveInteger('catalogDescriptionMaxLength', catalogDescriptionMaxLength, 3)
 
@@ -101,6 +114,8 @@ export function apply(ctx: Context, config: Config = {}): void {
   for (const name of excludedSkills) {
     if (!isSkillName(name)) throw new RangeError(`invalid excluded skill name "${name}"`)
   }
+
+  const projectionReady = ctx.sessionProjections.register(skillCatalogProjectionDefinition)
 
   // Project skills come from the checkout the agent's tool calls target. The agent is its own scope
   // key, so the lookup resolves the layered registry exactly as this agent's composition sees it.
@@ -274,7 +289,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     const entries = catalogSourceEntries(skills, catalogDescriptionMaxLength)
     const digest = digestCatalogEntries(entries, incomplete)
-    const history = catalogHistory(agent)
+    const history = catalogHistory(agent, await projectionReady)
     const existing = catalogMessage(decision.messages)
     if (history.visibleDigest === digest) {
       return existing === undefined
@@ -297,6 +312,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         : decision.messages.map(message => message.id === existing.message.id ? catalog : message),
     }
   })
+  await projectionReady
 }
 
 function renderCatalogMessage(entries: SkillCatalogSource['entries'], incomplete: boolean): UserMessage {
@@ -422,23 +438,26 @@ function readCatalogEntries(source: unknown): SkillCatalogSource['entries'] | un
   return readable
 }
 
-function catalogHistory(agent: Agent): { visibleDigest?: string; published: boolean } {
-  const visible = new Set(agent.session.surface.nodes)
-  let published = false
-  for (let index = agent.session.seq - 1; index >= 0; index -= 1) {
+function catalogHistory(
+  agent: Agent,
+  catalogPublishedHandle: ProjectionHandle<boolean>,
+): { visibleDigest?: string; published: boolean } {
+  const nodes = agent.session.surface.nodes
+  // Inspect only visible surface nodes newest-first: every surface node is
+  // resident or pinned, so this never materializes a trimmed log prefix.
+  for (let index = nodes.length - 1; index >= 0; index -= 1) {
+    const seq = nodes[index] as SessionSeq
     // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-    const event = agent.session.eventAt(SessionSeq(index))
+    const event = agent.session.eventAt(seq)
     if (event === undefined) {
-      throw new Error(`skill catalog cannot read seq ${String(index)} below the current Session length`)
+      throw new Error(`skill catalog cannot read seq ${String(seq)} below the current Session length`)
     }
     if (event.type !== 'user/message' || event.data.source.kind !== 'skill-catalog') continue
     const entries = readCatalogEntries(event.data.source)
     if (entries === undefined) continue
-    const digest = digestCatalogEntries(entries, event.data.source.incomplete === true)
-    published = true
-    if (visible.has(event.seq)) return { visibleDigest: digest, published }
+    return { visibleDigest: digestCatalogEntries(entries, event.data.source.incomplete === true), published: true }
   }
-  return { published }
+  return { published: catalogPublishedHandle.stateOf(agent.session) }
 }
 
 function catalogMessage(

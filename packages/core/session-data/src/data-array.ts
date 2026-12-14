@@ -41,6 +41,10 @@ export class ReadonlyArraySessionData implements ReadonlySessionData {
   private readonly _windowResume: SessionResumeState | undefined
   private readonly _windowCheckpointRows: SessionStoredStateRows | undefined
   private readonly materializeListeners = new Set<(prefix: readonly SessionEvent[]) => void>()
+  private readonly trimListeners = new Set<(
+    newBase: SessionLogOffset,
+    pinnedEvents: readonly SessionEvent<'system/message'>[] | undefined,
+  ) => void>()
   private view: ReadonlySessionData | undefined
 
   /**
@@ -93,6 +97,34 @@ export class ReadonlyArraySessionData implements ReadonlySessionData {
   onMaterializePrefix(listener: (prefix: readonly SessionEvent[]) => void): () => void {
     this.materializeListeners.add(listener)
     return () => { this.materializeListeners.delete(listener) }
+  }
+
+  onTrimResidentPrefix(
+    listener: (newBase: SessionLogOffset, pinnedEvents: readonly SessionEvent<'system/message'>[] | undefined) => void,
+  ): () => void {
+    this.trimListeners.add(listener)
+    return () => { this.trimListeners.delete(listener) }
+  }
+
+  /**
+   * Trim events below `newBase` out of memory and attach a lazy prefix reader
+   * for lossless fallback. Subclasses verify durability before calling this.
+   */
+  protected trimResidentPrefixWith(
+    newBase: SessionLogOffset,
+    pinnedEvents: readonly SessionEvent<'system/message'>[] | undefined,
+    loadPrefix: () => SessionPrefix,
+  ): boolean {
+    if (newBase <= this.base || newBase > this.seq) return false
+    this.events.splice(0, newBase - this.base)
+    this.base = newBase
+    this.loadPrefix = loadPrefix
+    this.pinnedEvents = pinnedEvents === undefined || pinnedEvents.length === 0
+      ? undefined
+      : new Map(pinnedEvents.map(event => [event.seq, event]))
+    this.eventsSnapshot = undefined
+    for (const listener of this.trimListeners) listener(newBase, pinnedEvents)
+    return true
   }
 
   /**
@@ -254,6 +286,12 @@ class ReadonlySessionDataView implements ReadonlySessionData {
 
   onMaterializePrefix(listener: (prefix: readonly SessionEvent[]) => void): () => void {
     return this.source.onMaterializePrefix(listener)
+  }
+
+  onTrimResidentPrefix(
+    listener: (newBase: SessionLogOffset, pinnedEvents: readonly SessionEvent<'system/message'>[] | undefined) => void,
+  ): () => void {
+    return this.source.onTrimResidentPrefix(listener)
   }
 
   readEvents(fromSeq?: SessionLogOffset, toSeqExclusive?: SessionLogOffset): Promise<readonly SessionEvent[]> {

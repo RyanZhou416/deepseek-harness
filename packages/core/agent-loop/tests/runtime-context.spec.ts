@@ -197,4 +197,20 @@ describe('RuntimeContextProjection', () => {
     expect(session.surface.nodes).toEqual([retained.seq, summary.seq])
     expect(projection.project(sections('retained'))).toBeUndefined()
   })
+
+  it('uses the checkpointed hadSnapshot flag without scanning below surface nodes', async () => {
+    const { ctx, session } = await harness()
+    session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } }), {
+      surfaceOp: 'append',
+    })
+    const eventAt = vi.spyOn(session, 'eventAt')
+    const seen = new RuntimeContextProjection(ctx, session, true)
+    expect(seen.project(sections('next'))?.content).toEqual([{ type: 'text', text: UPDATED }])
+    const unseen = new RuntimeContextProjection(ctx, session, false)
+    expect(unseen.project([])).toBeUndefined()
+    expect(unseen.project(sections('retained'))?.content).toEqual([{ type: 'text', text: INITIAL }])
+    // Only the single visible surface node was inspected per construction.
+    expect(eventAt).toHaveBeenCalledTimes(2)
+    eventAt.mockRestore()
+  })
 })

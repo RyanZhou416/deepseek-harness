@@ -76,6 +76,16 @@ export interface Session {
   readonly firstResidentSeq: SessionLogOffset
 
   /**
+   * Release leading resident events below `newBase` once durably stored on disk,
+   * keeping a lazy prefix loader and optional pinned system events so later reads
+   * below `newBase` remain lossless.
+   * @param newBase - new first resident sequence (`firstResidentSeq < newBase <= seq`).
+   * @param pinnedEvents - pre-window system messages that remain on the active surface.
+   * @returns `true` when the resident prefix was trimmed; `false` when ineligible.
+   */
+  trimResidentPrefix?(newBase: SessionLogOffset, pinnedEvents?: readonly SessionEvent<'system/message'>[]): boolean
+
+  /**
    * Snapshot the incremental fold state needed to resume this Session from a
    * trailing window of its log on a later process.
    * @returns a detached, JSON-serializable resume state through `seq - 1`.

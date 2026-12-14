@@ -84,6 +84,12 @@ export const DEFAULT_COMPACTION_BATCH_SIZE = 16
 /** Default delay before the background retention pass starts, so startup traffic lands first. */
 export const DEFAULT_COMPACTION_START_DELAY_MS = 10_000
 
+/** Default minimum resident events before a post-checkpoint live trim reclaims pre-compaction history. */
+export const DEFAULT_LIVE_TRIM_MIN_RESIDENT_EVENTS = 4096
+
+/** Default minimum reclaimable prefix events required to justify splicing a live Session log. */
+export const DEFAULT_LIVE_TRIM_MIN_RECLAIM_EVENTS = 1024
+
 /**
  * Rows a record outside the retention budget keeps on the medium. They are the
  * listing hints the Session list names and orders a row by; every other row is
@@ -211,6 +217,17 @@ export interface Config {
    * to {@link DEFAULT_AUDIT_CHUNK_SIZE}.
    */
   auditChunkSize?: number
+  /**
+   * Minimum resident events (`seq - firstResidentSeq`) before a durable
+   * checkpoint trims pre-compaction prefix events out of memory in place;
+   * `0` disables live trimming. Defaults to {@link DEFAULT_LIVE_TRIM_MIN_RESIDENT_EVENTS}.
+   */
+  liveTrimMinResidentEvents?: number
+  /**
+   * Minimum prefix events (`floor - firstResidentSeq`) that must be reclaimable
+   * before a live trim runs. Defaults to {@link DEFAULT_LIVE_TRIM_MIN_RECLAIM_EVENTS}.
+   */
+  liveTrimMinReclaimEvents?: number
 }
 
 export const Config: z<Config> = z.object({
@@ -220,6 +237,8 @@ export const Config: z<Config> = z.object({
   compactionBatchSize: z.natural().min(1).default(DEFAULT_COMPACTION_BATCH_SIZE),
   compactionStartDelayMs: z.natural().default(DEFAULT_COMPACTION_START_DELAY_MS),
   auditChunkSize: z.natural().min(1).default(DEFAULT_AUDIT_CHUNK_SIZE),
+  liveTrimMinResidentEvents: z.natural().default(DEFAULT_LIVE_TRIM_MIN_RESIDENT_EVENTS),
+  liveTrimMinReclaimEvents: z.natural().min(1).default(DEFAULT_LIVE_TRIM_MIN_RECLAIM_EVENTS),
 })
 
 /** Options of {@link SessionProjectionCache.checkpointRowsForHeader}. */
@@ -775,6 +794,30 @@ export class SessionProjectionCache extends Service {
       rows,
       { kind: 'owned', reuse },
     )
+    this.maybeTrimLiveResidentPrefix(session, seqAtCut, resumeAtCut, rows[RESUME_ROW] !== undefined)
+  }
+
+  /**
+   * Reclaim dead pre-compaction events from a long-running live Session once
+   * its flush and audited checkpoint have both landed durably.
+   */
+  private maybeTrimLiveResidentPrefix(
+    session: Session,
+    seqAtCut: SessionLogOffset,
+    resumeAtCut: SessionResumeState | undefined,
+    resumeAudited: boolean,
+  ): void {
+    /* v8 ignore next -- Config resolves liveTrimMinResidentEvents to its default before construction */
+    const minResident = this.config.liveTrimMinResidentEvents ?? DEFAULT_LIVE_TRIM_MIN_RESIDENT_EVENTS
+    /* v8 ignore next -- Config resolves liveTrimMinReclaimEvents to its default before construction */
+    const minReclaim = this.config.liveTrimMinReclaimEvents ?? DEFAULT_LIVE_TRIM_MIN_RECLAIM_EVENTS
+    if (minResident === 0 || !resumeAudited || resumeAtCut === undefined) return
+    if (this.ctx.sessions.get(session.id) !== session) return
+    const residentCount = Number(seqAtCut) - Number(session.firstResidentSeq)
+    if (residentCount < minResident) return
+    const floor = resumeWindowFloor(resumeAtCut)
+    if (Number(floor) - Number(session.firstResidentSeq) < minReclaim) return
+    session.trimResidentPrefix?.(floor, resumeAtCut.pinnedEvents)
   }
 
   /**

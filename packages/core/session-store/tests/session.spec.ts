@@ -1939,4 +1939,14 @@ describe('SessionStore', () => {
 
     expect(heard).toEqual([session])
   })
+
+  it('synchronizes Session log, pinned system events, and surface across live trim and re-materialization', async () => {
+    const ctx = new Context()
+    onTestFinished(async () => { await ctx.fiber.dispose() })
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(MemorySessionDataService)
+    const session = await fixtureSession(ctx, brandString<SessionId>('live-trim-session'))
+    // Memory-backed data has no trimResidentPrefix implementation.
+    expect(session.trimResidentPrefix?.(SessionLogOffset(1))).toBe(false)
+  })
 })

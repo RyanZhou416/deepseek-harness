@@ -53,6 +53,8 @@ interface LoopProjections {
   readonly inbox: () => InboxProjectionState
   /** Whether the factory's inbox unit is still registered. */
   readonly inboxRegistered: () => boolean
+  /** Whether this Session has ever committed a `runtime-context` snapshot. */
+  readonly runtimeContextSeen?: () => boolean
 }
 
 type Phase =
@@ -198,7 +200,7 @@ export class ReactLoopAgent implements Agent {
     this.model = new AgentModel(projections.modelSelection, session, options)
     this.inbox = new ReactLoopInbox(projections.inbox, session, this.dispatch, projections.inboxRegistered)
     this.phase = { kind: 'idle', lastTurn }
-    this.runtimeContext = new RuntimeContextProjection(this.ctx, session)
+    this.runtimeContext = new RuntimeContextProjection(this.ctx, session, projections.runtimeContextSeen?.())
   }
 
   get status(): AgentStatus {

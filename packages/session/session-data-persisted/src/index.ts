@@ -153,6 +153,10 @@ export class PersistedSessionDataService extends SessionDataService {
       if (!plan.resume.surface.projectionTypes.every(type => registeredProjections.has(type))) {
         return undefined
       }
+      // Interrupted-turn recovery derives closers from the last turn inside the window.
+      if (!accepted.some(event => event.type === 'turn/start')) {
+        return undefined
+      }
       const closers = interruptedTurnClosers(accepted)
       const combined = closers.length === 0 ? accepted : [...accepted, ...closers]
       const last = combined.at(-1)

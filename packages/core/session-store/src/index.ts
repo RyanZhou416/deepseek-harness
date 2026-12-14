@@ -247,6 +247,19 @@ export class Session implements SessionInterface {
   }
 
   /**
+   * Trim resident events below `newBase` once durably stored by the backing data.
+   * @param newBase - new first resident sequence (`firstResidentSeq < newBase <= seq`).
+   * @param pinnedEvents - pre-window system messages that remain on the active surface.
+   * @returns `true` when the resident prefix was trimmed; `false` when ineligible.
+   */
+  trimResidentPrefix(
+    newBase: SessionLogOffset,
+    pinnedEvents?: readonly SessionEvent<'system/message'>[],
+  ): boolean {
+    return this.data.trimResidentPrefix?.(newBase, pinnedEvents) ?? false
+  }
+
+  /**
    * Compute the lowest sequence a window restore must read to cover `resume`.
    * @param resume - persisted resume snapshot of the session.
    * @returns inclusive starting offset required for a trailing-window read.
@@ -293,18 +306,26 @@ export class Session implements SessionInterface {
       if (split < resident.length) {
         replaySurfaceEvents(resident.slice(split), this.log, this.surfaceManager)
       }
-      data.onMaterializePrefix?.((prefix) => {
-        this.log.splice(0, 0, ...prefix)
-        this.base = SessionLogOffset(0)
-        this.pinnedEvents = undefined
-        this.surfaceManager.rebase(SessionLogOffset(0))
-      })
     } else {
       this.base = SessionLogOffset(0)
       this.surfaceManager = new SurfaceManager(this.log, SessionLogOffset(0), projections)
       // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
       replaySurfaceEvents(data.snapshotEvents(), this.log, this.surfaceManager)
     }
+    data.onMaterializePrefix?.((prefix) => {
+      this.log.splice(0, 0, ...prefix)
+      this.base = SessionLogOffset(0)
+      this.pinnedEvents = undefined
+      this.surfaceManager.rebase(SessionLogOffset(0))
+    })
+    data.onTrimResidentPrefix?.((newBase, pinned) => {
+      this.log.splice(0, newBase - this.base)
+      this.base = newBase
+      this.pinnedEvents = pinned === undefined || pinned.length === 0
+        ? undefined
+        : new Map(pinned.map(event => [event.seq, event]))
+      this.surfaceManager.rebase(newBase, this.pinnedEvents)
+    })
     this.firstLiveSeq = this.seq
     this.header = data.header
     const inheritedEventCount = data.inheritedEventCount

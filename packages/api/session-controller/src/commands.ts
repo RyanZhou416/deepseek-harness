@@ -478,7 +478,15 @@ export class SessionCommandController {
       }
     }
     if (receipts.offset !== session.seq) {
-      for (let seq = Number(receipts.offset); seq < session.seq; seq++) {
+      let startSeq = Number(receipts.offset)
+      if (startSeq < Number(session.firstResidentSeq)) {
+        for (const message of [...agent.inbox.nextTurn, ...agent.inbox.nextStep]) {
+          const source = message.source
+          if ((source.kind === 'user' || source.kind === 'retry') && 'rpcId' in source) receipts.requests.add(source.rpcId)
+        }
+        startSeq = Number(session.firstResidentSeq)
+      }
+      for (let seq = startSeq; seq < session.seq; seq++) {
         // oxlint-disable-next-line typescript/no-deprecated -- Existing prompt retry history read without O(N) array copy.
         const event = session.eventAt(SessionSeq(seq))
         if (event === undefined || (event.type !== 'agent/inbox/spliced' && event.type !== 'user/message')) continue
