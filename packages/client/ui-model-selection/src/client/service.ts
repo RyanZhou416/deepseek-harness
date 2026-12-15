@@ -91,6 +91,13 @@ export class ModelDirectoryResolver extends Service {
       this.catalog,
       binding.session.projections.faceOf('modelSelection'),
       () => binding.session.getSnapshot().blank,
+      {
+        availability: {
+          getSnapshot: () => binding.session.getSnapshot().projectionAvailability,
+          subscribe: listener => binding.session.subscribe(listener),
+        },
+        requestExactProjections: () => { binding.session.requestExactProjections() },
+      },
       (name, attributes) => this.ctx.get('productAnalytics')?.track(name, attributes),
     )
     live.directories.set(binding, directory)

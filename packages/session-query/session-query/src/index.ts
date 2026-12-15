@@ -269,7 +269,11 @@ export abstract class SessionQueryEngine extends Service {
       )
     }
     if (!withBaseline) return { window }
-    const checkpoint = this.ctx.get('sessionProjectionCache')?.cachedSnapshot(window.header)
+    const cache = this.ctx.get('sessionProjectionCache')
+    const checkpoint = cache?.cachedSnapshotAsync === undefined
+      ? cache?.cachedSnapshot(window.header)
+      : await cache.cachedSnapshotAsync(window.header)
+    request.signal?.throwIfAborted()
     const projections = checkpoint !== undefined && this._baselineComplete(checkpoint, window.cursor)
       ? checkpoint
       : undefined

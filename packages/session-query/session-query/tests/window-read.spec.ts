@@ -284,4 +284,24 @@ describe('SessionQueryEngine.readWindow projection checkpoint baseline', () => {
     })
     expect(cachedSnapshot).not.toHaveBeenCalled()
   })
+
+  it('prefers cachedSnapshotAsync over synchronous cachedSnapshot when available', async () => {
+    const ctx = await queryContext(['title'])
+    const expected = storedWindow(header())
+    ctx.provide('sessionPersistence', { readWindow: () => Promise.resolve(expected) } as never)
+    const baseline: ProjectionSnapshot = {
+      asOfSeq: SessionSeq(1),
+      values: { title: 'async-baseline' },
+      meta: {},
+    }
+    const cachedSnapshot = vi.fn()
+    const cachedSnapshotAsync = vi.fn().mockResolvedValue(baseline)
+    ctx.provide('sessionProjectionCache', { cachedSnapshot, cachedSnapshotAsync } as never)
+
+    const result = await ctx.sessionQuery.readWindow(SESSION)
+
+    expect(result).toEqual({ window: expected, projections: baseline })
+    expect(cachedSnapshotAsync).toHaveBeenCalledExactlyOnceWith(expected.header)
+    expect(cachedSnapshot).not.toHaveBeenCalled()
+  })
 })

@@ -501,23 +501,40 @@ describe('the sliced cold fold (issue #145)', () => {
   })
 
   test('invalid read headers and empty snapshots complete without a materialized cache write', async () => {
-    for (const options of [{ readHeader: { id: '' } }, {}]) {
+    for (const options of [{ readHeader: { id: '' } }, { noPrepare: true }]) {
       const ctx = new Context()
       const rig = armSliced(ctx, new Map([['small', []]]), { stat: true, ...options })
       const ownCache = ownCacheStub()
       const handle = watchActivityBackfill(ctx, undefined, undefined, { ownCache, config: {} })
       await trigger(rig.route)
-      await until(() => (rig.coldSnapshots.length === 1 ? true : undefined), 'the cold read completed')
+      await until(() => (
+        (options.noPrepare === true ? rig.coldSnapshots.length : rig.restoreCalls.length) === 1 ? true : undefined
+      ), 'the cold read completed')
       await new Promise(resolve => setTimeout(resolve, 10))
       handle()
       assert.deepEqual(ownCache.saved, [])
     }
   })
 
-  test('a single-shot cold fold lands the same materialized session in the plugin cache', async () => {
+  test('a small session with ownCache folds via sliceFaces without calling coldSnapshot write-back', async () => {
+    const ctx = new Context()
+    const events = fakeEvents(2)
+    const rig = armSliced(ctx, new Map([['small', events]]), { stat: true })
+    const ownCache = ownCacheStub()
+    const handle = watchActivityBackfill(ctx, undefined, undefined, { ownCache, config: {} })
+    await trigger(rig.route)
+    await until(() => (ownCache.saved.length === 1 ? true : undefined), 'the in-memory fold completed')
+    handle()
+    assert.equal(rig.restoreCalls.length, 1)
+    assert.deepEqual(rig.coldSnapshots, [], 'small sessions with ownCache must not write back to session_projcache via coldSnapshot')
+    assert.deepEqual([...rig.writes.keys()], [])
+  })
+
+  test('a single-shot cold fold without sliceFaces falls back to coldSnapshot and lands in the plugin cache', async () => {
     const ctx = new Context()
     const rig = armSliced(ctx, new Map([['small', []]]), {
       stat: true,
+      noPrepare: true,
       coldValues: {
         contextTimeline: {
           ok: true,
@@ -545,6 +562,50 @@ describe('the sliced cold fold (issue #145)', () => {
     assert.equal(materialization?.asOfSeq, 0)
     assert.equal(materialization?.values.title, 'Named session')
     assert.deepEqual([...rig.writes.keys()], [])
+  })
+
+  test('a single-shot cold fold without sliceFaces stops as stale when the source changes mid-read', async () => {
+    const ctx = new Context()
+    const rig = armSliced(ctx, new Map([['small', []]]), { stat: true, noPrepare: true })
+    const ownCache = ownCacheStub()
+    let calls = 0
+    ownCache.capture = async (ids) => {
+      calls++
+      return new Map(ids.map(id => [id, { path: `/repo/${id}.jsonl`, sizeBytes: 10, mtimeMs: calls }]))
+    }
+    const handle = watchActivityBackfill(ctx, undefined, undefined, { ownCache, config: {} })
+    await trigger(rig.route)
+    await until(() => (calls >= 2 ? true : undefined), 'source staleness check ran')
+    await new Promise(resolve => setTimeout(resolve, 20))
+    handle()
+    assert.deepEqual(rig.coldSnapshots, [], 'stale source aborts before coldSnapshot')
+    assert.deepEqual(ownCache.saved, [])
+  })
+
+  test('skips oversized cold logs exceeding coldFoldMaxLogBytes without opening them', async () => {
+    const ctx = new Context()
+    const opened: string[] = []
+    const events = new Map([['huge', fakeEvents(10)]])
+    const rig = armSliced(ctx, events, { stat: true })
+    const persistence = ctx.get('sessionPersistence') as { open: (id: string, access: string, opts?: unknown) => Promise<unknown> }
+    const origOpen = persistence.open.bind(persistence)
+    persistence.open = (id: string, access: string, opts?: unknown) => {
+      opened.push(id)
+      return origOpen(id, access, opts)
+    }
+    const ownCache = ownCacheStub()
+    ownCache.capture = async (ids) => new Map(ids.map(id => [id, { path: `/logs/${id}.jsonl`, sizeBytes: 128 * 1024 * 1024, mtimeMs: 1 }]))
+    const handle = watchActivityBackfill(ctx, undefined, undefined, {
+      ownCache,
+      config: { coldFoldMaxLogBytes: 64 * 1024 * 1024 },
+    })
+    await trigger(rig.route)
+    await until(() => (handle.coverage().complete ? true : undefined), 'oversized pass completes cleanly')
+    handle()
+    assert.deepEqual(opened, [], 'oversized log must never be opened or decoded by backfill')
+    assert.deepEqual(ownCache.saved, [])
+    assert.equal(handle.coverage().covered, 1)
+    assert.equal(handle.coverage().failed, 0)
   })
 
   test('a session over the worker threshold folds off-thread and lands only in the plugin cache', async () => {

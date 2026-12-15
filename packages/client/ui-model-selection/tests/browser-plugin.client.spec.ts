@@ -10,7 +10,7 @@
  */
 import { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it, vi } from 'vitest'
-import { createScope } from '@deepseek-ai/dsh-api-session-controller/client'
+import { createScope, type SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
 import { ProjectionValueStore } from '@deepseek-ai/dsh-api-session-controller/src/client/sessions/projection-store.ts'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { SessionSeq } from '@deepseek-ai/dsh-session/types'
@@ -168,7 +168,9 @@ async function bench(locale: 'zh' | 'en' = 'zh') {
     sessionId: SessionId
     session: {
       sessionId: SessionId
-      getSnapshot: () => { blank: boolean }
+      getSnapshot: () => { blank: boolean; projectionAvailability: SessionSnapshot['projectionAvailability'] }
+      subscribe: (listener: () => void) => () => void
+      requestExactProjections: () => void
       projections: {
         faceOf: ProjectionValueStore['faceOf']
       }
@@ -176,6 +178,7 @@ async function bench(locale: 'zh' | 'en' = 'zh') {
     ctx: Context
   }>()
   const addressed = new Map<SessionId, SubagentAddress>()
+  const exactProjectionRequests: SessionId[] = []
   ctx.provide('sessions', {
     scope: (id: SessionId) => scopes.get(id),
     binding: (id: SessionId) => bindings.get(id),
@@ -187,28 +190,55 @@ async function bench(locale: 'zh' | 'en' = 'zh') {
   const fiber = ctx.plugin({ inject: [...inject], apply })
   await fiber.await()
   await ctx.plugin(function probe() {}).await()
-  const mint = (key: string, blank = false) => {
+  const mint = (
+    key: string,
+    blank = false,
+    options?: {
+      seedProjection?: boolean
+      availability?: SessionSnapshot['projectionAvailability']
+    },
+  ) => {
     const id = sid(key)
     const handle = createScope(ctx, id)
     scopes.set(id, handle.ctx)
     const projection = new ProjectionValueStore()
-    projection.apply('modelSelection', { lastUsed: null, next: null }, SessionSeq(0))
+    let availability: SessionSnapshot['projectionAvailability'] = options?.availability ?? { state: 'exact', asOfSeq: SessionSeq(0) }
+    const sessionListeners = new Set<() => void>()
+    if (options?.seedProjection !== false) {
+      projection.apply('modelSelection', { lastUsed: null, next: null }, SessionSeq(0))
+    }
     projections.set(id, projection)
     const binding = {
       sessionId: id,
-      session: { sessionId: id, getSnapshot: () => ({ blank }), projections: {
-        faceOf: (key: string) => projection.faceOf(key),
-      } },
+      session: {
+        sessionId: id,
+        getSnapshot: () => ({ blank, projectionAvailability: availability }),
+        subscribe: (listener: () => void) => {
+          sessionListeners.add(listener)
+          return () => { sessionListeners.delete(listener) }
+        },
+        requestExactProjections: () => { exactProjectionRequests.push(id) },
+        projections: {
+          faceOf: (key: string) => projection.faceOf(key),
+        },
+      },
       ctx: handle.ctx,
     }
     bindings.set(id, binding)
     handle.ctx.effect(() => () => {
       if (bindings.get(id) === binding) bindings.delete(id)
     })
-    return { ...handle, projection }
+    return {
+      ...handle,
+      projection,
+      setAvailability: (next: SessionSnapshot['projectionAvailability']) => {
+        availability = next
+        for (const listener of sessionListeners) listener()
+      },
+    }
   }
   return {
-    ctx, fiber, mint, calls, remote, track,
+    ctx, fiber, mint, calls, remote, track, exactProjectionRequests,
     contribution: () => contribution!,
     popup: (): PopupSelectSpec => {
       const ui = contribution!.ui
@@ -469,6 +499,69 @@ describe('ui-model-selection dual entry', () => {
         status: 'ready',
       })
     })
+  })
+
+  it('resolves a newly opened session from the retained catalog while a refresh is in flight', async () => {
+    const b = await bench()
+    try {
+      b.mint('s1')
+      b.seat().inject!(sid('s1'))
+      await b.ctx.modelDirectories.directoryFor(sid('s1')).load()
+      b.remote.emit('settings/document-updated', ['llm-deepseek', 1])
+      b.mint('s2')
+      b.setProjected(sid('s2'), {
+        lastUsed: { provider: 'deepseek-official', model: 'deepseek-v4-pro' },
+        next: { provider: 'deepseek-official', model: 'deepseek-v4-pro' },
+      })
+      const face2 = b.seat().inject!(sid('s2'))
+      expect(face2.directory.getSnapshot()).toMatchObject({
+        current: { provider: 'deepseek-official', model: 'deepseek-v4-pro' },
+        groups: GROUPS,
+        routable: null,
+        status: 'loading',
+      })
+      await vi.waitFor(() => {
+        expect(face2.directory.getSnapshot().status).toBe('ready')
+      })
+    } finally {
+      await b.ctx.fiber.dispose()
+    }
+  })
+
+  it('leaves loading when projections are opening-absent and requests exact projections on load()', async () => {
+    const b = await bench()
+    try {
+      const opened = b.mint('cold', false, {
+        seedProjection: false,
+        availability: { state: 'unavailable', reason: 'opening-absent' },
+      })
+      const face = b.seat().inject!(sid('cold'))
+      await vi.waitFor(() => {
+        expect(face.directory.getSnapshot()).toMatchObject({
+          current: null,
+          groups: GROUPS,
+          routable: null,
+          status: 'ready',
+        })
+      })
+      expect(b.exactProjectionRequests).toEqual([])
+      await b.ctx.modelDirectories.directoryFor(sid('cold')).load()
+      expect(b.exactProjectionRequests).toEqual([sid('cold')])
+      opened.setAvailability({ state: 'loading', reason: 'opening-absent' })
+      expect(face.directory.getSnapshot().status).toBe('loading')
+      b.setProjected(sid('cold'), {
+        lastUsed: { provider: 'deepseek-official', model: 'deepseek-v4-pro' },
+        next: { provider: 'deepseek-official', model: 'deepseek-v4-pro' },
+      })
+      opened.setAvailability({ state: 'exact', asOfSeq: SessionSeq(1) })
+      expect(face.directory.getSnapshot()).toMatchObject({
+        current: { provider: 'deepseek-official', model: 'deepseek-v4-pro' },
+        routable: true,
+        status: 'ready',
+      })
+    } finally {
+      await b.ctx.fiber.dispose()
+    }
   })
 
   it('retains the last catalog on refresh failure and recovers on retry', async () => {

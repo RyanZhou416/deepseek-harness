@@ -34,7 +34,9 @@
 # `session.projections` reads; the control stream omits them like the list. Keys the
 # list reads stay in the hints and are not excluded: `title`,
 # `sessionListMetadata`, `agentPreset`, `subagent`, `subagentCatalog`,
-# `subagentTiming`, and `tokenUsage` (subagent header rows of unopened children).
+# `subagentTiming`, `tokenUsage` (subagent header rows of unopened children), and
+# `modelSelection` (~100 bytes; keeping it in list and control hints avoids stalling
+# the composer model trigger on window-first opens whose checkpoint is incomplete).
 # `contextPressure` and `contextBreakdown` need no entry here: upstream marks
 # both summary-excluded at registration, so a Session summary never carries them
 # and no list config can add them back. The dsh-context agent graph reads them
@@ -57,8 +59,13 @@
 # default 256, every measured opening of a Session over 2 MiB (2.8 to 731 MB
 # logs, whose Turns run hundreds of tool calls) found no Turn boundary and read
 # the same tail again at 1,024: SimCore spent 692 ms + 540 ms in the two reads.
+#
+# `idleSessionRetentionMs` restates the profile's 10-minute idle retention so
+# this overlay does not silently drop it back to the 60-second default and
+# repeatedly evict/cold-resume active large Sessions between user turns.
 - id: session-controller
   config:
+    idleSessionRetentionMs: 600000
     historyPageMaxBytes: 2097152
     historyWindowFirstEvents: 1024
     listProjectionExcludeKeys:
@@ -70,7 +77,6 @@
       - plan
       - goal
       - permissions
-      - modelSelection
       - imageLimits
 
 # Compress every Remote stream frame. `permessage-deflate` keeps its window

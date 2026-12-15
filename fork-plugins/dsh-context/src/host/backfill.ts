@@ -3,7 +3,7 @@ import { performance } from 'node:perf_hooks'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import type { BackfillCoverage, BackfillSessionIssue } from '../shared/types'
-import type { Config } from './config'
+import { resolveColdFoldMaxLogBytes, type Config } from './config'
 import { type ColdReadGate, makeColdReadGate } from './coldRead'
 import { makeFoldJournal } from './foldJournal'
 import { createFoldPool, type FoldPool } from './foldWorker'
@@ -578,6 +578,11 @@ export function watchActivityBackfill(
               const host = { stat: (persistence as unknown as PersistenceLike).stat?.bind(persistence) }
               const captured = resources === null ? null : await resources.cache.capture([header.id], host)
               const identity = captured?.get(header.id) ?? null
+              const maxLogBytes = workerConfig === undefined ? 0 : resolveColdFoldMaxLogBytes(workerConfig)
+              if (maxLogBytes > 0 && identity !== null && identity.sizeBytes > maxLogBytes) {
+                ctx.logger.debug(`dsh-context: projection backfill skipped oversized session "${header.id}" (${identity.sizeBytes} bytes > ${maxLogBytes} bytes)`)
+                return 'oversized' as const
+              }
               const log = await readColdLog(persistence as unknown as PersistenceLike, header.id, abort.signal)
               const writeBack = async (write?: () => Promise<unknown>): Promise<void> => {
                 if (write === undefined) return
@@ -642,7 +647,7 @@ export function watchActivityBackfill(
                   }
                 }
               }
-              if (sliceFaces !== null && log.events.length > SLICE_EVENTS) {
+              if (sliceFaces !== null && (log.events.length > SLICE_EVENTS || resources !== null)) {
                 const budgetMs = pacing.sliceBudgetMs ?? BLOCK_BUDGET_MS
                 const sliced = await coldSnapshotSliced(
                   sliceFaces, sessions, log, abort.signal, rest, pacing.now, budgetMs, resources === null,

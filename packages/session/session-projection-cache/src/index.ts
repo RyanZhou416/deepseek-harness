@@ -92,12 +92,12 @@ export const DEFAULT_LIVE_TRIM_MIN_RECLAIM_EVENTS = 1024
 
 /**
  * Rows a record outside the retention budget keeps on the medium. They are the
- * listing hints the Session list names and orders a row by; every other row is
- * fold state that only an opened Session reads. The metadata key is contributed
- * by the API layer, so it is matched by its stored name rather than through this
- * package's projection-map declaration.
+ * compact listing hints the Session list and opening composer read without
+ * folding the full log; every other row is fold state that only an opened
+ * Session reads. Keys contributed by other packages are matched by their stored
+ * names rather than through this package's projection-map declaration.
  */
-const LIST_HINT_KEYS = ['title', 'sessionListMetadata'] as const
+const LIST_HINT_KEYS = ['title', 'sessionListMetadata', 'modelSelection'] as const
 /**
  * Subagent catalog rows small enough (typically empty leaf children, ~55 bytes)
  * to keep alongside listing hints after retention compaction so subagent tree

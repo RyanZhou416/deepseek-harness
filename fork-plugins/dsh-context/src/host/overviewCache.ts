@@ -19,6 +19,7 @@ const DEFAULT_DEBOUNCE_MS = 2_000
 const DEFAULT_STAT_CONCURRENCY = 16
 const DEFAULT_CAPTURE_CONCURRENCY = 4
 const DEFAULT_SHARD_CONCURRENCY = 4
+const DEFAULT_SHARD_READ_CONCURRENCY = 2
 const DEFAULT_MAX_PENDING_RECORDS = 256
 const DEFAULT_MAX_PENDING_BYTES = 8 * 1024 * 1024
 const DEFAULT_CAPACITY_WAIT_MS = 5_000
@@ -118,10 +119,6 @@ export interface OverviewCacheProbe {
   warm: Set<string>
   identities: Map<string, DurableIdentity | null>
   rebuild: Set<string>
-}
-
-interface ValidatedRecords extends OverviewCacheProbe {
-  records: Map<string, CanonicalRecord>
 }
 
 export interface OverviewCacheRefresh {
@@ -419,97 +416,110 @@ export function createOverviewCache(options: OverviewCacheOptions = {}): Overvie
     }
   }
 
-  const applyOverlay = (records: Map<string, CanonicalRecord>, batch: Batch | null, ids: ReadonlySet<string>): void => {
+  interface ProbeEntry {
+    identity: DurableIdentity | null
+    versions?: OverviewFoldVersions
+  }
+
+  const applyOverlay = <T>(
+    entries: Map<string, T>,
+    batch: Batch | null,
+    ids: ReadonlySet<string>,
+    project: (record: CanonicalRecord) => T,
+  ): void => {
     if (batch === null) return
     if (batch.retain !== null) {
-      for (const id of records.keys()) {
-        if (!batch.retain.has(id)) records.delete(id)
+      for (const id of entries.keys()) {
+        if (!batch.retain.has(id)) entries.delete(id)
       }
     }
     for (const descriptor of batch.records.values()) {
       if (!ids.has(descriptor.id) || prunedBy(batch, descriptor)) continue
       const record = JSON.parse(descriptor.json) as CanonicalRecord
-      records.set(descriptor.id, record)
+      entries.set(descriptor.id, project(record))
     }
   }
 
-  const readRecords = async (ids: ReadonlySet<string>): Promise<Map<string, CanonicalRecord>> => {
+  const readSharded = async <T>(
+    ids: ReadonlySet<string>,
+    project: (record: CanonicalRecord) => T,
+  ): Promise<Map<string, T>> => {
+    const readConcurrency = Math.min(statConcurrency, DEFAULT_SHARD_READ_CONCURRENCY)
     for (;;) {
       const epoch = batchEpoch
       const activeOverlay = active
       const pendingOverlay = pending
-      const records = new Map<string, CanonicalRecord>()
+      const entries = new Map<string, T>()
       const shards = new Set<number>()
       for (const id of ids) shards.add(shardOf(id))
-      await inBatches([...shards], statConcurrency, async (shard) => {
+      await inBatches([...shards], readConcurrency, async (shard) => {
         const stored = await readShard(shard)
         for (const [id, record] of stored) {
-          if (ids.has(id)) records.set(id, record)
+          if (ids.has(id)) entries.set(id, project(record))
         }
       })
       if (epoch !== batchEpoch) continue
-      applyOverlay(records, activeOverlay, ids)
-      applyOverlay(records, pendingOverlay, ids)
-      return records
+      applyOverlay(entries, activeOverlay, ids, project)
+      applyOverlay(entries, pendingOverlay, ids, project)
+      return entries
     }
   }
 
-  const validate = async (
-    ids: ReadonlySet<string>,
+  const validateEntries = async <T extends ProbeEntry>(
+    entries: ReadonlyMap<string, T>,
     known?: ReadonlyMap<string, DurableIdentity | null>,
-  ): Promise<ValidatedRecords> => {
-    const records = await readRecords(ids)
+  ): Promise<OverviewCacheProbe> => {
     const warm = new Set<string>()
     const identities = new Map<string, DurableIdentity | null>()
     const rebuild = new Set<string>()
-    await inBatches([...records.values()], statConcurrency, async (record) => {
-      const id = record.materialization.facts.id
-      const complete = sameVersions(record.versions, versions)
+    await inBatches([...entries.entries()], statConcurrency, async ([id, entry]) => {
+      const complete = sameVersions(entry.versions, versions)
       if (known !== undefined) {
         const expected = known.get(id) ?? null
         identities.set(id, expected)
-        if (complete && record.identity !== null && sameIdentity(record.identity, expected)) warm.add(id)
+        if (complete && entry.identity !== null && sameIdentity(entry.identity, expected)) warm.add(id)
         else rebuild.add(id)
         return
       }
-      if (record.identity === null) {
+      if (entry.identity === null) {
         identities.set(id, null)
         rebuild.add(id)
         return
       }
       try {
-        const info = await fs.stat(record.identity.path)
-        if (info.size === record.identity.sizeBytes && info.mtimeMs === record.identity.mtimeMs) {
-          identities.set(id, record.identity)
+        const info = await fs.stat(entry.identity.path)
+        if (info.size === entry.identity.sizeBytes && info.mtimeMs === entry.identity.mtimeMs) {
+          identities.set(id, entry.identity)
           if (complete) warm.add(id)
           else rebuild.add(id)
           return
         }
-        identities.set(id, { path: record.identity.path, sizeBytes: info.size, mtimeMs: info.mtimeMs })
+        identities.set(id, { path: entry.identity.path, sizeBytes: info.size, mtimeMs: info.mtimeMs })
         rebuild.add(id)
       } catch {
         identities.set(id, null)
         rebuild.add(id)
       }
     })
-    return { records, warm, identities, rebuild }
+    return { warm, identities, rebuild }
   }
 
   const load = async (
     currentIds: ReadonlySet<string>,
     known?: ReadonlyMap<string, DurableIdentity | null>,
   ): Promise<OverviewCacheLoad> => {
-    const validated = await validate(currentIds, known)
+    const records = await readSharded(currentIds, record => record)
+    const validated = await validateEntries(records, known)
     const sessions = new Map<string, HostSession>()
-    for (const [id, record] of validated.records) {
+    for (const [id, record] of records) {
       if (validated.warm.has(id)) sessions.set(id, hostSessionFromMaterialization(record.materialization))
     }
     return { sessions, identities: validated.identities, rebuild: validated.rebuild }
   }
 
   const probe = async (currentIds: ReadonlySet<string>): Promise<OverviewCacheProbe> => {
-    const validated = await validate(currentIds)
-    return { warm: validated.warm, identities: validated.identities, rebuild: validated.rebuild }
+    const entries = await readSharded<ProbeEntry>(currentIds, record => ({ identity: record.identity, versions: record.versions }))
+    return validateEntries(entries)
   }
 
   const refresh = async (

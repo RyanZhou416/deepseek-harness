@@ -9,6 +9,7 @@ import type { TrackProductEvent } from '@deepseek-ai/dsh-client-product-analytic
 import type {
   ModelSelection, SessionSelectModelValue,
 } from '@deepseek-ai/dsh-api-remotes/client'
+import type { SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { ModelCatalogFailure, ModelProviderGroup } from '@deepseek-ai/dsh-api-settings-controller/types'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import type { SessionId } from '@deepseek-ai/dsh-api-remotes/client'
@@ -37,6 +38,14 @@ export interface ModelDirectoryState {
   error: string | null
 }
 
+/** Session projection readiness face consumed by {@link ModelDirectory}. */
+export interface ModelProjectionSync {
+  /** Whole-log projection readiness for the bound Session generation. */
+  readonly availability: ObservableSnapshot<SessionSnapshot['projectionAvailability']>
+  /** Request an on-demand exact projection read when the user opens the selector. */
+  readonly requestExactProjections: () => void
+}
+
 /**
  * Whether a Session offers model selection: ordinary Sessions and continuable subagents do.
  * @param address - direct-parent address for a child, absent for an ordinary Session.
@@ -58,6 +67,7 @@ export class ModelDirectory {
   private disposed = false
   private readonly unsubscribeCatalog: () => void
   private readonly unsubscribeSelection: () => void
+  private readonly unsubscribeAvailability: () => void
 
   /**
    * @param selectModel - submit a choice through this Session's owning Remote service.
@@ -66,6 +76,7 @@ export class ModelDirectory {
    * @param catalog - Host-generation catalog shared by every Session.
    * @param projected - durable model selection projected from Session history.
    * @param isBlank - whether this Session has no first message yet.
+   * @param projectionSync - Session projection availability and on-demand exact-read trigger.
    * @param track - desktop-only callback after a successful user selection.
    */
   constructor(
@@ -77,10 +88,12 @@ export class ModelDirectory {
     private readonly catalog: ModelCatalogDirectory,
     private readonly projected: ObservableSnapshot<unknown>,
     private readonly isBlank: () => boolean,
+    private readonly projectionSync: ModelProjectionSync,
     private readonly track?: TrackProductEvent,
   ) {
     this.unsubscribeCatalog = catalog.store.subscribe(() => { this.syncInputs() })
     this.unsubscribeSelection = projected.subscribe(() => { this.syncInputs() })
+    this.unsubscribeAvailability = projectionSync.availability.subscribe(() => { this.syncInputs() })
     this.syncInputs()
   }
 
@@ -90,6 +103,12 @@ export class ModelDirectory {
    */
   async load(): Promise<ModelDirectoryState> {
     this.assertAvailable()
+    if (
+      modelSelectionProjection(this.projected.getSnapshot()) === undefined
+      && this.projectionSync.availability.getSnapshot().state === 'unavailable'
+    ) {
+      this.projectionSync.requestExactProjections()
+    }
     await this.catalog.load()
     this.syncInputs()
     return this.store.getSnapshot()
@@ -153,6 +172,7 @@ export class ModelDirectory {
     this.disposed = true
     this.unsubscribeSelection()
     this.unsubscribeCatalog()
+    this.unsubscribeAvailability()
   }
 
   private assertAvailable(): void {
@@ -174,13 +194,26 @@ export class ModelDirectory {
     const retainedEffort = effort === undefined ? undefined
       : reasoning?.efforts.find(level => level.id === effort)?.name ?? effort
     if (catalog.status !== 'ready' || catalog.value === null || projected === undefined) {
+      const existingCurrent = this.store.getSnapshot().current
+      // During a same-generation catalog refresh, keep any already-displayed
+      // selection stable, but resolve an initial selection for newly opened
+      // sessions from the retained catalog so the trigger does not stall in loading.
+      const current = catalog.value === null
+        ? null
+        : existingCurrent ?? (catalog.status === 'refreshing' && projected !== undefined
+          ? (projected.next ?? defaultSelection ?? null)
+          : null)
+      const projectionUnavailable = catalog.status === 'ready'
+        && catalog.value !== null
+        && projected === undefined
+        && this.projectionSync.availability.getSnapshot().state === 'unavailable'
       this.store.set({
-        current: catalog.value === null ? null : this.store.getSnapshot().current,
+        current,
         ...retainedEffort === undefined ? {} : { retainedEffort },
         routable: null,
         groups: catalog.value?.groups ?? [],
         failures: catalog.value?.failures ?? [],
-        status: catalog.status === 'error' ? 'error' : 'loading',
+        status: catalog.status === 'error' ? 'error' : projectionUnavailable ? 'ready' : 'loading',
         pending: this.store.getSnapshot().pending,
         error: catalog.error,
       })

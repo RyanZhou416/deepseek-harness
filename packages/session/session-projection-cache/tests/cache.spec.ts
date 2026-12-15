@@ -1851,6 +1851,29 @@ describe('SessionProjectionCache record budget', () => {
       expect(cache.cachedSnapshot(headerOf(brandString<SessionId>('hint-0')))?.values.title).toBe('title-0')
     })
 
+    it('retains modelSelection alongside title and sessionListMetadata when lightening records', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'dsh-projcache-'))
+      roots.push(root)
+      const newest = rowsFor(9, 'newest')
+      const modelSelection = { ver: 3, seq: SessionSeq(4), val: { lastUsed: null, next: { provider: 'deepseek-official', model: 'deepseek-v4-pro' } } }
+      await seedRecord(root, 'newest', newest)
+      await seedRecord(root, 'older', {
+        ...rowsFor(4, 'older'),
+        title: titleRow(4, 'Kept title'),
+        sessionListMetadata: listMetadataRow(4),
+        modelSelection,
+      })
+      const { info } = await budgetHarness(root, rowBytes(newest) + 16, passTiming)
+      await vi.waitFor(() => {
+        expect(info).toHaveBeenCalledWith(expect.stringContaining('kept lightweight list rows for 1 records'))
+      }, { timeout: 5_000 })
+      expect(await storedRows(root, brandString<SessionId>('older'))).toEqual({
+        title: titleRow(4, 'Kept title'),
+        sessionListMetadata: listMetadataRow(4),
+        modelSelection,
+      })
+    })
+
     it('prunes records that share a watermark by key order', async () => {
       const root = await mkdtemp(join(tmpdir(), 'dsh-projcache-'))
       roots.push(root)
