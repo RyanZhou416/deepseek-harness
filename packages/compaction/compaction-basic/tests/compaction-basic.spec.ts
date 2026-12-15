@@ -3,7 +3,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type { AttachmentId } from '@deepseek-ai/dsh-attachment/types'
 import BasicCompactionEngine from '@deepseek-ai/dsh-compaction-basic'
 import type { BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
-import { selectCompactableRange, selectRangeWithReplay } from '@deepseek-ai/dsh-compaction-basic/src/region.ts'
+import { isFutileCheckpointOnlyRange, selectCompactableRange, selectRangeWithReplay } from '@deepseek-ai/dsh-compaction-basic/src/region.ts'
 import { answeredRouteProjectionDefinition } from '@deepseek-ai/dsh-compaction-basic/src/answered-route.ts'
 import { frameSummary } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
 import type { SummarizationInput, SummaryResult } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
@@ -902,6 +902,62 @@ describe('pressure measurement and retention', () => {
 
     await expect(compactIfNeeded(compact, await conversation(fixtureCtx, 4)))
       .rejects.toThrow(/still above threshold after 1 compaction attempts/)
+  })
+
+  it('skips futile lone-checkpoint re-summarization when removing it still cannot reach threshold', async () => {
+    const ctx = createContext(1_000)
+    const compact = service({
+      auto: false,
+      compactionRetries: 2,
+      thresholdRatio: 0.8,
+      headroomTokens: 0,
+      maxTokens: 128,
+      retainTokens: 150,
+    }, ctx)
+    const session = await conversation(ctx, 4, 'payload '.repeat(30))
+    // Anchor usage far above the threshold so even after compacting the older
+    // turns, the surviving tail plus anchor offset stays >= 800 tokens.
+    const lastSeq = session.seq
+    session.append('step/start', { turn: 5, step: 1 })
+    session.append('assistant/message', {
+      turn: 5,
+      step: 1,
+      message: createMessage({
+        role: 'assistant',
+        content: [{ type: 'text', text: 'reply' }],
+        source: { kind: 'model', provider: MODEL, model: MODEL },
+      }),
+      usage: { inputTokens: 900, outputTokens: 500 },
+      stream: [{ type: 'chunk', time: 0, chunk: { type: 'block-end', index: 0, block: { type: 'text', text: 'reply' } } }],
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn: 5, step: 1 })
+    expect(session.seq).toBeGreaterThan(lastSeq)
+
+    // First pressure pass compacts the older span once, then stops immediately
+    // instead of re-summarizing the lone checkpoint on attempt 2.
+    await expect(compactIfNeeded(compact, session))
+      .rejects.toThrow(/no safe compaction range can reduce context below threshold/)
+    expect(compact.calls).toHaveLength(1)
+
+    // A subsequent turn with only that small checkpoint before the retained tail
+    // skips futile re-summarization and lets the model call proceed to self-heal.
+    await expect(compactIfNeeded(compact, session)).resolves.toBeNull()
+    expect(compact.calls).toHaveLength(1)
+
+    // Direct coverage of all isFutileCheckpointOnlyRange guards.
+    const measured = ctx.tokenMeter.measure(session)
+    const nodes = session.surface.nodes
+    const checkpointSeq = nodes[0]!
+    const assistantSeq = nodes.find(seq => session.eventAt(seq)?.type === 'assistant/message')!
+    const userSeq = nodes.find((seq) => {
+      const ev = session.eventAt(seq)
+      return ev?.type === 'user/message' && seq !== checkpointSeq
+    })!
+    expect(isFutileCheckpointOnlyRange(session, measured, { start: checkpointSeq, end: nodes[1]! }, 800)).toBe(false)
+    expect(isFutileCheckpointOnlyRange(session, measured, { start: assistantSeq, end: assistantSeq }, 800)).toBe(false)
+    expect(isFutileCheckpointOnlyRange(session, measured, { start: userSeq, end: userSeq }, 800)).toBe(false)
+    expect(isFutileCheckpointOnlyRange(session, measured, { start: checkpointSeq, end: checkpointSeq }, 800)).toBe(true)
+    expect(isFutileCheckpointOnlyRange(session, measured, { start: checkpointSeq, end: checkpointSeq }, measured.totalTokens)).toBe(false)
   })
 
   it('rounds a retention cut head-ward to preserve tool-call/result pairing', async () => {

@@ -313,7 +313,9 @@ export class Session implements SessionInterface {
       replaySurfaceEvents(data.snapshotEvents(), this.log, this.surfaceManager)
     }
     data.onMaterializePrefix?.((prefix) => {
-      this.log.splice(0, 0, ...prefix)
+      const tail = this.log.splice(0)
+      for (const event of prefix) this.log.push(event)
+      for (const event of tail) this.log.push(event)
       this.base = SessionLogOffset(0)
       this.pinnedEvents = undefined
       this.surfaceManager.rebase(SessionLogOffset(0))

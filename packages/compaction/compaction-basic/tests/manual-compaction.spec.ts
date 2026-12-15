@@ -9,6 +9,7 @@ import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
 import type { CompactionId } from '@deepseek-ai/dsh-compaction/types'
 import { isCompactCheckpointSource, ManualCompactionError } from '@deepseek-ai/dsh-compaction'
 import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
+import { assertNoActiveCompaction } from '../src/region.ts'
 import {
   createAssistantMessage,
   createUserMessage,
@@ -955,5 +956,29 @@ describe('compactNow transaction and failure classification', () => {
     gate.resolve()
     compact.gate = undefined
     await expect(region).resolves.toMatchObject({ shadowedSeqs: nodes.slice(0, 2) })
+  })
+
+  it('stops entry-state inspection at settled compaction and turn markers without scanning older history', async () => {
+    const session = await closedConversation(fixtureCtx, 3)
+    const compactionId = brandString<CompactionId>('settled-boundary-check')
+    session.append('compaction/start', { compactionId, turn: null })
+    const settledBoundary = session.append('compaction/end', { compactionId, turn: null }).seq
+    session.append('turn/start', { turn: 4 })
+    session.append('turn/end', { turn: 4, reason: { kind: 'completed' } })
+
+    const readSeqs: number[] = []
+    const originalEventAt = session.eventAt.bind(session)
+    const eventAtSpy = vi.spyOn(session, 'eventAt').mockImplementation((seq) => {
+      readSeqs.push(seq)
+      return originalEventAt(seq)
+    })
+    try {
+      assertNoActiveCompaction(session, 'compaction')
+    } finally {
+      eventAtSpy.mockRestore()
+    }
+
+    expect(readSeqs.length).toBeGreaterThan(0)
+    expect(Math.min(...readSeqs)).toBe(settledBoundary)
   })
 })

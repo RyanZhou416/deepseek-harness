@@ -12,6 +12,7 @@ import type { CompactionId } from '@deepseek-ai/dsh-compaction/types'
 import {
   ManualCompactionError,
   compactCheckpointSource,
+  isCompactCheckpointSource,
   toolPairingBalancedAfter,
   toolPairingBalancedBefore,
 } from '@deepseek-ai/dsh-compaction'
@@ -77,7 +78,6 @@ interface CompactionTransactionOptions {
 interface CompactionEntryState {
   readonly openTurn: number | null
   readonly unmatchedCompactionStart: SessionEvent<'compaction/start'> | undefined
-  readonly latestEndSeedSeq: SessionSeq | undefined
 }
 
 /**
@@ -181,6 +181,33 @@ export function selectCompactableRange(
   return { start: first, end: cutoff }
 }
 
+/**
+ * Report whether `range` covers only one existing `compact-checkpoint` node
+ * whose complete removal would still leave total pressure at or above
+ * `thresholdTokens`.
+ * @param session - session holding the selected surface node.
+ * @param measurement - current surface measurement matching `session.surface.nodes`.
+ * @param range - inclusive compactable seq span returned by {@link selectRangeWithReplay}.
+ * @param thresholdTokens - pressure threshold that automatic compaction must cross.
+ * @returns true when re-summarizing this lone checkpoint cannot reach the threshold.
+ */
+export function isFutileCheckpointOnlyRange(
+  session: Session,
+  measurement: TokenMeasurement,
+  range: { readonly start: SessionSeq; readonly end: SessionSeq },
+  thresholdTokens: number,
+): boolean {
+  if (range.start !== range.end) return false
+  // Existing Session history read; migration deferred.
+  // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
+  const event = session.eventAt(range.start)!
+  if (event.type !== 'user/message' || !isCompactCheckpointSource(event.data.source)) return false
+  // Range comes from selectRangeWithReplay against measurement.nodes.
+  // oxlint-disable-next-line typescript/no-non-null-assertion
+  const node = measurement.nodes.find(candidate => candidate.seq === range.start)!
+  return measurement.totalTokens - node.tokens >= thresholdTokens
+}
+
 /** One range selection and the measurement that produced it. */
 export interface RangeSelection {
   /** Inclusive compactable span, or null when the surface offers none. */
@@ -262,7 +289,6 @@ export async function compactSurfaceRegion(
   const entryState = inspectCompactionEntryState(session)
   assertCompactionInactive(
     entryState.unmatchedCompactionStart,
-    entryState.latestEndSeedSeq,
     'compaction',
   )
 
@@ -377,20 +403,15 @@ function throwManualFailure(failure: TransactionFailure): never {
 }
 
 /**
- * Reject a durable unmatched compaction marker unless a later constructor-seed
- * boundary proves that its owner belongs to an earlier session lifecycle.
+ * Reject a live unmatched compaction opening marker in the current session lifecycle.
  * @param unmatchedCompactionStart - latest unmatched opening marker, if any.
- * @param latestEndSeedSeq - newest constructor-seed boundary, if any.
  * @param stage - operation label included in the busy diagnostic.
  */
 function assertCompactionInactive(
   unmatchedCompactionStart: SessionEvent<'compaction/start'> | undefined,
-  latestEndSeedSeq: SessionSeq | undefined,
   stage: string,
 ): void {
-  if (unmatchedCompactionStart === undefined
-    || (latestEndSeedSeq !== undefined
-      && latestEndSeedSeq > unmatchedCompactionStart.seq)) return
+  if (unmatchedCompactionStart === undefined) return
   throw new ManualCompactionError(
     'busy',
     `${stage}: compaction already in progress; the session compaction lock is already active`,
@@ -406,7 +427,6 @@ export function assertNoActiveCompaction(session: Session, stage: string): void 
   const entryState = inspectCompactionEntryState(session)
   assertCompactionInactive(
     entryState.unmatchedCompactionStart,
-    entryState.latestEndSeedSeq,
     stage,
   )
 }
@@ -645,25 +665,22 @@ function buildSummarizationInput(
   }
 }
 
-/** Inspect open-turn, unmatched-compaction, and latest seed-boundary state independently. */
+/** Inspect open-turn and live unmatched-compaction state newest-first without scanning past settled markers. */
 function inspectCompactionEntryState(session: Session): CompactionEntryState {
   let openTurn: number | null = null
   let openTurnStateKnown = false
   let unmatchedCompactionStart: SessionEvent<'compaction/start'> | undefined
   let compactionEntryStateKnown = false
-  let latestEndSeedSeq: SessionSeq | undefined
   for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
     // Existing Session history read; migration deferred.
     // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
     const event = session.eventAt(SessionSeq(seq))!
-    if (latestEndSeedSeq === undefined && event.type === 'session/end-seed') {
-      latestEndSeedSeq = event.seq
-    }
     if (!compactionEntryStateKnown) {
       if (event.type === 'compaction/start') {
         unmatchedCompactionStart = event
         compactionEntryStateKnown = true
-      } else if (event.type === 'compaction/end') {
+      } else if (event.type === 'compaction/end' || event.type === 'session/end-seed') {
+        // A closed bracket or a newer constructor-seed boundary proves no live lock is active.
         compactionEntryStateKnown = true
       }
     }
@@ -675,9 +692,7 @@ function inspectCompactionEntryState(session: Session): CompactionEntryState {
         openTurnStateKnown = true
       }
     }
-    if (openTurnStateKnown
-      && compactionEntryStateKnown
-      && latestEndSeedSeq !== undefined) break
+    if (openTurnStateKnown && compactionEntryStateKnown) break
   }
-  return { openTurn, unmatchedCompactionStart, latestEndSeedSeq }
+  return { openTurn, unmatchedCompactionStart }
 }

@@ -28,6 +28,7 @@ import {
 import {
   assertNoActiveCompaction,
   compactSurfaceRegion,
+  isFutileCheckpointOnlyRange,
   selectRangeWithReplay,
   type RangeSelection,
 } from './region.ts'
@@ -422,7 +423,7 @@ export class BasicCompactionEngine extends CompactionEngine {
       this.reportSelection(agent.session, selection)
       measurement = selection.measurement
       const range = selection.range
-      if (range === null) {
+      if (range === null || isFutileCheckpointOnlyRange(agent.session, measurement, range, spec.thresholdTokens)) {
         if (result === null && !requireBelowThreshold) return null
         throw new Error(
           'no safe compaction range can reduce context below threshold '

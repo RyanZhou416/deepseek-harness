@@ -3021,21 +3021,30 @@ export function mapError(error) {
         return new LlmError(labeled('SERVER', `Antigravity: ${message}`), 'SERVER', { cause: error });
     return new LlmError(labeled('TRANSPORT', message), 'TRANSPORT', { cause: error });
 }
-function summarizeStepBatchUsage(batch) {
-    const decodeMs = Math.round(batch.steps.reduce((sum, step) => sum + (step.streamSeconds ?? 0), 0) * 1_000);
+/**
+ * Collapse one DB generation batch into the single-step usage DSH records on
+ * the emitted `assistant/message`. When a batch spans multiple generations
+ * (for example an aborted/retried attempt, an internal tool hop, or a
+ * continuation), only the final generation's prompt, output, and decode time
+ * belong to the surviving step; earlier attempts' outputs are either discarded
+ * or already folded into the final generation's prompt tokens.
+ * @param batch - decoded `gen_metadata` or `steps` batch read since the last step.
+ * @returns single-step usage sample for `toTokenUsage`.
+ */
+export function summarizeStepBatchUsage(batch) {
     const lastStep = batch.steps[batch.steps.length - 1];
     if (batch.steps.length > 1 && lastStep !== undefined) {
-        const sumOut = batch.usage.outputTokens ?? 0;
-        const sumThought = batch.usage.thoughtTokens ?? 0;
+        const decodeMs = Math.round((lastStep.streamSeconds ?? 0) * 1_000);
         const latestUsage = {
             inputTokens: lastStep.inputTokens,
-            outputTokens: sumOut,
+            outputTokens: lastStep.outputTokens,
             cachedReadTokens: lastStep.cachedReadTokens,
             cachedWriteTokens: lastStep.cachedWriteTokens,
-            thoughtTokens: sumThought,
-            totalTokens: lastStep.inputTokens + lastStep.cachedReadTokens + lastStep.cachedWriteTokens + sumOut,
+            thoughtTokens: lastStep.thoughtTokens,
+            totalTokens: lastStep.inputTokens + lastStep.cachedReadTokens + lastStep.cachedWriteTokens + lastStep.outputTokens,
         };
         return { usage: latestUsage, calls: 1, ...decodeMs > 0 ? { decodeMs } : {} };
     }
+    const decodeMs = Math.round(batch.steps.reduce((sum, step) => sum + (step.streamSeconds ?? 0), 0) * 1_000);
     return { usage: batch.usage, calls: batch.calls, ...decodeMs > 0 ? { decodeMs } : {} };
 }

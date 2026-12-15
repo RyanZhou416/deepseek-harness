@@ -21,6 +21,7 @@ import {
 } from '@deepseek-ai/dsh-session'
 import type { SessionEventType, SessionHeader, SessionHeaderMeta, SessionSurface } from '@deepseek-ai/dsh-session'
 import type { Session as SessionInterface } from '@deepseek-ai/dsh-session'
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
 import SessionStore, { Session } from '@deepseek-ai/dsh-session-store'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -1948,5 +1949,63 @@ describe('SessionStore', () => {
     const session = await fixtureSession(ctx, brandString<SessionId>('live-trim-session'))
     // Memory-backed data has no trimResidentPrefix implementation.
     expect(session.trimResidentPrefix?.(SessionLogOffset(1))).toBe(false)
+  })
+
+  it('materializes a prefix larger than the V8 argument limit without overflowing the call stack', async () => {
+    const ctx = new Context()
+    onTestFinished(async () => { await ctx.fiber.dispose() })
+    await ctx.plugin(MemorySessionDataService)
+    const id = brandString<SessionId>('large-prefix-materialize')
+    const header: SessionHeader = {
+      version: SESSION_FORMAT_VERSION,
+      id,
+      createdAt: 0,
+      isSeeded: false,
+    }
+    const prefixLength = 150_000
+    const tailEvent = adoptSessionEvent({
+      type: 'user/message',
+      seq: SessionSeq(prefixLength),
+      time: prefixLength,
+      surfaceOp: 'append',
+      data: createUserMessage({ content: [{ type: 'text', text: 'resident tail' }], source: { kind: 'user' } }),
+    })
+    const data = new ArraySessionData(
+      { header, events: [tailEvent], inheritedEventCount: SessionLogOffset(0) },
+      ctx.sessionData,
+      {
+        base: SessionLogOffset(prefixLength),
+        resume: {
+          version: 1,
+          throughSeq: SessionSeq(prefixLength),
+          surface: {
+            throughSeq: SessionSeq(prefixLength),
+            nodes: [SessionSeq(prefixLength)],
+            projectionTypes: [],
+            replaceGeneration: 0,
+            contentGeneration: 0,
+            projectedMessages: [],
+          },
+        },
+        loadPrefix: () => ({
+          eventState: 'detached',
+          events: Array.from({ length: prefixLength }, (_, index) => ({
+            type: 'turn/start' as const,
+            seq: SessionSeq(index),
+            time: index,
+            data: { turn: index + 1 },
+          })),
+        }),
+      },
+    )
+    const session = Session.fromData(data, { mode: 'restore' })
+    expect(session.firstResidentSeq).toBe(prefixLength)
+
+    const first = session.eventAt(SessionSeq(0))
+    expect(first?.seq).toBe(0)
+    expect(session.firstResidentSeq).toBe(0)
+    expect(session.eventAt(SessionSeq(prefixLength))?.seq).toBe(prefixLength)
+    expect(session.surface.nodes).toEqual([SessionSeq(prefixLength)])
+    expect(session.seq).toBe(prefixLength + 2)
   })
 })

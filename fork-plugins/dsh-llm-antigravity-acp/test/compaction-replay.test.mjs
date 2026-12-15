@@ -15,7 +15,7 @@ import {
 } from '../src/history.js'
 import { DEFAULT_SEEDED_CONTEXT_WINDOW, prepareHome } from '../src/preflight.js'
 import { LOCKED_CONTEXT_WINDOW } from '../src/preflight.js'
-import { AntigravityRuntime, mapError } from '../src/runtime.js'
+import { AntigravityRuntime, mapError, summarizeStepBatchUsage } from '../src/runtime.js'
 import { JsonRpcRemoteError } from '../src/jsonrpc.js'
 import { digest } from '../src/util.js'
 
@@ -303,4 +303,65 @@ test('mapError does not misclassify Go context timeouts/cancellations or generic
   assert.equal(mapError(new Error('The input token count (550000) exceeds the maximum number of tokens allowed (512000)')).code, 'CONTEXT_WINDOW_EXCEEDED')
   assert.equal(mapError(new Error('context_length_exceeded')).code, 'CONTEXT_WINDOW_EXCEEDED')
   assert.equal(mapError(new Error('HTTP 400: request too large for model context')).code, 'CONTEXT_WINDOW_EXCEEDED')
+})
+
+test('summarizeStepBatchUsage uses only the surviving final generation when a batch contains discarded retries', () => {
+  const abortedRetry = {
+    idx: 71,
+    inputTokens: 3_548,
+    outputTokens: 262_144,
+    cachedReadTokens: 368_290,
+    cachedWriteTokens: 0,
+    thoughtTokens: 292,
+    streamSeconds: 862.285,
+  }
+  const finalSuccess = {
+    idx: 72,
+    inputTokens: 345_956,
+    outputTokens: 5_412,
+    cachedReadTokens: 25_788,
+    cachedWriteTokens: 0,
+    thoughtTokens: 102,
+    streamSeconds: 0.159,
+  }
+  const multi = summarizeStepBatchUsage({
+    calls: 2,
+    steps: [abortedRetry, finalSuccess],
+    usage: {
+      inputTokens: abortedRetry.inputTokens + finalSuccess.inputTokens,
+      outputTokens: abortedRetry.outputTokens + finalSuccess.outputTokens,
+      cachedReadTokens: abortedRetry.cachedReadTokens + finalSuccess.cachedReadTokens,
+      cachedWriteTokens: 0,
+      thoughtTokens: abortedRetry.thoughtTokens + finalSuccess.thoughtTokens,
+      totalTokens: 1_011_138,
+    },
+  })
+  assert.deepEqual(multi, {
+    calls: 1,
+    decodeMs: 159,
+    usage: {
+      inputTokens: 345_956,
+      outputTokens: 5_412,
+      cachedReadTokens: 25_788,
+      cachedWriteTokens: 0,
+      thoughtTokens: 102,
+      totalTokens: 377_156,
+    },
+  })
+
+  const single = summarizeStepBatchUsage({
+    calls: 1,
+    steps: [finalSuccess],
+    usage: {
+      inputTokens: finalSuccess.inputTokens,
+      outputTokens: finalSuccess.outputTokens,
+      cachedReadTokens: finalSuccess.cachedReadTokens,
+      cachedWriteTokens: 0,
+      thoughtTokens: finalSuccess.thoughtTokens,
+      totalTokens: 377_156,
+    },
+  })
+  assert.equal(single.calls, 1)
+  assert.equal(single.decodeMs, 159)
+  assert.equal(single.usage.totalTokens, 377_156)
 })
