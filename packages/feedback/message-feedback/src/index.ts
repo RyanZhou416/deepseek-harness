@@ -143,7 +143,7 @@ export class MessageFeedbackService extends TypertRemoteService {
     return this.enqueue(request.sessionId, async () => {
       const session = await this.liveSession(request.sessionId)
       return this.applyToLiveSession(session, async (append) => {
-        if (!hasRatableAssistantMessage(session, request.messageId)) {
+        if (!(await hasRatableAssistantMessage(session, request.messageId))) {
           return rejected({ code: 'target-not-found', sessionId: session.id, messageId: request.messageId })
         }
         const state = this.stateOf(session)
@@ -273,8 +273,8 @@ export class MessageFeedbackService extends TypertRemoteService {
 }
 
 /** Check whether the live Session contains an accepted surface-append assistant message with `messageId`. */
-function hasRatableAssistantMessage(session: Session, messageId: MessageId): boolean {
-  const events = session.snapshotEvents()
+async function hasRatableAssistantMessage(session: Session, messageId: MessageId): Promise<boolean> {
+  const events = await session.readEvents()
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index] as SessionEvent
     if (event.type === 'assistant/message' && isAppendSurfaceEvent(event) && deriveEventMessage(event)?.id === messageId) {

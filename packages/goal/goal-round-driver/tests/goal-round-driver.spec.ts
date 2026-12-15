@@ -1296,18 +1296,18 @@ describe('same-session goal driving', () => {
     })
     // Emit agent/error while handle.agent is not the live registry occupant (e.g. during teardown before agent/disposed).
     vi.spyOn(test.ctx.agents, 'get').mockReturnValueOnce(undefined)
-    test.ctx.emit('agent/error', { agent: handle.agent, error: new Error('teardown') })
+    test.ctx.emit('agent/error', { agent: handle.agent, turn: 1, step: 1, error: new Error('teardown') })
     await handle.dispose()
 
     // Late lifecycle/status/inbox events after agent/disposed must be ignored instead of re-inserting disposed state.
-    test.ctx.emit('agent/error', { agent: handle.agent, error: new Error('late') })
+    test.ctx.emit('agent/error', { agent: handle.agent, turn: 1, step: 1, error: new Error('late') })
     await test.ctx.serial('agent/created', { agent: handle.agent, source: 'resume' })
     test.ctx.emit('agent/status', { agent: handle.agent, status: 'idle' })
     test.ctx.emit('goal/changed', { agent: handle.agent, change: { operation: 'pause', actor: 'host' } as never })
     const fakeMsg = { id: 'late-msg', content: [], source: { kind: 'user' } } as never
-    test.ctx.emit('agent/inbox/claimed', { agent: handle.agent, message: fakeMsg })
+    test.ctx.emit('agent/inbox/claimed', { agent: handle.agent, message: fakeMsg, turn: 1 })
     test.ctx.emit('agent/inbox/discarded', { agent: handle.agent, message: fakeMsg })
-    handle.agent.inbox.nextTurn.push(fakeMsg)
+    vi.spyOn(handle.agent.inbox, 'nextTurn', 'get').mockReturnValue([fakeMsg])
     test.ctx.emit('agent/inbox/inserted', { agent: handle.agent, message: fakeMsg })
 
     expect(test.ctx.agents.get(handle.agent.id)).toBeUndefined()

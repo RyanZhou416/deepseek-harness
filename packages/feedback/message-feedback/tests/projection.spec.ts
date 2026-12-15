@@ -98,11 +98,7 @@ describe('messageFeedbackProjection', () => {
   })
 
   it('treats object-prototype names as ordinary message ids across a JSON round trip', () => {
-    const prototypeName = assistantEvent(0, 'one')
-    const message = (prototypeName.data as { message: AssistantMessage }).message
-    const named = { ...prototypeName, data: { ...prototypeName.data, message: { ...message, id: '__proto__' as MessageId } } } as never
-    let state = apply(INITIAL, named)
-    state = apply(state, put(1, OWNER, item('__proto__', 1)))
+    let state = apply(INITIAL, put(1, OWNER, item('__proto__', 1)))
     state = apply(state, put(2, OWNER, item('constructor', 2)))
     const parsed = messageFeedbackProjection.stateSchema.parse(JSON.parse(JSON.stringify(state)))
     expect(parsed).toEqual(state)
