@@ -13,7 +13,7 @@ import {
   SessionFormatUnsupportedMigrationError,
   sessionFormatCatalog,
 } from '@deepseek-ai/dsh-session-format-catalog'
-import { readdirSync, readFileSync, type Dirent } from 'node:fs'
+import { readdirSync, type Dirent } from 'node:fs'
 import { open, mkdir, readdir, realpath, link, rm, stat, truncate } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
@@ -51,8 +51,8 @@ import { ensureDurableDirectoryWin32, publishNewFileWin32 } from './win32.ts'
 import { verifyCurrentGenerationInWorker } from './migration-verifier.ts'
 import { prepareCatalogFacts } from './catalog-migration.ts'
 import {
-  parseStoredHeaderSync, readJsonlFrameTableRangeOutcome, readJsonlFrameTableTailOutcome, readJsonlIndexedWindow,
-  readJsonlPrefixSync, readJsonlTailWindow, windowEventLimit,
+  readJsonlFrameTableRangeOutcome, readJsonlFrameTableTailOutcome, readJsonlIndexedWindow,
+  readJsonlPrefixFileSync, readJsonlTailWindow, windowEventLimit,
 } from './window.ts'
 import { FrameTables } from './frame-table.ts'
 import type { ZstdFrameRange } from './zstd.ts'
@@ -1593,9 +1593,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
     count: number,
     knownHeader?: unknown,
   ): SessionHandleReadResult {
-    const bytes = readFileSync(path)
-    const headerValue = knownHeader ?? parseStoredHeaderSync(bytes, this.compression)
-    const prefix = headerValue === undefined ? undefined : readJsonlPrefixSync(bytes, this.compression, headerValue, count)
+    const prefix = readJsonlPrefixFileSync(path, this.compression, count, knownHeader)
     if (prefix === undefined) {
       throw new Error(`session "${id}": stored log no longer holds its first ${count} events (raw log: ${path})`)
     }

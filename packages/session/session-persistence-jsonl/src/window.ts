@@ -10,6 +10,7 @@
  * @module @deepseek-ai/dsh-session-persistence-jsonl/window
  */
 
+import { closeSync, openSync, readSync } from 'node:fs'
 import { open as openFile, type FileHandle } from 'node:fs/promises'
 import { KNOWN_SESSION_EVENT_TYPES } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
@@ -136,54 +137,100 @@ export function parseStoredHeaderSync(bytes: Buffer, compression: JsonlCompressi
   }
 }
 
+const PREFIX_READ_INITIAL_BYTES = 64 * 1024
+const PREFIX_READ_MAX_BYTES = 4 * 1024 * 1024
+
 /**
- * Synchronously read the first `count` events of one current generation, validated row by row like a window. A torn
- * final frame or line is ignored: only complete records before it are read.
- * @param bytes - bytes of the generation, possibly longer than when the window was read.
+ * Synchronously read the first `count` events of one current generation from disk in bounded chunks,
+ * stopping as soon as `count` events are decoded instead of reading the entire file into memory.
+ * A torn final frame or line is ignored: only complete records before it are read.
+ * @param path - generation file path.
  * @param compression - configured physical encoding.
- * @param headerValue - parsed physical header record of that generation.
  * @param count - number of leading events to return.
- * @returns exactly `count` events from sequence 0, or `undefined` when the bytes do not hold them.
+ * @param knownHeader - optional parsed physical header record; parsed from the first record when omitted.
+ * @param initialChunkBytes - initial read chunk size in bytes (grows up to 4 MiB).
+ * @returns exactly `count` events from sequence 0, or `undefined` when the file does not hold them.
  */
-export function readJsonlPrefixSync(
-  bytes: Buffer,
+export function readJsonlPrefixFileSync(
+  path: string,
   compression: JsonlCompression,
-  headerValue: unknown,
   count: number,
+  knownHeader?: unknown,
+  initialChunkBytes = PREFIX_READ_INITIAL_BYTES,
 ): SessionEvent[] | undefined {
+  const fd = openSync(path, 'r')
   const { events, context } = collectingContext()
-  const decoder = releasedV4SessionFormatCodec.createDecoder(headerValue, 'strict', { eventCount: 0, partial: true })
-  const decodeLines = (plaintext: Buffer, from: number): boolean => {
-    let lineStart = from
+  type V4Decoder = ReturnType<typeof releasedV4SessionFormatCodec.createDecoder>
+  let decoder: V4Decoder | undefined
+  const acceptHeader = (line: Buffer): V4Decoder => {
+    const headerValue = knownHeader ?? (JSON.parse(line.toString('utf8')) as unknown)
+    const created = releasedV4SessionFormatCodec.createDecoder(headerValue, 'strict', { eventCount: 0, partial: true })
+    decoder = created
+    return created
+  }
+  const decodeLines = (activeDecoder: V4Decoder, plaintext: Buffer): boolean => {
+    let lineStart = 0
     while (events.length < count) {
       const newline = plaintext.indexOf(0x0A, lineStart)
       if (newline === -1) return false
       const row: unknown = JSON.parse(plaintext.subarray(lineStart, newline).toString('utf8'))
       assertV4RowAdmission(row, KNOWN_SESSION_EVENT_TYPES)
-      decoder.decodeRow(row, context)
+      activeDecoder.decodeRow(row, context)
       lineStart = newline + 1
     }
     return true
   }
   try {
-    if (compression === 'zstd') {
-      const { frames } = scanZstdFrames(bytes)
-      let header = true
-      for (const plaintext of createZstdFrameDecoder().decode(bytes, frames)) {
-        if (header) {
-          header = false
-          continue
+    let pending: Buffer = Buffer.alloc(0)
+    let chunkSize = initialChunkBytes
+    while (decoder === undefined || events.length < count) {
+      const chunk = Buffer.allocUnsafe(chunkSize)
+      const bytesRead = readSync(fd, chunk, 0, chunk.length, null)
+      if (bytesRead === 0) break
+      const slice = bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead)
+      pending = pending.length === 0 ? slice : Buffer.concat([pending, slice])
+      if (compression === 'zstd') {
+        const { frames, tornStart } = scanZstdFrames(pending)
+        if (frames.length > 0) {
+          for (const plaintext of createZstdFrameDecoder().decode(pending, frames)) {
+            if (decoder === undefined) {
+              const nl = plaintext.indexOf(0x0A)
+              if (nl === -1) return undefined
+              acceptHeader(plaintext.subarray(0, nl))
+              continue
+            }
+            if (decodeLines(decoder, plaintext)) break
+          }
+          const consumed = tornStart ?? pending.length
+          pending = consumed >= pending.length ? Buffer.alloc(0) : Buffer.from(pending.subarray(consumed))
         }
-        if (decodeLines(plaintext, 0)) break
+      } else {
+        let lineStart = 0
+        while (decoder === undefined || events.length < count) {
+          const nl = pending.indexOf(0x0A, lineStart)
+          if (nl === -1) break
+          const line = pending.subarray(lineStart, nl)
+          lineStart = nl + 1
+          if (decoder === undefined) {
+            acceptHeader(line)
+            continue
+          }
+          const row: unknown = JSON.parse(line.toString('utf8'))
+          assertV4RowAdmission(row, KNOWN_SESSION_EVENT_TYPES)
+          decoder.decodeRow(row, context)
+        }
+        if (lineStart > 0) {
+          pending = lineStart >= pending.length ? Buffer.alloc(0) : Buffer.from(pending.subarray(lineStart))
+        }
       }
-    } else {
-      const headerEnd = bytes.indexOf(0x0A)
-      if (headerEnd !== -1) decodeLines(bytes, headerEnd + 1)
+      if (chunkSize < PREFIX_READ_MAX_BYTES) chunkSize = Math.min(PREFIX_READ_MAX_BYTES, chunkSize * 2)
     }
   } catch {
     return undefined
+  } finally {
+    closeSync(fd)
   }
-  if (events.length < count) return undefined
+  if (decoder === undefined || events.length < count) return undefined
   events.length = count
   return events
 }

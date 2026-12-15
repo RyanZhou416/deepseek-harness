@@ -13,7 +13,7 @@ import { eventLines, generationLogPath, toHeaderLine } from '../src/format.ts'
 import { readWindowIndex, readWindowIndexSource, windowIndexPath } from '../src/window-index.ts'
 import type { JsonlWindowIndex } from '../src/window-index.ts'
 import { WindowIndexMemo } from '../src/window-index-memo.ts'
-import { parseStoredHeaderSync, readJsonlIndexedWindow } from '../src/window.ts'
+import { parseStoredHeaderSync, readJsonlIndexedWindow, readJsonlPrefixFileSync } from '../src/window.ts'
 import { compressZstdFrame } from '../src/zstd.ts'
 import { meta } from '../../session-persistence/tests/contract.ts'
 
@@ -419,6 +419,22 @@ describe('bounded parsed-index memo', () => {
         expect(readOnly.createPrefixReader?.(2)).toBeUndefined()
         await readOnly.close()
         await writer.close()
+
+        // Verify chunked streaming prefix reads across tiny chunk boundaries (straddling frames/lines)
+        // and early exit without reading trailing corrupt/oversized bytes past the requested prefix.
+        const listed = await ctx.sessionPersistence.list()
+        const logPath = (listed[0]!.location as { path: string }).path
+        expect(readJsonlPrefixFileSync(logPath, compression, 4, undefined, 24)).toStrictEqual(events.slice(0, 4))
+        expect(readJsonlPrefixFileSync(logPath, compression, 4, undefined, 4 * 1024 * 1024)).toStrictEqual(events.slice(0, 4))
+        expect(readJsonlPrefixFileSync(logPath, compression, 0, undefined, 24)).toStrictEqual([])
+        expect(readJsonlPrefixFileSync(logPath, compression, events.length + 2, undefined, 24)).toBeUndefined()
+
+        // Header-without-newline and corrupt files return undefined cleanly.
+        const badPath = join(root, `bad-${compression}.jsonl`)
+        await writeFile(badPath, compression === 'zstd' ? await compressZstdFrame('no-newline') : Buffer.from('no-newline', 'utf8'))
+        expect(readJsonlPrefixFileSync(badPath, compression, 1, undefined, 16)).toBeUndefined()
+        await writeFile(badPath, Buffer.from('{bad\n', 'utf8'))
+        expect(readJsonlPrefixFileSync(badPath, compression, 1, undefined, 16)).toBeUndefined()
       } finally {
         await ctx.fiber.dispose()
         await rm(root, { recursive: true, force: true })
