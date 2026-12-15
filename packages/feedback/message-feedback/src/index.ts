@@ -7,7 +7,7 @@ import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import { Context, Service } from '@deepseek-ai/cordis'
 import s from '@deepseek-ai/schemastery'
-import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types'
+import { deriveEventMessage, isAppendSurfaceEvent, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session/types'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import { messageFeedbackProjection, type MessageFeedbackState, type ProjectedItem } from './message-feedback-projection.ts'
@@ -143,10 +143,10 @@ export class MessageFeedbackService extends TypertRemoteService {
     return this.enqueue(request.sessionId, async () => {
       const session = await this.liveSession(request.sessionId)
       return this.applyToLiveSession(session, async (append) => {
-        const state = this.stateOf(session)
-        if (!state.targets.includes(request.messageId)) {
+        if (!hasRatableAssistantMessage(session, request.messageId)) {
           return rejected({ code: 'target-not-found', sessionId: session.id, messageId: request.messageId })
         }
+        const state = this.stateOf(session)
         const existing = state.items.find(item => item.messageId === request.messageId)
         if (request.ifVersion !== (existing?.version ?? null)) {
           return rejected(this.versionConflict(existing ?? null))
@@ -270,6 +270,18 @@ export class MessageFeedbackService extends TypertRemoteService {
       if (this.operationTails.get(sessionId) === tail) this.operationTails.delete(sessionId)
     })
   }
+}
+
+/** Check whether the live Session contains an accepted surface-append assistant message with `messageId`. */
+function hasRatableAssistantMessage(session: Session, messageId: MessageId): boolean {
+  const events = session.snapshotEvents()
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index] as SessionEvent
+    if (event.type === 'assistant/message' && isAppendSurfaceEvent(event) && deriveEventMessage(event)?.id === messageId) {
+      return true
+    }
+  }
+  return false
 }
 
 export default MessageFeedbackService

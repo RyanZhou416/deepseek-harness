@@ -1,16 +1,17 @@
 /**
- * Host-only Session projection of effective message feedback and of the
- * assistant messages that can rate it.
+ * Host-only Session projection of effective message feedback.
  *
- * The registry folds each committed event once through
+ * The registry folds each committed feedback event once through
  * {@link messageFeedbackProjection}; the owning service only reads the final
- * state. This module is intentionally not re-exported from the package root.
+ * state, and checks ratable assistant message ids directly against the live
+ * Session on `put` so projection checkpoints never retain every assistant
+ * message UUID from the session history. This module is intentionally not
+ * re-exported from the package root.
  * @module @deepseek-ai/dsh-message-feedback/projection
  */
 
 import { z } from 'zod'
 import { FEEDBACK_CATEGORIES } from '@deepseek-ai/dsh-command-feedback'
-import { deriveEventMessage, isAppendSurfaceEvent } from '@deepseek-ai/dsh-session/types'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session/types'
 import type { SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
@@ -32,8 +33,8 @@ const putSchema = z.object({ sessionId: z.string().min(1), item: itemSchema })
 const deleteSchema = z.object({ sessionId: z.string().min(1), messageId: z.string().min(1) })
 
 /**
- * Plain-JSON projection state. Both collections are ordered arrays so any
- * message id, including object-prototype names, is ordinary data that
+ * Plain-JSON projection state. Feedback items are stored as an ordered array so
+ * any message id, including object-prototype names, is ordinary data that
  * survives a JSON round trip.
  */
 export interface MessageFeedbackState {
@@ -41,57 +42,26 @@ export interface MessageFeedbackState {
   readonly owner: string
   /** Current feedback items in first-insertion order. */
   readonly items: ProjectedItem[]
-  /** Ids of assistant messages this log offered as accepted surface appends, in log order. */
-  readonly targets: string[]
-}
-
-/** Memoized target membership index keyed by immutable `targets` array identity for O(1) duplicate checks. */
-const targetIndexCache = new WeakMap<readonly string[], Set<string>>()
-
-function targetIndexOf(targets: readonly string[]): Set<string> {
-  let index = targetIndexCache.get(targets)
-  if (index === undefined) {
-    index = new Set(targets)
-    targetIndexCache.set(targets, index)
-  }
-  return index
 }
 
 /**
- * Effective feedback and ratable assistant messages as one Session
- * projection. The registry folds each committed event once; an event of
- * another Session's feedback (an inherited prefix), an assistant message that
- * is not an accepted append or carries no projected message, and any
- * unrelated event return the same state reference.
+ * Effective feedback as one Session projection. The registry folds each
+ * committed feedback event once; foreign-owner events (an inherited prefix) and
+ * all non-feedback events return the exact same state reference.
  */
 export const messageFeedbackProjection = {
   key: 'messageFeedback',
-  stateVersion: 1,
+  stateVersion: 2,
   stateSchema: z.object({
     owner: z.string().min(1),
     items: z.array(itemSchema),
-    targets: z.array(z.string().min(1)),
   }),
   init: (header: SessionHeader, _inheritedEventCount: SessionLogOffset): MessageFeedbackState => ({
     owner: header.id,
     items: [],
-    targets: [],
   }),
   apply: (state: MessageFeedbackState, event: SessionEvent): MessageFeedbackState => {
     switch (event.type) {
-      case 'assistant/message': {
-        if (!isAppendSurfaceEvent(event)) return state
-        const messageId = deriveEventMessage(event)?.id
-        if (messageId === undefined) return state
-        const index = targetIndexOf(state.targets)
-        if (index.has(messageId)) return state
-        const nextTargets = [...state.targets, messageId]
-        // Transfer the Set to the successor array; prior immutable snapshots rebuild lazily if ever revisited.
-        index.add(messageId)
-        targetIndexCache.delete(state.targets)
-        targetIndexCache.set(nextTargets, index)
-        return { ...state, targets: nextTargets }
-      }
       case 'feedback/message-put': {
         putSchema.parse(event.data)
         if (event.data.sessionId !== state.owner) return state

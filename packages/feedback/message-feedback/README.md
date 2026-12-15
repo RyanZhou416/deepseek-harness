@@ -62,7 +62,7 @@ A per-Session queue serializes operations within one service instance. Disposal 
 | File | Role |
 |---|---|
 | [`src/index.ts`](src/index.ts) | Remote service, payload validation, and live Session durability checks |
-| [`src/message-feedback-projection.ts`](src/message-feedback-projection.ts) | Package-internal `messageFeedback` Session projection: the pure `init`/`apply` fold of effective items and ratable assistant-message ids |
+| [`src/message-feedback-projection.ts`](src/message-feedback-projection.ts) | Package-internal `messageFeedback` Session projection: the pure `init`/`apply` fold of effective feedback items |
 | [`src/types.ts`](src/types.ts) | Requests, results, and Session event declarations; types only |
 
 See the [feedback subsystem](../../../docs/subsystems/feedback.md), [Session persistence](../../../docs/subsystems/persistence.md), and [browser consumer](../../client/ui-message-feedback/README.md) for their respective APIs.
@@ -93,7 +93,7 @@ Independent. Feedback does not change the model request prefix.
 - **Live Session resolution:** `put`, `delete`, and `list` resolve the wire id themselves: an attached Session answers directly, and any other id goes through `ctx.sessionController`, whose optional service a composition may omit, leaving only attached Sessions addressable. A subagent child whose Agent has stopped cannot be resolved and stays unratable. A resumed Session stays resident until the Host exits. A `session/flush` listener that resolves without persisting its Session is accepted without detection.
 - **Trusted callers:** requests contain no authenticated actor or audit identity. Deployments must protect the Host gateway.
 - **Telemetry export:** for all users and providers, including `deepseek-official`, the shipped OTel backend in `FEEDBACK_ONLY` releases the complete canonical prefix only after new own explicit text feedback, rating, note, or category edits, or withdrawal appended to a live Session. The prefix includes context and verbatim notes; later records wait for the next feedback, feedback already in storage never authorizes capture, and `DISABLED` prevents capture. Deployments own redaction; see the [OTel export policy](../../session/session-telemetry-otel/README.md).
-- **Projection cost:** effective items and ratable assistant-message ids are host-only state of the `messageFeedback` Session projection the service registers at startup. The registry folds each committed event once; `put` checks its target against that state, and `put`, `delete`, and `list` read the existing items from it without scanning the log in the service. Nothing from this projection is added to client snapshots or Session summaries, and there is no cache or cold-read path.
+- **Projection cost:** effective feedback items are host-only state of the `messageFeedback` Session projection the service registers at startup. The registry folds only committed feedback events, keeping projection checkpoints O(feedback items) instead of retaining every assistant message id; `put` validates its target directly against the live Session, and `put`, `delete`, and `list` read existing items from the projection without scanning the log. Nothing from this projection is added to client snapshots or Session summaries, and there is no cache or cold-read path.
 - **Retention:** `maxNoteBytes` limits one note, not aggregate log size or mutation count.
 
 <a id="dev-note"></a>
