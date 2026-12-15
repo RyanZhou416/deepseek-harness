@@ -146,6 +146,8 @@ export function createWindowsProcessInspector(
 }
 
 /** Terminate one Windows process tree with taskkill, contained like POSIX group signalling. */
+const WINDOWS_TASKKILL_TIMEOUT_MS = 2_000
+
 function taskkillTree(pid: number, force: boolean): void {
   if (pid <= 0) return
   // Outcome deliberately unchecked: an already-absent tree, exit races, and a
@@ -153,6 +155,7 @@ function taskkillTree(pid: number, force: boolean): void {
   spawnSync('taskkill', ['/PID', String(pid), '/T', ...(force ? ['/F'] : [])], {
     stdio: 'ignore',
     windowsHide: true,
+    timeout: WINDOWS_TASKKILL_TIMEOUT_MS,
   })
 }
 

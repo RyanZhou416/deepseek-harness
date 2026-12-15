@@ -37,7 +37,7 @@ import { startFoldWorkerChannel } from './foldWorker'
 
 export const name = 'dsh-context'
 
-const OVERVIEW_WARM_DELAY_MS = 100
+const OVERVIEW_WARM_DELAY_MS = 2_000
 
 export const inject = ['sessionProjections']
 
@@ -88,16 +88,22 @@ export function apply(ctx: Context, config: Config): void {
     if (warmTimer !== null) clearTimeout(warmTimer)
     warmTimer = null
   }, 'dsh-context: overview warm schedule')
-  const backfill = watchActivityBackfill(ctx, coldReads, undefined, {
+  let backfill: ReturnType<typeof watchActivityBackfill> | null = null
+  backfill = watchActivityBackfill(ctx, coldReads, undefined, {
     ownCache: cache,
     config,
     autoStart: true,
     ...resolveBackfillDelays(config),
     onStart: () => { catalog.ensure() },
     onChange: () => {
+      // Do not rebuild the full overview corpus after every single backfilled
+      // session while a multi-thousand-session pass is still running; warm once
+      // the pass pauses or completes, or after standalone live changes settle.
+      if (backfill?.coverage().running === true) return
       if (warmTimer !== null) return
       warmTimer = setTimeout(() => {
         warmTimer = null
+        if (backfill?.coverage().running === true) return
         void overview?.warm()
       }, OVERVIEW_WARM_DELAY_MS)
       ;(warmTimer as { unref?: () => void }).unref?.()

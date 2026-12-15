@@ -203,8 +203,7 @@ export class ModelDirectory {
         : existingCurrent ?? (catalog.status === 'refreshing' && projected !== undefined
           ? (projected.next ?? defaultSelection ?? null)
           : null)
-      const projectionUnavailable = catalog.status === 'ready'
-        && catalog.value !== null
+      const projectionUnavailable = catalog.value !== null
         && projected === undefined
         && this.projectionSync.availability.getSnapshot().state === 'unavailable'
       this.store.set({

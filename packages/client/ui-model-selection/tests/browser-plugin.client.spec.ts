@@ -545,6 +545,13 @@ describe('ui-model-selection dual entry', () => {
         })
       })
       expect(b.exactProjectionRequests).toEqual([])
+      // A background catalog refresh must not bounce an opening-absent session back into loading.
+      b.remote.emit('credentials/record-updated', ['deepseek-official', 1])
+      expect(face.directory.getSnapshot()).toMatchObject({
+        current: null,
+        groups: GROUPS,
+        status: 'ready',
+      })
       await b.ctx.modelDirectories.directoryFor(sid('cold')).load()
       expect(b.exactProjectionRequests).toEqual([sid('cold')])
       opened.setAvailability({ state: 'loading', reason: 'opening-absent' })

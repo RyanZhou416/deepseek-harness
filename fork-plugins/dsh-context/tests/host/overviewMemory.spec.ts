@@ -446,21 +446,28 @@ describe('overview memory: disk cache, idle release, incremental updates', () =>
     harness.dispose()
   })
 
-  test('an offline deletion is pruned on the initial warm-cache load', async () => {
+  test('an offline deletion is pruned on the initial warm-cache load without rewriting unchanged records', async () => {
     const harness = await identityBoot({ records: [recordOf('a')] })
     harness.state.cachedSessions.set('a', hostSessionOf('a', { tokens: 10 }))
     harness.state.cachedSessions.set('b', hostSessionOf('b', { tokens: 20 }))
     harness.state.cachedIdentities.set('a', identityOf('a'))
     harness.state.cachedIdentities.set('b', identityOf('b'))
+    let retain: ReadonlySet<string> | undefined
+    const save = harness.cache.save.bind(harness.cache)
+    harness.cache.save = async (records, ids) => {
+      retain = ids
+      return await save(records, ids)
+    }
     const first = await call(harness, { part: 'summary' })
     assert.equal(summaryOf(first).sessions, 1)
     assert.deepEqual(harness.calls.cached, [])
     assert.equal(harness.cache.saveCalls, 1)
-    assert.deepEqual(harness.state.savedRecords.map(record => record.session.id), ['a'])
+    assert.deepEqual(harness.state.savedRecords, [])
+    assert.deepEqual([...retain ?? []], ['a'])
     harness.dispose()
   })
 
-  test('an equal-size corpus replacement prunes the removed id', async () => {
+  test('an equal-size corpus replacement prunes the removed id and saves only newly rebuilt records', async () => {
     const harness = await identityBoot({ values: { a: valuesOf(10), b: valuesOf(20), c: valuesOf(30) } })
     seedIdentities(harness)
     harness.state.captureIdentities.set('c', identityOf('c'))
@@ -475,7 +482,7 @@ describe('overview memory: disk cache, idle release, incremental updates', () =>
     const replaced = await call(harness, { part: 'summary' })
     assert.equal(summaryOf(replaced).sessions, 2)
     assert.equal(harness.cache.saveCalls, 2)
-    assert.deepEqual(harness.state.savedRecords.map(record => record.session.id).sort(), ['b', 'c'])
+    assert.deepEqual(harness.state.savedRecords.map(record => record.session.id), ['c'])
     assert.deepEqual([...retain ?? []].sort(), ['b', 'c'])
     await harness.dispose()
   })

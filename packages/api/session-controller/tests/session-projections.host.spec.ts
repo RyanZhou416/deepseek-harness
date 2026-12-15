@@ -23,6 +23,7 @@ import type { Session, SessionEvent, SessionHeader, UserMessage } from '@deepsee
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
+import { SessionControlController } from '../src/control.ts'
 import type { SessionProjectionSummaryExcluded } from '@deepseek-ai/dsh-session-projection/types'
 import SessionProjectionCache, { projectionCacheDomainSpec } from '@deepseek-ai/dsh-session-projection-cache'
 import { titleProjectionDefinition } from '@deepseek-ai/dsh-session-title'
@@ -932,7 +933,7 @@ describe('session.list projections column', () => {
     vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
     await ctx.sessionProjections.register({
       ...internalCountUnit(),
-      apply: (_state, event) => { if (event.type === 'user/message') throw new Error('host-only unit stopped'); return 0 },
+      apply: (_state: number, event: SessionEvent) => { if (event.type === 'user/message') throw new Error('host-only unit stopped'); return 0 },
     })
     const proxy = await remote(ctx)
     await new Promise(resolve => setTimeout(resolve, 0))
@@ -1193,5 +1194,82 @@ describe('Session control projection frames', () => {
     const projection = frames.find(frame => frame.type === 'projection')
     expect(projection).toBeDefined()
     expect(JSON.stringify(projection)).not.toContain('test/summary-excluded')
+  })
+
+  it('exposes live control-stream summary projections when a resumed non-empty Session is created', async () => {
+    const { ctx } = await harness(true)
+    const proxy = await remote(ctx)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const abort = new AbortController()
+    const iterator = proxy.control(abort.signal)[Symbol.asyncIterator]()
+    const baseline = await iterator.next()
+    expect(baseline.done).toBe(false)
+    const next = iterator.next()
+    const resumedId = brandString<SessionId>('resumed-cold-session')
+    const resumed = await createLiveSession(ctx, {
+      id: resumedId,
+      meta: { cwd: '/workspace' },
+      seed: [{
+        type: 'user/message',
+        seq: SessionSeq(0),
+        time: 100,
+        surfaceOp: 'append',
+        data: createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } }),
+      }],
+    })
+    const pushed = await next
+    expect(pushed.done).toBe(false)
+    if (pushed.done || pushed.value.type !== 'projection') {
+      throw new Error('expected a projection frame after resumed session/created')
+    }
+    expect(pushed.value.sessionId).toBe(resumed.id)
+    expect(pushed.value.seq).toBe(SessionSeq(1))
+    expect(pushed.value.changes.some(change => change.key === 'sessionListMetadata')).toBe(true)
+    // Empty summary key set (all excluded) emits no frame on resumed session/created.
+    const emptyAbort = new AbortController()
+    const emptyControl = new SessionControlController(ctx, new Set(ctx.sessionProjections.summaryKeys()))
+    const emptyIter = emptyControl.control(emptyAbort.signal)[Symbol.asyncIterator]()
+    await emptyIter.next()
+    const quietId = brandString<SessionId>('resumed-cold-excluded')
+    await createLiveSession(ctx, {
+      id: quietId,
+      meta: { cwd: '/workspace' },
+      seed: [{
+        type: 'user/message',
+        seq: SessionSeq(0),
+        time: 101,
+        surfaceOp: 'append',
+        data: createUserMessage({ content: [{ type: 'text', text: 'quiet' }], source: { kind: 'user' } }),
+      }],
+    })
+    emptyAbort.abort()
+    expect((await emptyIter.next()).done).toBe(true)
+
+    // A summary unit that stops during seed fold does not throw out of session/created.
+    await ctx.sessionProjections.register({
+      key: 'test/failing-summary' as never,
+      stateVersion: 1,
+      stateSchema: z.number(),
+      init: () => 0,
+      apply: (_state: number, event: SessionEvent) => {
+        if (event.type === 'user/message') throw new Error('summary fold failed')
+        return 0
+      },
+      wire: { viewSchema: z.number(), view: (state: number) => state },
+    } as never)
+    const failingId = brandString<SessionId>('resumed-cold-failing')
+    await createLiveSession(ctx, {
+      id: failingId,
+      meta: { cwd: '/workspace' },
+      seed: [{
+        type: 'user/message',
+        seq: SessionSeq(0),
+        time: 102,
+        surfaceOp: 'append',
+        data: createUserMessage({ content: [{ type: 'text', text: 'boom' }], source: { kind: 'user' } }),
+      }],
+    })
+    abort.abort()
+    await iterator.return?.()
   })
 })

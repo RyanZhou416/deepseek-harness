@@ -528,9 +528,10 @@ export function watchOverviewRoute(
           feed.rows = rows
           feed.rowsRevision = built.incomplete > 0 ? '' : expectedRowsRevision
           if (identityMode) {
-            const fullSave = coldFeedLoad || [...previousSessions.keys()].some(id => !built.reusableSessions.has(id))
-            if ((fullSave || dirty.size > 0 || built.rebuilt > 0)
-              && !await saveCache(coldIds, fullSave, fullSave ? coldIds : new Set([...dirty, ...built.rebuiltIds]))) {
+            const prune = coldFeedLoad || [...previousSessions.keys()].some(id => !built.reusableSessions.has(id))
+            const changedIds = new Set([...dirty, ...built.rebuiltIds])
+            if ((prune || changedIds.size > 0)
+              && !await saveCache(coldIds, prune, changedIds)) {
               backfill.request()
             }
           }

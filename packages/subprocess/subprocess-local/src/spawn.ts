@@ -112,6 +112,9 @@ export function killGroup(pid: number | undefined, sig: NodeJS.Signals): void {
   }
 }
 
+/** Upper bound on synchronous Windows taskkill fallback so a hung process tree cannot stall the Host main thread indefinitely. */
+const DEFAULT_TASKKILL_SYNC_TIMEOUT_MS = 2_000
+
 /**
  * Terminate one Windows process tree with `taskkill /T /F`. Contained like
  * POSIX group signalling — delivery races tree exit, so an absent tree, a
@@ -127,7 +130,28 @@ export function taskkillProcessTree(pid: number | undefined): void {
   spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
     stdio: 'ignore',
     windowsHide: true,
+    timeout: DEFAULT_TASKKILL_SYNC_TIMEOUT_MS,
   })
+}
+
+/**
+ * Terminate one Windows process tree asynchronously during normal runtime so
+ * cancelling or timing out a subprocess never blocks the Host event loop.
+ */
+function taskkillProcessTreeAsync(pid: number): void {
+  /* v8 ignore start -- fire-and-forget Windows runtime helper; exercised on win32 hosts while tests inject internals.taskkill. */
+  if (pid <= 0) return
+  try {
+    const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+      stdio: 'ignore',
+      windowsHide: true,
+    })
+    killer.on('error', () => { /* missing taskkill binary or spawn race is non-fatal */ })
+    killer.unref()
+  } catch (_spawnFailed) {
+    // Missing taskkill binary or spawn race leaves idempotent teardown intact.
+  }
+  /* v8 ignore stop */
 }
 
 /**
@@ -214,6 +238,7 @@ function fallbackOwner(
   pid: number | undefined,
   child: ChildProcess,
   taskkill: (pid: number) => void,
+  taskkillSync: (pid: number) => void,
   linuxGroupLiveMember: (processGroupId: number, knownMember: number | undefined) => number | false | undefined,
   direct: Promise<SubprocessOutcome>,
 ): BoundProcessOwner {
@@ -267,7 +292,7 @@ function fallbackOwner(
     },
     terminateForHostExit: () => {
       if (stopped) return
-      signalTree(platform, pid, 'SIGKILL', child, taskkill)
+      signalTree(platform, pid, 'SIGKILL', child, taskkillSync)
     },
   }
 }
@@ -503,6 +528,7 @@ export function spawnSubprocess(spec: SubprocessSpawnSpec, internals: SpawnInter
     platform,
     pid,
     child,
+    internals.taskkill ?? taskkillProcessTreeAsync,
     internals.taskkill ?? taskkillProcessTree,
     internals.linuxProcessGroupLiveMember ?? linuxProcessGroupLiveMember,
     direct,

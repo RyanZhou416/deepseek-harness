@@ -52,6 +52,26 @@ export class SessionControlController {
     }, {
       filter: (_session, key) => this.streams.size > 0 && this.summaryKeys().has(key),
     })
+    // A cold Session resumed after a window-first open (for example an older
+    // record whose projection checkpoint was lightened) already has durable
+    // events but emits no new event at activation; broadcast its summary keys
+    // so connected Clients receive modelSelection and metadata without a full
+    // on-demand projection read.
+    ctx.on('session/created', (session) => {
+      if (this.streams.size === 0 || session.seq === 0) return
+      const keys = this.summaryKeys() as ReadonlySet<Extract<keyof SessionProjectionMap, string>>
+      const snapshot = ctx.sessionProjections.getProjections(session, keys)
+      if ('error' in snapshot) return
+      const hinted = ctx.sessionProjections.hintValues(snapshot.values) as SessionProjectionValues
+      const changes = Object.entries(hinted).map(([key, val]) => ({ key, val })) as SessionProjectionUpdate['changes']
+      if (changes.length === 0) return
+      this.broadcast({
+        type: 'projection',
+        sessionId: session.id,
+        seq: snapshot.asOfSeq,
+        changes,
+      })
+    })
     if (activeWork !== undefined) {
       const disposeWork = activeWork.onChange((sessionId, work: SessionActiveWork) => {
         this.broadcast({
