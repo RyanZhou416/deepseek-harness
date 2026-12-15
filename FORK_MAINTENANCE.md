@@ -2633,3 +2633,26 @@ Vendors `dsh-llm-antigravity-acp` (based on upstream `0.4.0`, cohort-pinned to `
 **Preservation rule.** Keep `autoPatch: false` by default and never promote nominal ACP `usage_update.size` above the official 512K subscription ceiling; always classify `context deadline exceeded` as `TIMEOUT` and `context canceled` as `TRANSPORT` ahead of `CONTEXT_WINDOW_EXCEEDED`; never drop a `compact-checkpoint` message during replay truncation; keep each replay prompt chunk below `LOCKED_REPLAY_BUDGET_BYTES` when `agy` is unmodified; keep `conv.opening = true`, `conv.replayingPrelude = true`, and `conv.turn = undefined` during prelude chunks; and keep `AGY_CLI_AUTO_COMPACT_OVERRIDE` user-overridable via `accounts[].env`.
 
 **Focused verification.** `node --import ./test/register.mjs --test test/compaction-replay.test.mjs`, `vitest run scripts/fork-plugins-build.spec.ts`, `run-oxlint.ts`, `verify-export-jsdoc.ts`, `pnpm run build:check`, and `git diff --check`.
+
+### Large-session compaction stability & Antigravity multi-generation usage accuracy
+
+Fixes three long-session failure modes observed in production sessions (`session-4c235ac8` and `session-542e4881`):
+
+- **Overflow-safe prefix prepending (`packages/core/session-store/src/index.ts`).** Replaces `this.log.splice(0, 0, ...prefix)` in `materializePrefix()` with `const tail = this.log.splice(0)` and explicit `for` loops so materializing >100k events never hits V8's argument-count `Maximum call stack size exceeded`.
+- **Early lock-boundary termination & futile lone-checkpoint guard (`packages/compaction/compaction-basic/src/{region.ts,index.ts}`).** `inspectCompactionEntryState()` / `assertCompactionInactive()` stop scanning backwards once both open-turn and compaction-entry states are known (treating `compaction/end` and `session/end-seed` as settled lock boundaries) instead of materializing huge trimmed prefixes. `isFutileCheckpointOnlyRange()` stops `compactPressure()` from repeatedly re-summarizing a lone `compact-checkpoint` node when even deleting it entirely cannot drop below threshold (`totalTokens - node.tokens >= thresholdTokens`), letting the next model call proceed and refresh the `token-meter` anchor.
+- **Surviving-generation usage reporting (`fork-plugins/dsh-llm-antigravity-acp/src/runtime.js`).** In `summarizeStepBatchUsage()`, multi-generation batches take `lastStep.outputTokens`, `lastStep.thoughtTokens`, and `lastStep.streamSeconds` rather than summing discarded/aborted internal retries (which previously injected phantom 256K output tokens into `token-meter`).
+
+**Preservation rule.** Never use variadic `splice(0, 0, ...prefix)` on unbounded session prefixes; keep `compaction/end` and `session/end-seed` as settled lock boundaries in `inspectCompactionEntryState()`; only treat a single-node `compact-checkpoint` range as futile when `measurement.totalTokens - node.tokens >= thresholdTokens` (never skip genuinely oversized checkpoints that can compress below threshold); and never sum discarded generation outputs into surviving step usage.
+
+**Focused verification.** `node --import ./fork-plugins/dsh-llm-antigravity-acp/test/register.mjs --test ./fork-plugins/dsh-llm-antigravity-acp/test/*.test.mjs` (10/10), `vitest run packages/compaction/compaction-basic/tests packages/core/session-store/tests/session.spec.ts` (269/269, 100% coverage on modified files), `run-oxlint.ts`, `verify-export-jsdoc.ts`, `tsx scripts/build.ts --scope typecheck` (5/5), and `git diff --check`.
+
+### Configurable initial visible Sessions per Workspace (`packages/client/ui-workspace`)
+
+Replaces the hardcoded 5-row per-Workspace sidebar watermark with a live-synced Host preference (`initialVisibleSessions`, default `5`, `0` = expand all):
+
+- **Host Config & General → Display setting (`src/{defaults.ts,types.ts,index.ts}`, `src/client/{SessionLimitSettingsRow.tsx,SessionLimitSettingsRow.module.css,index.ts,locales.ts}`).** Declares `initialVisibleSessions: z.natural().default(5).volatile()` on `ui-workspace` `Config` and registers `SessionLimitSettingsRow` into `settings.general.group.display.item` (all 8 locales) via `configForms`.
+- **Sidebar watermark wiring (`src/client/rows/WorkspaceBrowser.tsx`, `src/client/contract/slots.ts`).** Maps `0` to `Infinity` (showing all Sessions with no overflow button), uses positive values for both the initial row count and **Show more** step size, and resets transient watermarks immediately when the setting changes.
+
+**Preservation rule.** Keep `DEFAULT_INITIAL_VISIBLE_SESSIONS = 5` as the schema default and `0` mapped to `Infinity`; reset transient per-group watermarks when `baseWatermark` changes so live edits take effect immediately.
+
+**Focused verification.** `vitest run packages/client/ui-workspace/tests` (613/613, 100% coverage on `defaults.ts`, `index.ts`, and `SessionLimitSettingsRow.tsx`), `run-oxlint.ts`, `verify-export-jsdoc.ts`, `verify-client-ui-i18n.ts`, `verify-package-dependencies.ts`, `verify-translation-pairing.ts`, `tsx scripts/build.ts --scope typecheck` (5/5), and `git diff --check`.

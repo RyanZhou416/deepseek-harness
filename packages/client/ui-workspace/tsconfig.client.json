@@ -22,6 +22,9 @@
       "path": "../ui-session-status/tsconfig.client.json"
     },
     {
+      "path": "../ui-settings/tsconfig.client.json"
+    },
+    {
       "path": "../../preset/agent-preset-registry"
     },
     {

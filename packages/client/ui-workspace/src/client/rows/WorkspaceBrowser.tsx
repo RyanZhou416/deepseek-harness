@@ -42,6 +42,7 @@ import {
 import { ProjectRowItem, SearchResultItem, SessionNodeItem } from './Rows.tsx'
 import { FLAT_SESSION_ORDER_KEY, type SessionGroupBy } from '../stores.ts'
 import { WorkspacePickFlow } from '../WorkspacePicker.tsx'
+import { DEFAULT_INITIAL_VISIBLE_SESSIONS } from '../../defaults.ts'
 import css from './WorkspaceBrowser.module.css'
 
 /**
@@ -53,8 +54,6 @@ const EXPAND_SLIDE_MS = 300
 const SEARCH_DEBOUNCE_MS = 250
 /** `session.search` wire bound, measured in JavaScript UTF-16 code units. */
 const SEARCH_QUERY_MAX_CODE_UNITS = 500
-/** Non-blank Session rows visible per Workspace while no Session raises its watermark. */
-const SESSION_WATERMARK_BASE = 5
 /** Highest watermark that attention-bearing Sessions raise automatically; Show more and search reveals may exceed it. */
 const SESSION_WATERMARK_AUTO_MAX = 50
 
@@ -100,10 +99,11 @@ function requiredWatermark(
 function raiseWatermarks(
   marks: Readonly<Record<string, number>>,
   required: ReadonlyMap<string, number>,
+  baseWatermark: number,
 ): Readonly<Record<string, number>> {
   let raised = marks
   for (const [key, watermark] of required) {
-    if (watermark > (raised[key] ?? SESSION_WATERMARK_BASE)) raised = { ...raised, [key]: watermark }
+    if (watermark > (raised[key] ?? baseWatermark)) raised = { ...raised, [key]: watermark }
   }
   return raised
 }
@@ -297,6 +297,8 @@ type SessionTreeProps = Pick<
   revealSessionId?: SessionId | undefined
   /** Acknowledge that the chosen Session row has been revealed. */
   onSessionRevealed: (sessionId: SessionId) => void
+  /** Resolved initial non-blank Session watermark per expanded Workspace (`Infinity` expands all). */
+  baseWatermark: number
 }
 
 /** The list-empty placeholder — a glyph over the text; the archived-only view names its filter and offers the way back. */
@@ -359,7 +361,7 @@ function SessionTree({
   insertWorkspaceBefore,
   nestWorkspaces, groupExpansion, setGroupExpanded,
   setSessionOrder, home, t,
-  revealSessionId, onSessionRevealed, shortcuts,
+  revealSessionId, onSessionRevealed, shortcuts, baseWatermark,
 }: SessionTreeProps) {
   const panelActive = usePanelInfo(info => info.activePanelId !== null)
   const statuses = useSessionStatus(s => s)
@@ -374,6 +376,12 @@ function SessionTree({
   const [storedWatermarks, setStoredWatermarks] = useState<Readonly<Record<string, number>>>({})
   // Advances on user-driven watermark changes so AnimatedRows settles them; automatic raises animate.
   const [watermarkMotionKey, setWatermarkMotionKey] = useState(0)
+  const [lastBaseWatermark, setLastBaseWatermark] = useState(baseWatermark)
+  if (lastBaseWatermark !== baseWatermark) {
+    setLastBaseWatermark(baseWatermark)
+    if (Object.keys(storedWatermarks).length > 0) setStoredWatermarks({})
+    setWatermarkMotionKey(key => key + 1)
+  }
   // Transient drag marker state; the selected mode owns the resulting order.
   const [drag, setDrag] = useState<DragState | null>(null)
   const sessionDropCommitted = useRef(false)
@@ -423,7 +431,7 @@ function SessionTree({
       }
     }
   }, [groupExpansion, parents, revealGroup, setGroupExpanded])
-  const baselines = new Map(groups.map(group => [group.key, Math.max(SESSION_WATERMARK_BASE, requiredWatermark(
+  const baselines = new Map(groups.map(group => [group.key, Math.max(baseWatermark, requiredWatermark(
     group.sessions,
     current,
     group.key === revealGroup ? revealSessionId : undefined,
@@ -437,9 +445,9 @@ function SessionTree({
   }
   // A group hidden by a folded ancestor keeps its own expansion and rows but must not raise its watermark.
   const requiredWatermarks = new Map([...baselines].filter(([key]) => !underFoldedAncestor(key)))
-  const sessionWatermarks = raiseWatermarks(storedWatermarks, requiredWatermarks)
+  const sessionWatermarks = raiseWatermarks(storedWatermarks, requiredWatermarks, baseWatermark)
   // Raising during render keeps the watermark monotonic without committing a lower frame first.
-  if (sessionWatermarks !== storedWatermarks) setStoredWatermarks(marks => raiseWatermarks(marks, requiredWatermarks))
+  if (sessionWatermarks !== storedWatermarks) setStoredWatermarks(marks => raiseWatermarks(marks, requiredWatermarks, baseWatermark))
   const dropWatermarks = useCallback((drop: (key: string) => boolean): void => {
     if (!Object.keys(storedWatermarks).some(drop)) return
     setStoredWatermarks(marks => Object.fromEntries(Object.entries(marks).filter(([key]) => !drop(key))))
@@ -457,7 +465,7 @@ function SessionTree({
       ? ungroupedSessionIds
       : workspaces.find(workspace => workspace.workspaceId === activeDrag.accountKey)?.sessionIds
     if (accountSessionIds === undefined) return
-    const renderedSessions = watermarkRows(group.sessions, sessionWatermarks[group.key] ?? SESSION_WATERMARK_BASE).rows
+    const renderedSessions = watermarkRows(group.sessions, sessionWatermarks[group.key] ?? baseWatermark).rows
     const nextOrder = sessionDragOrder(accountSessionIds, renderedSessions, activeDrag, over)
     if (nextOrder !== undefined) setSessionOrder(activeDrag.accountKey, nextOrder)
   }
@@ -507,8 +515,8 @@ function SessionTree({
     const workspaceId = group.workspaceId
     const children = childrenByParent.get(group.key) ?? []
     const compatibleDrag = workspaceDrag !== null && parents.get(workspaceDrag.workspaceId) === parents.get(group.key)
-    const watermark = sessionWatermarks[group.key] ?? SESSION_WATERMARK_BASE
-    const collapsed = watermarkRows(group.sessions, baselines.get(group.key) ?? SESSION_WATERMARK_BASE)
+    const watermark = sessionWatermarks[group.key] ?? baseWatermark
+    const collapsed = watermarkRows(group.sessions, baselines.get(group.key) ?? baseWatermark)
     const visible = watermarkRows(group.sessions, watermark)
     const sessionsExpanded = visible.hiddenCount === 0
     rowKeys.push(`workspace:${group.key}`)
@@ -667,7 +675,7 @@ function SessionTree({
               }
               setStoredWatermarks(marks => ({
                 ...marks,
-                [group.key]: visible.hiddenCount <= SESSION_WATERMARK_BASE ? Infinity : watermark + SESSION_WATERMARK_BASE,
+                [group.key]: visible.hiddenCount <= baseWatermark ? Infinity : watermark + baseWatermark,
               }))
               setWatermarkMotionKey(key => key + 1)
             }}
@@ -957,6 +965,7 @@ export function WorkspaceBrowser({
   useHostInfo,
   useShortcuts,
   useWorkspaceShortcuts,
+  useInitialVisibleSessions,
   requestSearch,
   requestAddWorkspace,
   closeAddWorkspace,
@@ -969,6 +978,10 @@ export function WorkspaceBrowser({
   const searchShortcut = shortcuts.find(row => row.id === 'session.search')
   const addShortcut = shortcuts.find(row => row.id === 'workspace.add')
   const shortcutState = useWorkspaceShortcuts(state => state)
+  const configuredVisibleSessions = useInitialVisibleSessions(value => value)
+  const baseWatermark = configuredVisibleSessions === 0
+    ? Infinity
+    : (configuredVisibleSessions ?? DEFAULT_INITIAL_VISIBLE_SESSIONS)
   // Ordering remains live while the rail or search replaces the list body.
   const list = useSessions(state => state)
   const storedWorkspaces = useWorkspaces(state => state.items)
@@ -1468,6 +1481,7 @@ export function WorkspaceBrowser({
                 revealSessionId={revealSessionId}
                 onSessionRevealed={acknowledgeSessionReveal}
                 home={home}
+                baseWatermark={baseWatermark}
                 t={t}
               />
             ))}

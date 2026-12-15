@@ -11,6 +11,14 @@ describe('ui-workspace host', () => {
     expect(() => Config({ recentViewLimit: 1.5 })).toThrow()
   })
 
+  it('shows five initial Sessions per Workspace by default, allows 0 for all, and rejects invalid limits', () => {
+    expect(Config({}).initialVisibleSessions?.get()).toBe(5)
+    expect(Config({ initialVisibleSessions: 0 }).initialVisibleSessions?.get()).toBe(0)
+    expect(Config({ initialVisibleSessions: 12 }).initialVisibleSessions?.get()).toBe(12)
+    expect(() => Config({ initialVisibleSessions: -1 })).toThrow()
+    expect(() => Config({ initialVisibleSessions: 2.5 })).toThrow()
+  })
+
   it('loads as an inert Loader entry that only declares its synced Config', async () => {
     const ctx = new Context()
     onTestFinished(() => ctx.fiber.dispose())
@@ -18,8 +26,9 @@ describe('ui-workspace host', () => {
     const fiber = ctx.plugin({
       Config,
       apply: (_ctx: Context, config: Config) => { received = config; apply() },
-    }, { recentViewLimit: 4 })
+    }, { recentViewLimit: 4, initialVisibleSessions: 0 })
     await expect(fiber.await()).resolves.toBeDefined()
     expect(received?.recentViewLimit.get()).toBe(4)
+    expect(received?.initialVisibleSessions.get()).toBe(0)
   })
 })

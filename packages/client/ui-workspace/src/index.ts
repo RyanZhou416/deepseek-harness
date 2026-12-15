@@ -5,7 +5,10 @@
  * fields are the live values the browser receives through its synced Config.
  */
 import z from '@deepseek-ai/schemastery'
+import { DEFAULT_INITIAL_VISIBLE_SESSIONS } from './defaults.ts'
 import type { WorkspaceNavigationConfig } from './types.ts'
+
+export { DEFAULT_INITIAL_VISIBLE_SESSIONS } from './defaults.ts'
 
 /** Live Workspace navigation preferences; the browser receives them through its synced Config. */
 export type Config = WorkspaceNavigationConfig
@@ -13,6 +16,7 @@ export type Config = WorkspaceNavigationConfig
 /** Live Workspace navigation preferences projected to the browser. */
 export const Config = z.object({
   recentViewLimit: z.natural().default(10).volatile(),
+  initialVisibleSessions: z.natural().default(DEFAULT_INITIAL_VISIBLE_SESSIONS).volatile(),
 })
 
 /** Register the browser plugin without Host behavior. */

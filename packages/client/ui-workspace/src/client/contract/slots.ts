@@ -292,6 +292,8 @@ export type WorkspaceBrowserInjected = {
     hostInfo: HostObservable<RemoteHostFacts>
     workspaceShortcuts: HostObservable<WorkspaceShortcutState>
     shortcuts: HostObservable<readonly ShortcutCatalogEntry[]>
+    /** Host-synced initial visible non-blank Sessions per expanded Workspace (`0` expands all). */
+    initialVisibleSessions: HostObservable<number | undefined>
   }
   /** Open the browser search and focus its input. */
   requestSearch: () => void

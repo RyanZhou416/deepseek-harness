@@ -125,6 +125,7 @@ function mount(overrides: Partial<WorkspaceBrowserProps> = {}) {
     useContextMenuOpener: selector => selector(null),
     useShortcuts: select => select([]),
     useWorkspaceShortcuts: bindSnapshotSelector(controls.state),
+    useInitialVisibleSessions: hook(undefined),
     requestSearch: controls.search,
     requestAddWorkspace: controls.add,
     closeAddWorkspace: controls.closeAdd,
@@ -2881,5 +2882,37 @@ describe('Workspace tree grouping', () => {
     dragEnd(alpha)
     expect(b.props.insertWorkspaceBefore).toHaveBeenCalledOnce()
     expect(b.props.insertWorkspaceBefore).toHaveBeenCalledWith(wid('alpha'), wid('gamma'))
+  })
+
+  it('honors initialVisibleSessions (0 expands all, custom count sets base & batch, and live updates reset watermarks)', () => {
+    const items = Array.from({ length: 8 }, (_, index) => summary(`session-${index + 1}`, 8 - index))
+    const limit = createSnapshotStore<number | undefined>(0)
+    const b = mount({
+      useSessions: hook(sessionState(items)),
+      useWorkspaces: hook(workspaceState([workspace('alpha', items.map(item => item.id))])),
+      useInitialVisibleSessions: bindSnapshotSelector(limit),
+    })
+    fireEvent.click(screen.getByText('alpha'))
+    // 0 shows every Session immediately without an overflow button.
+    expect(screen.getByText('session-8')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /展开其余|收起/ })).toBeNull()
+
+    // Switching live from 0 to 3 trims to 3 rows and offers expanding the remaining 5.
+    act(() => { limit.set(3) })
+    expect(screen.getByText('session-3')).toBeTruthy()
+    expect(screen.queryByText('session-4')).toBeNull()
+    expect(screen.getByRole('button', { name: '展开其余 5 个会话' })).toBeTruthy()
+
+    // Clicking Show more raises by 3 (3 -> 6), leaving 2 hidden.
+    fireEvent.click(screen.getByRole('button', { name: '展开其余 5 个会话' }))
+    expect(screen.getByText('session-6')).toBeTruthy()
+    expect(screen.queryByText('session-7')).toBeNull()
+    expect(screen.getByRole('button', { name: '展开其余 2 个会话' })).toBeTruthy()
+
+    // Live update while a manual watermark is stored resets stored watermarks immediately.
+    act(() => { limit.set(2) })
+    expect(screen.getByText('session-2')).toBeTruthy()
+    expect(screen.queryByText('session-3')).toBeNull()
+    expect(b.store.getSnapshot().groupExpansion).toEqual({ alpha: true })
   })
 })

@@ -44,6 +44,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 // Type-only: pulls the useSessionStatus root standard-hook merge.
 import type {} from '@deepseek-ai/dsh-client-ui-session-status/client'
+import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import {
   type ArchiveSessionInjected, type DirectoryFlowSlotName, type ForkSessionInjected, menuOpenStateFactory, type PinSessionInjected,
   type SessionArchiveConfirmInjected, type SessionArchiveConfirmRequest,
@@ -58,6 +59,11 @@ import { ArchiveSessionRowButton, SessionArchiveConfirmDialog } from './session-
 import { derive } from './session-actions/derived.ts'
 import { registerSessionMenus } from './session-actions/context-menus.tsx'
 import { PinSessionRowButton } from './session-actions/PinSession.tsx'
+import {
+  SessionLimitSettingsRow,
+  type SessionLimitSettingsRowInjected,
+  type WorkspaceSessionLimitSettings,
+} from './SessionLimitSettingsRow.tsx'
 import { SessionRenameDialog } from './session-actions/RenameSession.tsx'
 import { RowActionToast } from './session-actions/RowActionToast.tsx'
 import { registerToasts } from './toast/register.ts'
@@ -139,6 +145,8 @@ declare module '@deepseek-ai/dsh-api-session-controller/client' {
 
 /** Dictionary namespace owned by this plugin. */
 const NS = 'workspace'
+/** Host entry id whose `initialVisibleSessions` field the General settings row edits. */
+const WORKSPACE_SETTINGS_ENTRY = 'ui-workspace'
 
 /**
  * Required services (cordis fiber inject). The target slots are declared by
@@ -432,7 +440,8 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     closeAddWorkspace: shortcutControls.closeAdd,
     setDirectoryBusy: shortcutControls.directoryBusy,
     hooks: { workspaceActionRequest, contextMenuOpener: ctx.contextMenus.opener, directoryFlow: browserFlowSource, hostInfo,
-      workspaceShortcuts: shortcutControls.state, shortcuts: ctx.shortcuts.catalog },
+      workspaceShortcuts: shortcutControls.state, shortcuts: ctx.shortcuts.catalog,
+      initialVisibleSessions: config.initialVisibleSessions },
   })
   const pickerInjected = (directoryFlow: HostObservable<boolean>) => (): WorkspacePickerInjected => ({
     createWorkspace: input => workspaces.create(input),
@@ -502,6 +511,21 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     inject: pickerInjected(factoryFlowSource),
     locale: NS,
   }, WorkspacePickerFactory)
+  ctx.inject(['configForms'], (scope) => {
+    const form = scope.configForms.get<WorkspaceSessionLimitSettings>(WORKSPACE_SETTINGS_ENTRY)
+    scope.effect(() => scope.configForms.whileServed([WORKSPACE_SETTINGS_ENTRY], () =>
+      scope.slots.inject('settings.general.group.display.item', () => scope.slots.register({
+        name: 'settings.general.group.display.item',
+        id: 'initial-visible-sessions',
+        order: 20,
+        locale: NS,
+        inject: (): SessionLimitSettingsRowInjected => ({
+          hooks: { workspaceSettings: form },
+          setInitialVisibleSessions: count => form.set('initialVisibleSessions', count),
+        }),
+      }, SessionLimitSettingsRow)),
+    ), 'ui-workspace: initial visible sessions setting')
+  })
 }
 
 /**
