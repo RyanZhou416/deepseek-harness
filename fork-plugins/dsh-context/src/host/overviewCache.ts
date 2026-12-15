@@ -15,12 +15,12 @@ export const OVERVIEW_CACHE_FILE = 'overview-cache.v3'
 
 const LEGACY_CACHE_FILES = ['overview-cache.v1.json', 'overview-cache.v2.json']
 const SHARD_COUNT = 64
-const DEFAULT_DEBOUNCE_MS = 2_000
+const DEFAULT_DEBOUNCE_MS = 15_000
 const DEFAULT_STAT_CONCURRENCY = 16
 const DEFAULT_CAPTURE_CONCURRENCY = 4
 const DEFAULT_SHARD_CONCURRENCY = 4
 const DEFAULT_SHARD_READ_CONCURRENCY = 2
-const DEFAULT_MAX_PENDING_RECORDS = 256
+const DEFAULT_MAX_PENDING_RECORDS = 1024
 const DEFAULT_MAX_PENDING_BYTES = 8 * 1024 * 1024
 const DEFAULT_CAPACITY_WAIT_MS = 5_000
 
@@ -297,6 +297,19 @@ export function createOverviewCache(options: OverviewCacheOptions = {}): Overvie
       for (const descriptor of batch.records.values()) {
         if (descriptor.shard !== shard || prunedBy(batch, descriptor)) continue
         const incoming = JSON.parse(descriptor.json) as CanonicalRecord
+        if (incoming.identity === null) {
+          const existing = asRecord(merged.get(descriptor.id))
+          const existingIdentity = existing === null ? null : identityOf(existing.identity)
+          const existingSeq = optionalNumOf(asRecord(existing?.materialization)?.asOfSeq)
+          if (
+            existingIdentity !== null
+            && existingSeq === incoming.materialization.asOfSeq
+            && incoming.versions !== undefined
+            && sameVersions(parseVersions(existing?.versions), incoming.versions)
+          ) {
+            incoming.identity = existingIdentity
+          }
+        }
         merged.set(descriptor.id, incoming)
         changed = true
       }

@@ -1031,4 +1031,38 @@ describe('overview memory: disk cache, idle release, incremental updates', () =>
     assert.equal(summaryOf(recovered).sessions, 2)
     harness.dispose()
   })
+
+  test('idle wake-up after initial prune does not trigger another full-corpus retain save', async () => {
+    const harness = await identityBoot({ idleMs: 5 })
+    harness.state.cachedSessions.set('a', hostSessionOf('a', { tokens: 10 }))
+    harness.state.cachedSessions.set('b', hostSessionOf('b', { tokens: 20 }))
+    harness.state.cachedIdentities.set('a', identityOf('a'))
+    harness.state.cachedIdentities.set('b', identityOf('b'))
+    await call(harness, { part: 'summary' })
+    assert.equal(harness.cache.saveCalls, 1, 'initial cold load prunes once')
+    await sleep(20)
+    await call(harness, { part: 'summary' })
+    assert.equal(harness.cache.saveCalls, 1, 'subsequent idle wake-up skips redundant retain scan when nothing changed')
+    harness.dispose()
+  })
+
+  test('ownCache-folded sessions reload their durable identity and are not re-saved with null identity', async () => {
+    const harness = await identityBoot({ records: [recordOf('a')], values: { a: {} } })
+    harness.state.cachedSessions.set('a', hostSessionOf('a', { tokens: 10 }))
+    harness.state.cachedIdentities.set('a', null)
+    await call(harness, { part: 'summary' })
+    const savesBefore = harness.cache.saveCalls
+
+    // Simulate backfill folding 'a' directly into ownCache with a real durable identity.
+    const realIdentity = identityOf('a')
+    harness.state.cachedSessions.set('a', hostSessionOf('a', { tokens: 55 }))
+    harness.state.cachedIdentities.set('a', realIdentity)
+    harness.state.foldedVersion = 1
+    harness.state.foldedIds = ['a']
+    harness.state.workerFoldedIds = ['a']
+    const refreshed = await call(harness, { part: 'summary' })
+    assert.equal(summaryOf(refreshed).tokens, 55)
+    assert.equal(harness.cache.saveCalls, savesBefore, 'reloaded ownCache session is not redundantly re-saved')
+    harness.dispose()
+  })
 })

@@ -250,6 +250,7 @@ export function watchOverviewRoute(
   let identities = new Map<string, DurableIdentity | null>()
   let identitiesReady = false
   let sessionsReady = false
+  let prunedOnce = false
   let warm: Map<string, HostSession> | null = null
   let foldEpoch = 0
   let foldMarker = 0
@@ -498,7 +499,6 @@ export function watchOverviewRoute(
         if (feed.rows !== null && feed.rowsRevision === expectedRowsRevision && sessionsReady && dirty.size === 0) {
           rows = feed.rows
         } else {
-          const coldFeedLoad = !sessionsReady
           if (!sessionsReady) {
             const cachedSessions = await loadColdSessions(coldIds)
             for (const [id, session] of cachedSessions) feed.sessions.set(id, session)
@@ -506,9 +506,15 @@ export function watchOverviewRoute(
           }
           for (const id of dirty) feed.sessions.delete(id)
           const missing = workerFolded.filter(id => coldIds.has(id) && !feed.sessions.has(id))
-          if (missing.length > 0) {
-            const reloaded = await loadColdSessions(new Set(missing))
-            for (const [id, session] of reloaded) feed.sessions.set(id, session)
+          if (missing.length > 0 && identitiesReady) {
+            const reloaded = await cacheOf().load(new Set(missing))
+            for (const [id, identity] of reloaded.identities) {
+              if (identity !== null) identities.set(id, identity)
+            }
+            for (const [id, session] of reloaded.sessions) {
+              feed.sessions.set(id, session)
+              dirty.delete(id)
+            }
           }
           for (const entry of entries) {
             if (entry.live) continue
@@ -528,11 +534,15 @@ export function watchOverviewRoute(
           feed.rows = rows
           feed.rowsRevision = built.incomplete > 0 ? '' : expectedRowsRevision
           if (identityMode) {
-            const prune = coldFeedLoad || [...previousSessions.keys()].some(id => !built.reusableSessions.has(id))
+            const removed = [...previousSessions.keys()].some(id => !built.reusableSessions.has(id))
+            const prune = !prunedOnce || removed
             const changedIds = new Set([...dirty, ...built.rebuiltIds])
-            if ((prune || changedIds.size > 0)
-              && !await saveCache(coldIds, prune, changedIds)) {
-              backfill.request()
+            if (prune || changedIds.size > 0) {
+              if (await saveCache(coldIds, prune, changedIds)) {
+                if (prune) prunedOnce = true
+              } else {
+                backfill.request()
+              }
             }
           }
         }

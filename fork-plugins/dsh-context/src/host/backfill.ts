@@ -653,7 +653,10 @@ export function watchActivityBackfill(
                   sliceFaces, sessions, log, abort.signal, rest, pacing.now, budgetMs, resources === null,
                 )
                 slicedWorkMs = sliced.workMs
-                return sliced.outcome === 'done' ? await persist(sliced.snapshot, sliced.write) : sliced.outcome
+                if (sliced.outcome !== 'done') return sliced.outcome
+                const persisted = await persist(sliced.snapshot, sliced.write)
+                if (persisted === 'done' && resources !== null) viaWorker = true
+                return persisted
               }
               if (!await sourceIsCurrent()) return 'stale' as const
               const snapshot = (cache as unknown as ProjectionCacheLike).coldSnapshot(log.header, log.inheritedEventCount, log.events)

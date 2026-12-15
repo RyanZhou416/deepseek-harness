@@ -45,6 +45,18 @@ export interface MessageFeedbackState {
   readonly targets: string[]
 }
 
+/** Memoized target membership index keyed by immutable `targets` array identity for O(1) duplicate checks. */
+const targetIndexCache = new WeakMap<readonly string[], Set<string>>()
+
+function targetIndexOf(targets: readonly string[]): Set<string> {
+  let index = targetIndexCache.get(targets)
+  if (index === undefined) {
+    index = new Set(targets)
+    targetIndexCache.set(targets, index)
+  }
+  return index
+}
+
 /**
  * Effective feedback and ratable assistant messages as one Session
  * projection. The registry folds each committed event once; an event of
@@ -70,8 +82,15 @@ export const messageFeedbackProjection = {
       case 'assistant/message': {
         if (!isAppendSurfaceEvent(event)) return state
         const messageId = deriveEventMessage(event)?.id
-        if (messageId === undefined || state.targets.includes(messageId)) return state
-        return { ...state, targets: [...state.targets, messageId] }
+        if (messageId === undefined) return state
+        const index = targetIndexOf(state.targets)
+        if (index.has(messageId)) return state
+        const nextTargets = [...state.targets, messageId]
+        // Transfer the Set to the successor array; prior immutable snapshots rebuild lazily if ever revisited.
+        index.add(messageId)
+        targetIndexCache.delete(state.targets)
+        targetIndexCache.set(nextTargets, index)
+        return { ...state, targets: nextTargets }
       }
       case 'feedback/message-put': {
         putSchema.parse(event.data)

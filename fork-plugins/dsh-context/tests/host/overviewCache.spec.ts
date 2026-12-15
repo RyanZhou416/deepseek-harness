@@ -616,4 +616,31 @@ describe('overviewCache', () => {
     defaults.dispose()
     cache.dispose()
   })
+
+  test('a null-identity save at the same cut never clobbers an existing durable identity on disk', async () => {
+    const fs = fakeFs()
+    fs.stats.set('/logs/a', { size: 1, mtimeMs: 1 })
+    const cache = createOverviewCache({ path: PATH, fs, debounceMs: 60000 })
+    const initial = savedRecord('a')
+    await cache.save([initial])
+    await cache.flush()
+
+    // Stale caller saves the same cut with identity: null -> must preserve existing identity.
+    await cache.save([{ session: initial.session, identity: null }])
+    await cache.flush()
+    const preserved = await cache.load(new Set(['a']))
+    assert.deepEqual(preserved.identities.get('a'), initial.identity)
+    assert.deepEqual([...preserved.rebuild], [])
+
+    // A newer asOfSeq with identity: null must NOT inherit the stale identity.
+    const advancedSession = sessionOf('a')
+    if (advancedSession.materialization !== undefined) {
+      advancedSession.materialization = { ...advancedSession.materialization, asOfSeq: advancedSession.materialization.asOfSeq + 1 }
+    }
+    await cache.save([{ session: advancedSession, identity: null }])
+    await cache.flush()
+    const advanced = await cache.load(new Set(['a']))
+    assert.equal(advanced.identities.get('a'), null)
+    cache.dispose()
+  })
 })

@@ -192,4 +192,17 @@ describe('messageFeedbackProjection', () => {
       await ctx.fiber.dispose()
     }
   })
+
+  it('preserves duplicate target detection when revisiting an earlier immutable state snapshot', () => {
+    const initial = messageFeedbackProjection.init(header, SessionLogOffset(0))
+    const e1 = assistantEvent(0, 'first')
+    const e2 = assistantEvent(1, 'second')
+
+    const s1 = messageFeedbackProjection.apply(initial, e1)
+    const s2 = messageFeedbackProjection.apply(s1, e2)
+    expect(s2.targets).toHaveLength(2)
+    // Revisiting s1 (whose WeakMap index transferred to s2) must lazily rebuild and keep s1 duplicate-free.
+    expect(messageFeedbackProjection.apply(s1, e1)).toBe(s1)
+    expect(messageFeedbackProjection.apply(s2, e2)).toBe(s2)
+  })
 })
