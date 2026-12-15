@@ -127,4 +127,30 @@ describe('history consumption intent', () => {
     expect(h.consumeOlder).toHaveBeenCalledOnce()
     h.navigation.dispose()
   })
+
+  it('arms reading-anchor backup for native consumption, preserves one-shot prepend across readerInteracted, and cancels when consumeOlder declines', () => {
+    const h = fixture()
+    const beginPrepend = vi.spyOn(h.viewport, 'beginHistoryPrepend')
+    const cancelPrepend = vi.spyOn(h.viewport, 'cancelHistoryPrepend')
+    const stopPreserving = vi.spyOn(h.viewport, 'stopPreserving')
+
+    // Native mode arms one-shot reading anchor backup.
+    h.check()
+    h.ready()
+    h.check()
+    expect(beginPrepend).toHaveBeenCalledWith('reading')
+
+    // Reader interaction releases continuous paging without wiping the dispatched one-shot prepend.
+    h.navigation.readerInteracted()
+    expect(stopPreserving).toHaveBeenCalled()
+    expect(cancelPrepend).not.toHaveBeenCalled()
+
+    // Declined consumeOlder cancels the armed prepend anchor.
+    h.consumeOlder.mockReturnValue(false)
+    h.ready()
+    h.navigation.loadEarlier()
+    h.check()
+    expect(cancelPrepend).toHaveBeenCalled()
+    h.navigation.dispose()
+  })
 })

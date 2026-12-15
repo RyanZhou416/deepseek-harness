@@ -1059,14 +1059,38 @@ export class ChatViewport {
   }
 
   /**
-   * Capture one top-edge prepend anchor without acquiring continuous scroll ownership.
+   * Capture one prepend anchor without acquiring continuous scroll ownership.
+   * Top-edge prepends select the first paging row directly; mid-scroll prepends capture the
+   * visible reading anchor so a failed native `overflow-anchor` adjustment is corrected once
+   * on commit without writing when native anchoring already held the row steady.
+   * @param source - `edge` for top-edge paging rows, or `reading` for the visible reading anchor.
    * @returns whether an old paging row was captured.
    */
-  beginHistoryPrepend(): boolean {
+  beginHistoryPrepend(source: 'edge' | 'reading' = 'edge'): boolean {
+    if (source === 'reading') {
+      const position = this.capturePosition()
+      const row = position === null ? null : this.anchor(position.anchorKey)
+      if (row !== null && position !== null) {
+        this.historyPrepend = this.measurePaging(row, position)
+        return this.historyPrepend !== null
+      }
+    }
     const row = this.pagingAnchor()
     this.historyPrepend = row === null ? null : this.measurePaging(row)
     return this.historyPrepend !== null
   }
+
+  /**
+   * Copy the current paging anchor into the one-shot prepend slot so a reading gesture
+   * arriving between `consumeOlder()` and React's layout commit can release continuous
+   * paging ownership without losing the prepend height compensation.
+   */
+  preserveHistoryPrepend(): void {
+    if (this.paging !== null) this.historyPrepend = this.paging
+  }
+
+  /** Drop stale scroll-activity records left by a previous view on a shared resident scroller. */
+  clearHistoryScrolling(): void { this.historyScrolling.clear() }
 
   /** Clear an unapplied one-shot correction when its page was not consumed. */
   cancelHistoryPrepend(): void { this.historyPrepend = null }
@@ -1078,6 +1102,8 @@ export class ChatViewport {
   finishHistoryPrepend(): ViewportLanding | null {
     const pending = this.historyPrepend
     this.historyPrepend = null
+    // Active continuous paging already preserves this commit; avoid applying the anchor twice.
+    if (this.paging !== null) return null
     const paging = this.resolvePaging(pending)
     return paging === null ? null : this.applyPaging(paging)
   }

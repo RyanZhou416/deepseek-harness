@@ -719,3 +719,63 @@ it('releases a removed paging row without navigating to unrelated content', () =
   expect(h.viewport.preserving).toBe(false)
   expect(h.scroller.scrollTop).toBe(80)
 })
+
+it('backs up native mid-scroll prepends with the visible reading anchor and is a no-op when native anchoring works', () => {
+  const h = fixture()
+  h.row(h.column, 'above', 0)
+  const reading = h.row(h.column, 'reading', 300)
+  h.column.scrollTop = 300
+  const readingTop = reading.getBoundingClientRect().top
+
+  // Case 1: native overflow-anchor fails (scrollTop stays 300 after +240 prepend) -> compensated once.
+  expect(h.viewport.beginHistoryPrepend('reading')).toBe(true)
+  h.prepend(240)
+  h.viewport.finishHistoryPrepend()
+  expect(h.column.scrollTop).toBe(540)
+  expect(reading.getBoundingClientRect().top).toBe(readingTop)
+
+  // Case 2: native overflow-anchor succeeds (browser already shifted scrollTop by +120) -> zero-write no-op.
+  expect(h.viewport.beginHistoryPrepend('reading')).toBe(true)
+  h.prepend(120)
+  h.column.scrollTop = 660
+  h.viewport.finishHistoryPrepend()
+  expect(h.column.scrollTop).toBe(660)
+  expect(reading.getBoundingClientRect().top).toBe(readingTop)
+})
+
+it('falls back to pagingAnchor for reading history prepend when no ordinary content row is visible', () => {
+  const h = fixture()
+  const group = h.row(h.column, 'group', 0)
+  group.dataset.chatGroupKey = 'group'
+  const body = document.createElement('div')
+  body.hidden = true
+  group.append(body)
+  h.row(body, 'hidden-member', 20)
+  expect(h.viewport.capturePosition()).toBeNull()
+  expect(h.viewport.beginHistoryPrepend('reading')).toBe(true)
+  h.prepend(150)
+  h.viewport.finishHistoryPrepend()
+  expect(h.column.scrollTop).toBe(150)
+})
+
+it('keeps one-shot prepend compensation when reader intent clears continuous paging before commit, and clears stale scroll state on open', () => {
+  const h = fixture()
+  const row = h.row(h.column, 'reading', 200)
+  h.column.scrollTop = 200
+  const topBefore = row.getBoundingClientRect().top
+  h.viewport.beginPreserving()
+  h.viewport.preserveHistoryPrepend()
+  // Reader scrolls with wheel before React commits the prepend: continuous paging stops, one-shot backup survives.
+  h.column.dispatchEvent(new Event('wheel', { bubbles: true }))
+  expect(h.viewport.preserving).toBe(false)
+  h.prepend(320)
+  h.viewport.finishHistoryPrepend()
+  expect(h.column.scrollTop).toBe(520)
+  expect(row.getBoundingClientRect().top).toBe(topBefore)
+
+  // Stale scroll activity on a resident scroller is dropped by clearHistoryScrolling().
+  h.column.dispatchEvent(new Event('scroll'))
+  expect(h.viewport.historyConsumption()).toBe('unavailable')
+  h.viewport.clearHistoryScrolling()
+  expect(h.viewport.historyConsumption()).toBe('preserve')
+})

@@ -80,6 +80,7 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     content.current.applied = current
     if (current.isOpen && !content.current.opened) {
       content.current.opened = true
+      viewport.clearHistoryScrolling()
       navigation.reset()
       reading.restore()
       return
@@ -165,9 +166,10 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     }
     viewport.updateTurns(loadedTurns)
     const layoutChanged = previous.order !== order || previous.isOpen !== isOpen
+    const headChanged = previous.isOpen !== isOpen || previous.firstSeq !== firstSeq || previous.order[0] !== order[0]
     const historyConsumed = previous.historyLoadStatus === 'pendingConsumption' && historyLoadStatus === 'idle'
     if (!isOpen || historyLoadStatus === 'error') viewport.cancelHistoryPrepend()
-    else if (layoutChanged || historyConsumed) {
+    else if (headChanged || historyConsumed) {
       const landing = viewport.finishHistoryPrepend()
       if (landing !== null) reading.preservePosition(landing)
     }

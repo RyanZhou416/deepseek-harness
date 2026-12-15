@@ -72,17 +72,17 @@ export class ChatNavigation {
     this.onBusyTurn(null)
   }
 
-  /** Release a jump after reader input without cancelling an accepted history click. */
+  /** Release a jump after reader input without cancelling an accepted history click or dispatched prepend. */
   readerInteracted(): void {
-    this.clearTask()
+    this.clearTask(false)
     this.onBusyTurn(null)
   }
 
-  private clearTask(): void {
+  private clearTask(cancelPrepend = true): void {
     this.cancelFrame()
     this.jump = null
     this.viewport.stopPreserving()
-    this.viewport.cancelHistoryPrepend()
+    if (cancelPrepend) this.viewport.cancelHistoryPrepend()
   }
 
   /**
@@ -154,6 +154,7 @@ export class ChatNavigation {
       }
       if (this.historyIntent === 'manual') {
         this.viewport.beginManualPaging()
+        this.viewport.preserveHistoryPrepend()
         this.reading.pauseFollowing()
         this.consumeHistory('preserve')
         return
@@ -174,8 +175,11 @@ export class ChatNavigation {
             return
           }
           break
-        case 'preserve':
         case 'native':
+          // One-shot reading anchor backs up native overflow-anchor if prepend remounts the anchor row.
+          this.viewport.beginHistoryPrepend('reading')
+          break
+        case 'preserve':
           break
       }
       if (mode === 'preserve') {
@@ -185,6 +189,7 @@ export class ChatNavigation {
           this.setHistoryIntent('none')
           return
         }
+        this.viewport.preserveHistoryPrepend()
         this.reading.pauseFollowing()
       }
       this.consumeHistory(mode)
@@ -203,7 +208,7 @@ export class ChatNavigation {
     else {
       this.historyRequested = false
       if (mode === 'preserve') this.viewport.stopPreserving()
-      if (mode === 'prepend') this.viewport.cancelHistoryPrepend()
+      this.viewport.cancelHistoryPrepend()
     }
   }
 
