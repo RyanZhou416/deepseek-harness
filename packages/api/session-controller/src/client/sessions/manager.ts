@@ -863,16 +863,17 @@ export class SessionManager {
    * Merge a Host summary, replacing live state and filling missing metadata.
    * Local create/fork placeholders only fill metadata on an existing row.
    */
-  private mergeSummary(summary: SessionSummary): void {
-    this.recordMutation({ kind: 'upsert', summary })
+  private mergeSummary(summary: SessionSummary, frame: boolean): void {
+    this.recordMutation({ kind: 'upsert', summary }, frame)
   }
 
   /** Apply immediately and retain for replay when a list response is in flight. */
-  private recordMutation(mutation: SessionListMutation): void {
+  private recordMutation(mutation: SessionListMutation, frame = false): void {
     if (this.disposed) return
     this.listMutations?.push(mutation)
     this.summaries = applyMutation(this.summaries, mutation)
-    this.notifier.markDirty()
+    if (frame) this.notifier.markFrameDirty()
+    else this.notifier.markDirty()
   }
 
   // ---- Subscription API (for useSessionList) ----
@@ -974,7 +975,8 @@ export class SessionManager {
    * @param summary - current Host summary for the added Session.
    */
   handleSessionAdded(summary: SessionSummary): void {
-    this.mergeSummary(summary)
+    // Each live Host-pushed event is its own task; coalesce bursty subagent/list arrivals to one frame.
+    this.mergeSummary(summary, true)
     if (!this.disposed && summary.running) this.engagedSessions.add(summary.sessionId)
     const session = this.sessions.get(summary.sessionId)
     session?.handleRemoved(false)
@@ -1016,7 +1018,7 @@ export class SessionManager {
       || this.summaries.some(summary => summary.sessionId === sessionId && summary.origin === 'subagent')
     this.recordMutation(durableSubagent
       ? { kind: 'status', sessionId, running: false, agentAvailable: false }
-      : { kind: 'remove', sessionId })
+      : { kind: 'remove', sessionId }, true)
     if (durableSubagent) this.sessions.get(sessionId)?.handleRunning(false)
     else this.sessions.get(sessionId)?.handleRemoved(true)
     const catalog = this.projectionStores.get(sessionId)?.values().subagentCatalog
@@ -1037,7 +1039,7 @@ export class SessionManager {
    */
   handleSessionStatus(sessionId: SessionId, running: boolean): void {
     if (!this.disposed && running) this.engagedSessions.add(sessionId)
-    this.recordMutation({ kind: 'status', sessionId, running, agentAvailable: true })
+    this.recordMutation({ kind: 'status', sessionId, running, agentAvailable: true }, true)
     this.sessions.get(sessionId)?.handleRunning(running)
   }
 
@@ -1047,7 +1049,7 @@ export class SessionManager {
    * @param updatedAt - durable message timestamp.
    */
   handleSessionActivity(sessionId: SessionId, updatedAt: number): void {
-    this.recordMutation({ kind: 'activity', sessionId, updatedAt })
+    this.recordMutation({ kind: 'activity', sessionId, updatedAt }, true)
   }
 
   /**

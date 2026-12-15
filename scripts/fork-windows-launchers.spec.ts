@@ -406,4 +406,23 @@ describe('Windows fork launchers', () => {
     expect(invalid.status).not.toBe(0)
     expect(invalid.stderr).toContain('DSH_PROTECT_HOST must be on or off')
   }, 20_000)
+
+  it('sizes UV_THREADPOOL_SIZE in host-process preload without overriding explicit user values', () => {
+    const envUnset: NodeJS.ProcessEnv = { ...process.env, NODE_OPTIONS: '', DSH_PROTECT_HOST: 'off', DSH_DIAGNOSTICS: '' }
+    delete envUnset.UV_THREADPOOL_SIZE
+    const autoSized = spawnSync(process.execPath, ['--import', hostPreload, '-e', 'process.stdout.write(String(process.env.UV_THREADPOOL_SIZE))'], {
+      encoding: 'utf8', env: envUnset,
+    })
+    expect(autoSized.status, autoSized.stderr).toBe(0)
+    const size = Number(autoSized.stdout)
+    expect(size).toBeGreaterThanOrEqual(4)
+    expect(size).toBeLessThanOrEqual(16)
+
+    const preserved = spawnSync(process.execPath, ['--import', hostPreload, '-e', 'process.stdout.write(String(process.env.UV_THREADPOOL_SIZE))'], {
+      encoding: 'utf8', env: { ...envUnset, UV_THREADPOOL_SIZE: '8' },
+    })
+    expect(preserved.status, preserved.stderr).toBe(0)
+    expect(preserved.stdout).toBe('8')
+  })
+
 })

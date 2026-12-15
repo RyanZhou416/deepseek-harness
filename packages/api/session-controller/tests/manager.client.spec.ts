@@ -2417,3 +2417,30 @@ describe('activeWork control frames and baseline', () => {
     expect(manager.getListSnapshot().items[0]).toMatchObject({ runningSubagents: 0, runningJobs: 0 })
   })
 })
+
+describe('live Host list event frame coalescing', () => {
+  it('coalesces bursty handleSessionAdded/Status/Activity/Removed notifications into one animation frame', ({ mock, remote }) => {
+    const callbacks: Array<() => void> = []
+    vi.stubGlobal('requestAnimationFrame', (cb: () => void) => {
+      callbacks.push(cb)
+      return callbacks.length
+    })
+    onTestFinished(() => { vi.unstubAllGlobals() })
+
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+    let notifications = 0
+    manager.subscribe(() => { notifications++ })
+
+    manager.handleSessionAdded(summary(S1))
+    manager.handleSessionStatus(S1, true)
+    manager.handleSessionActivity(S1, 1234)
+    manager.handleSessionRemoved(S1)
+
+    expect(notifications).toBe(0)
+    expect(callbacks).toHaveLength(1)
+    callbacks[0]!()
+    expect(notifications).toBe(1)
+    expect(manager.getListSnapshot().items).toEqual([])
+  })
+})

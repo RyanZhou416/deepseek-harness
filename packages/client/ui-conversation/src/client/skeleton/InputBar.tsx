@@ -214,7 +214,8 @@ export const InputBar = memo(function InputBar({
   // session switches that land the caret off screen). The live DOM selection
   // is the ruler; no mirror layer exists to consult.
   const revealSelection = (): void => {
-    revealDraftSelection(scrollRef)
+    // An empty draft cannot overflow the scrollport; skipping avoids a forced layout right after session switch.
+    if (draft !== '') revealDraftSelection(scrollRef)
   }
 
   // Automatic desktop focus restores and reveals the draft selection without

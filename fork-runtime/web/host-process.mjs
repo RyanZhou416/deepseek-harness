@@ -30,8 +30,14 @@
 // starts the ordinary SIGTERM shutdown, which Windows ends about ten seconds later.
 import { appendFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { constants, setPriority } from 'node:os'
+import { availableParallelism, constants, setPriority } from 'node:os'
 import { join } from 'node:path'
+
+// Size the libuv threadpool before any async fs/zlib call initializes it so concurrent zstd and
+// persistence I/O do not starve interactive writes behind Node's default 4-thread pool.
+if (!process.env.UV_THREADPOOL_SIZE) {
+  process.env.UV_THREADPOOL_SIZE = String(Math.min(16, Math.max(4, availableParallelism())))
+}
 
 const LEVELS = {
   normal: constants.priority.PRIORITY_NORMAL,
