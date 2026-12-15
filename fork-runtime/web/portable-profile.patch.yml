@@ -289,6 +289,48 @@
         config:
           - id: compaction-basic
             name: '@deepseek-ai/dsh-compaction-basic'
+            config:
+              modelPolicies:
+                - provider: antigravity
+                  model: gemini-4-neon
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
+                - provider: antigravity
+                  model: gemini-4-carbon
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
+                - provider: antigravity
+                  model: gemini-4-hydrogen
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
+                - provider: antigravity
+                  model: gemini-pro-orchestrator-neon
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
+                - provider: antigravity
+                  model: gemini-pro-orchestrator
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
+                - provider: antigravity
+                  model: gemini-pro-orchestrator-argon
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
+                - provider: antigravity
+                  model: claude-opus-5-5
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
+                - provider: antigravity
+                  model: claude-sonnet-5-5
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
           - id: command-compact
             name: '@deepseek-ai/dsh-command-compact'
           - id: tool-result-pruner
@@ -409,6 +451,48 @@
         config:
           - id: compaction-basic
             name: '@deepseek-ai/dsh-compaction-basic'
+            config:
+              modelPolicies:
+                - provider: antigravity
+                  model: gemini-4-neon
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
+                - provider: antigravity
+                  model: gemini-4-carbon
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
+                - provider: antigravity
+                  model: gemini-4-hydrogen
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
+                - provider: antigravity
+                  model: gemini-pro-orchestrator-neon
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
+                - provider: antigravity
+                  model: gemini-pro-orchestrator
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
+                - provider: antigravity
+                  model: gemini-pro-orchestrator-argon
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
+                - provider: antigravity
+                  model: claude-opus-5-5
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
+                - provider: antigravity
+                  model: claude-sonnet-5-5
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
           - id: command-compact
             name: '@deepseek-ai/dsh-command-compact'
           - id: tool-result-pruner
@@ -534,6 +618,48 @@
         config:
           - id: compaction-basic
             name: '@deepseek-ai/dsh-compaction-basic'
+            config:
+              modelPolicies:
+                - provider: antigravity
+                  model: gemini-4-neon
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
+                - provider: antigravity
+                  model: gemini-4-carbon
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
+                - provider: antigravity
+                  model: gemini-4-hydrogen
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
+                - provider: antigravity
+                  model: gemini-pro-orchestrator-neon
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
+                - provider: antigravity
+                  model: gemini-pro-orchestrator
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
+                - provider: antigravity
+                  model: gemini-pro-orchestrator-argon
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
+                - provider: antigravity
+                  model: claude-opus-5-5
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
+                - provider: antigravity
+                  model: claude-sonnet-5-5
+                  summarizationProvider: deepseek-official
+                  summarizationModel: deepseek-flash
+                  retainTokens: 48000
           - id: command-compact
             name: '@deepseek-ai/dsh-command-compact'
           - id: tool-result-pruner
@@ -610,3 +736,50 @@
 - insert:
     - id: goal-disabled
       name: ./goal-disabled.cjs
+
+# 仅针对 antigravity (agy) 模型定向生效，零影响其他模型与渠道：
+# 压缩摘要独立路由到 deepseek-flash（1M 窗口直连，免 antigravity-acp 多块冷重放与旗舰配额损耗），
+# 保留尾部固定为 48000 tokens，避免 512K 窗口压缩后“半满起跑”高频重压。
+- id: compaction-basic
+  config:
+    modelPolicies:
+      - provider: antigravity
+        model: gemini-4-neon
+        summarizationProvider: deepseek-official
+        summarizationModel: deepseek-flash
+        retainTokens: 48000
+      - provider: antigravity
+        model: gemini-4-carbon
+        summarizationProvider: deepseek-official
+        summarizationModel: deepseek-flash
+        retainTokens: 48000
+      - provider: antigravity
+        model: gemini-4-hydrogen
+        summarizationProvider: deepseek-official
+        summarizationModel: deepseek-flash
+        retainTokens: 48000
+      - provider: antigravity
+        model: gemini-pro-orchestrator-neon
+        summarizationProvider: deepseek-official
+        summarizationModel: deepseek-flash
+        retainTokens: 48000
+      - provider: antigravity
+        model: gemini-pro-orchestrator
+        summarizationProvider: deepseek-official
+        summarizationModel: deepseek-flash
+        retainTokens: 48000
+      - provider: antigravity
+        model: gemini-pro-orchestrator-argon
+        summarizationProvider: deepseek-official
+        summarizationModel: deepseek-flash
+        retainTokens: 48000
+      - provider: antigravity
+        model: claude-opus-5-5
+        summarizationProvider: deepseek-official
+        summarizationModel: deepseek-flash
+        retainTokens: 48000
+      - provider: antigravity
+        model: claude-sonnet-5-5
+        summarizationProvider: deepseek-official
+        summarizationModel: deepseek-flash
+        retainTokens: 48000
