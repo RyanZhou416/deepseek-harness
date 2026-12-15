@@ -613,13 +613,13 @@ describe('canOpenPathsOf / openPathVia', () => {
     ...over,
   })
   const openable = (): Record<string, unknown> =>
-    rpcConn({ 'session/canOpenWorkspacePath': () => ({ ok: true, value: true }) })
+    rpcConn({ 'desktopFiles/canOpen': () => ({ ok: true, value: true }) })
 
   test('the capability remote gates the opener behind the loopback fact; hostile connections and failed transports resolve false', async () => {
     assert.equal(await canOpenPathsOf(ctxWith({ connection: openable() })), true)
-    assert.equal(await canOpenPathsOf(ctxWith({ connection: rpcConn({ 'session/canOpenWorkspacePath': () => ({ ok: true, value: false }) }) })), false)
-    assert.equal(await canOpenPathsOf(ctxWith({ connection: rpcConn({ 'session/canOpenWorkspacePath': () => ({ ok: false }) }) })), false)
-    assert.equal(await canOpenPathsOf(ctxWith({ connection: rpcConn({ 'session/canOpenWorkspacePath': () => 'garbage' }) })), false)
+    assert.equal(await canOpenPathsOf(ctxWith({ connection: rpcConn({ 'desktopFiles/canOpen': () => ({ ok: true, value: false }) }) })), false)
+    assert.equal(await canOpenPathsOf(ctxWith({ connection: rpcConn({ 'desktopFiles/canOpen': () => ({ ok: false }) }) })), false)
+    assert.equal(await canOpenPathsOf(ctxWith({ connection: rpcConn({ 'desktopFiles/canOpen': () => 'garbage' }) })), false)
     assert.equal(await canOpenPathsOf(ctxWith({ connection: { isLoopback: false, rpc: openable().rpc } })), false)
     assert.equal(await canOpenPathsOf(ctxWith({})), false)
     const throwProp = (): never => { throw new Error('boom') }
@@ -681,7 +681,7 @@ describe('canOpenPathsOf / openPathVia', () => {
       rpc: {
         call: async () => {
           notFoundCalls += 1
-          throw new Error('transport failure for /api/session/canOpenWorkspacePath: HTTP 404')
+          throw new Error('transport failure for /api/desktopFiles/canOpen: HTTP 404')
         },
       },
     }
@@ -709,7 +709,7 @@ describe('canOpenPathsOf / openPathVia', () => {
       },
     }))
     forwarding!('/repo/a.ts')
-    assert.deepEqual(calls, [{ channel: '/api', endpoint: 'session/openWorkspacePath', payload: { args: { request: { path: '/repo/a.ts' } } } }])
+    assert.deepEqual(calls, [{ channel: '/api', endpoint: 'desktopFiles/open', payload: { args: { request: { path: '/repo/a.ts' } } } }])
   })
 })
 

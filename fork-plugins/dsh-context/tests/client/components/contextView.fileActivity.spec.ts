@@ -169,7 +169,7 @@ describe('ContextView — file activity card', () => {
           isLoopback: true,
           rpc: {
             call: (_channel: string, endpoint: string, payload: unknown) => {
-              if (endpoint === 'session/canOpenWorkspacePath') return Promise.resolve({ ok: true, value: true })
+              if (endpoint === 'desktopFiles/canOpen') return Promise.resolve({ ok: true, value: true })
               calls.push(endpoint)
               opened.push((payload as { args: { request: { path: string } } }).args.request.path)
               return Promise.resolve({ ok: true, value: { opened: true } })
@@ -209,7 +209,7 @@ describe('ContextView — file activity card', () => {
     assert.equal(name.getAttribute('title'), DICT_EN['files.open'])
     await click(name)
     assert.deepEqual(opened, ['/repo/src/a.ts'])
-    assert.deepEqual(calls, ['session/openWorkspacePath'])
+    assert.deepEqual(calls, ['desktopFiles/open'])
     await m.unmount()
 
     const previewed: string[] = []

@@ -4,9 +4,9 @@
  * @author bowenliang123
  * @license Apache-2.0
  * @homepage https://github.com/bowenliang123/dsh-context
- * @built 2026-12-13T14:55:24-05:00
- * @commit f7b57a9cef32 (dirty working tree) on integrate/upstream-dsh-v0.3.0-rc.1
- * @commit-date 2026-12-13T14:35:22-05:00
+ * @built 2026-12-15T12:31:17-05:00
+ * @commit a9796ef0554d (dirty working tree) on fix/model-loading-and-stalls
+ * @commit-date 2026-12-15T11:58:56-05:00
  */
 
 import "zod";

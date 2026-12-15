@@ -33,6 +33,17 @@ const HIGH_TRAFFIC_MESSAGE = 'Our servers are experiencing high traffic right no
 const HIGH_TRAFFIC_HEAD = 'our servers are experiencing high traffic right now, please try again in a minute';
 /** Terminal 429 overload notice agy 1.5.22+ streams as message text after exhausting its internal retries. */
 const RESOURCE_EXHAUSTED_PREFIX = 'RESOURCE_EXHAUSTED';
+/** Streamed gRPC status prefixes emitted by agy 1.5.22+ on terminal executor failures. */
+const GRPC_NOTICE_PREFIXES = [
+    { prefix: RESOURCE_EXHAUSTED_PREFIX, code: 'RATE_LIMIT' },
+    { prefix: 'INVALID_ARGUMENT', code: 'TRANSPORT', requireDetail: /request contains an invalid argument/i },
+    { prefix: 'INTERNAL', code: 'SERVER' },
+    { prefix: 'UNAVAILABLE', code: 'SERVER' },
+    { prefix: 'DEADLINE_EXCEEDED', code: 'TIMEOUT' },
+];
+/** Terminal step error agy streams when upstream discards a generation attempt mid-stream. */
+const DISCARDED_GENERATION_MESSAGE = 'A response attempt was discarded due to a generation error.';
+const DISCARDED_GENERATION_HEAD = 'a response attempt was discarded due to a generation error';
 /** Collapse agy's warning mark and line breaks so the notice can be recognized across chunks. */
 function noticeText(raw) {
     return raw.replace(/⚠/g, ' ').replace(/\bError:/gi, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -92,16 +103,26 @@ export function classifyAgentNotice(raw, final = false) {
         return final ? { kind: 'emit' } : { kind: 'hold' };
     if (AGENT_RETRY_NOTICE.test(raw))
         return { kind: 'drop' };
-    const exhaustedBody = raw.trim().replace(/^⚠\s*(?:Error:\s*)?/i, '');
-    if (raw.includes('⚠') && /^RESOURCE_EXHAUSTED\b/i.test(exhaustedBody)) {
-        // agy's terminal notice after its own retry loop; hold until the line ends.
-        const lineEnded = /\n/.test(raw.slice(raw.search(/RESOURCE_EXHAUSTED/i)));
-        if (!final && !lineEnded)
-            return { kind: 'hold' };
-        return { kind: 'error', code: 'RATE_LIMIT', message: (exhaustedBody.split('\n')[0] ?? exhaustedBody).trim() };
-    }
-    if (!final && raw.includes('⚠') && exhaustedBody.length > 0 && RESOURCE_EXHAUSTED_PREFIX.startsWith(exhaustedBody.toUpperCase())) {
-        return { kind: 'hold' };
+    const warningBody = raw.trim().replace(/^⚠\s*(?:Error:\s*)?/i, '');
+    if (raw.includes('⚠') && warningBody.length > 0) {
+        const upperBody = warningBody.toUpperCase();
+        for (const spec of GRPC_NOTICE_PREFIXES) {
+            const match = new RegExp(`^${spec.prefix}\\b`, 'i').exec(warningBody);
+            if (match !== null) {
+                // agy's terminal notice after its own retry loop; hold until the line ends.
+                const start = raw.toUpperCase().indexOf(spec.prefix);
+                const lineEnded = start >= 0 && /\n/.test(raw.slice(start));
+                if (!final && !lineEnded)
+                    return { kind: 'hold' };
+                const firstLine = (warningBody.split('\n')[0] ?? warningBody).trim();
+                if (spec.requireDetail !== undefined && !spec.requireDetail.test(firstLine))
+                    break;
+                return { kind: 'error', code: spec.code, message: firstLine };
+            }
+            if (!final && spec.prefix.startsWith(upperBody)) {
+                return { kind: 'hold' };
+            }
+        }
     }
     if (!final && (WARNING_PREFIX.test(raw) || AGENT_RETRY_PREFIX.test(raw.trim()))) {
         return { kind: 'hold' };
@@ -115,6 +136,9 @@ export function classifyAgentNotice(raw, final = false) {
     const traffic = matchTerminalNotice(raw, text, HIGH_TRAFFIC_HEAD, 'RATE_LIMIT', HIGH_TRAFFIC_MESSAGE, final);
     if (traffic !== undefined)
         return traffic;
+    const discarded = matchTerminalNotice(raw, text, DISCARDED_GENERATION_HEAD, 'TRANSPORT', DISCARDED_GENERATION_MESSAGE, final);
+    if (discarded !== undefined)
+        return discarded;
     return { kind: 'emit' };
 }
 /** Tool the agent calls to keep waiting on a relayed DSH tool result. */

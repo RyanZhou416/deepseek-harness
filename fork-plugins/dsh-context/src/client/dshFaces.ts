@@ -195,8 +195,8 @@ interface ConnectionFace {
 }
 
 const OPEN_CHANNEL = '/api'
-const CAN_OPEN_ENDPOINT = 'session/canOpenWorkspacePath'
-const OPEN_ENDPOINT = 'session/openWorkspacePath'
+const CAN_OPEN_ENDPOINT = 'desktopFiles/canOpen'
+const OPEN_ENDPOINT = 'desktopFiles/open'
 
 function rpcCallOf(ctx: ClientCtx): ((channel: string, endpoint: string, payload: unknown) => Promise<unknown>) | undefined {
   try {
