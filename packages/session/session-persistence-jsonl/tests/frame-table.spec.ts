@@ -442,16 +442,16 @@ describe('JSONL frame table', () => {
     await appendRawFrame(path, appended)
     const all = [...initial, ...appended]
 
-    const mid = await mounted.persistence.readWindow(SessionId('paged'), { beforeSeq: 60, maxEvents: 15 })
+    const mid = await mounted.persistence.readWindow?.(SessionId('paged'), { beforeSeq: 60, maxEvents: 15 })
     expect(mid?.events).toEqual(all.slice(45, 60))
     expect(mid?.hasMore).toBe(true)
     expect(mid?.cursor).toBe(59)
 
-    const head = await mounted.persistence.readWindow(SessionId('paged'), { beforeSeq: 10, maxEvents: 25 })
+    const head = await mounted.persistence.readWindow?.(SessionId('paged'), { beforeSeq: 10, maxEvents: 25 })
     expect(head?.events).toEqual(all.slice(0, 10))
     expect(head?.hasMore).toBe(false)
 
-    const empty = await mounted.persistence.readWindow(SessionId('paged'), { beforeSeq: 0, maxEvents: 10 })
+    const empty = await mounted.persistence.readWindow?.(SessionId('paged'), { beforeSeq: 0, maxEvents: 10 })
     expect(empty?.events).toEqual([])
     expect(empty?.hasMore).toBe(false)
     expect(empty?.cursor).toBe(-1)

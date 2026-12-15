@@ -51,9 +51,11 @@ import {
   ACTIVITY_HALT_URL,
   getActivityMonitorTargetsSnapshot,
   getActivitySnapshotsSnapshot,
+  selectSessionMonitorTargets,
   startActivityPolling,
   subscribeActivityMonitorTargets,
   subscribeActivitySnapshots,
+  type ActivityMonitorTarget,
   type ActivityMember,
   type ActivityTask,
   type ActivityTeam,
@@ -905,10 +907,12 @@ export function ActivityPanel({ sessionsList, modelDirectories, openMember, t, c
     subscribeActivitySnapshots,
     getActivitySnapshotsSnapshot,
   )
-  const currentTargets = useMemo(
-    () => current === undefined ? [] : monitorTargets.filter((target) => target.sessionId === current),
-    [current, monitorTargets],
-  )
+  const prevTargetsRef = useRef<readonly ActivityMonitorTarget[]>([])
+  const currentTargets = useMemo(() => {
+    const selected = selectSessionMonitorTargets(monitorTargets, current, prevTargetsRef.current)
+    prevTargetsRef.current = selected
+    return selected
+  }, [current, monitorTargets])
   const currentRef = useRef(current)
   useEffect(() => { currentRef.current = current }, [current])
   const mountedAtRef = useRef(performance.now())

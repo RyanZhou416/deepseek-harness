@@ -71,6 +71,27 @@ export interface ActivityMonitorTarget {
   readonly teamId: string
 }
 
+const EMPTY_MONITOR_TARGETS: readonly ActivityMonitorTarget[] = []
+
+/**
+ * Filter monitor targets to one session while preserving the previous array reference
+ * whenever the matching target keys are unchanged, so polling effects do not abort and
+ * restart in-flight `/state` requests on unrelated-session activity.
+ */
+export function selectSessionMonitorTargets(
+  targets: readonly ActivityMonitorTarget[],
+  sessionId: string | undefined,
+  previous: readonly ActivityMonitorTarget[] = EMPTY_MONITOR_TARGETS,
+): readonly ActivityMonitorTarget[] {
+  if (sessionId === undefined) return EMPTY_MONITOR_TARGETS
+  const next = targets.filter(target => target.sessionId === sessionId)
+  if (next.length === 0) return EMPTY_MONITOR_TARGETS
+  if (next.length === previous.length && next.every((item, index) => item.key === previous[index]?.key)) {
+    return previous
+  }
+  return next
+}
+
 /** Latest shared response data for both the floater and conversation cards. */
 export interface ActivitySnapshots {
   readonly teams: readonly ActivityTeam[]

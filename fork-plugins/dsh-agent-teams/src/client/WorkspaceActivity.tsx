@@ -1,12 +1,12 @@
 /** Native workspace content; discovery remains mounted independently of tab lifetime. */
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ISidebarRight } from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import { ActivityPanel, TeamSection, historicCardTeam, type ActivityPanelProps } from './ActivityPanel.tsx'
 import { OPEN_PANEL_EVENT } from './AgentTeamsCard.tsx'
 import type { AgentTeamsCardData } from './agent-teams-card-definition.ts'
 import { currentSessionId } from './session-navigation.ts'
-import { getActivityMonitorTargetsSnapshot, getActivitySnapshotsSnapshot, getPublishedActivityRows, startActivityPolling, subscribeActivityMonitorTargets, subscribeActivitySnapshots, updateActivitySnapshots } from './activity-monitor.ts'
+import { getActivityMonitorTargetsSnapshot, getActivitySnapshotsSnapshot, getPublishedActivityRows, selectSessionMonitorTargets, startActivityPolling, subscribeActivityMonitorTargets, subscribeActivitySnapshots, updateActivitySnapshots, type ActivityMonitorTarget } from './activity-monitor.ts'
 import { createTeamDiscovery, type WorkspaceActivityState } from './workspace-state.ts'
 import { LEAD_ART } from './artwork.ts'
 import css from './WorkspaceActivity.module.css'
@@ -39,7 +39,12 @@ function WorkspaceMonitor({ sessionsList, sidebar, state }: ActivityPanelProps &
 }) {
   const current = currentSessionId(useSyncExternalStore(sessionsList.subscribe, sessionsList.getSnapshot))
   const targets = useSyncExternalStore(subscribeActivityMonitorTargets, getActivityMonitorTargetsSnapshot)
-  const currentTargets = useMemo(() => targets.filter(target => target.sessionId === current), [targets, current])
+  const prevTargetsRef = useRef<readonly ActivityMonitorTarget[]>([])
+  const currentTargets = useMemo(() => {
+    const selected = selectSessionMonitorTargets(targets, current, prevTargetsRef.current)
+    prevTargetsRef.current = selected
+    return selected
+  }, [targets, current])
   // One discovery tracker per visit, outside polling effects restarted by card registration.
   const discover = useMemo(() => createTeamDiscovery(), [current])
   useEffect(() => {
