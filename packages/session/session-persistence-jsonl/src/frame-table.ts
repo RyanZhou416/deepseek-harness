@@ -61,6 +61,24 @@ export type FrameTableTailOutcome =
   | { readonly status: 'missing' }
   | { readonly status: 'declined' }
 
+/** The frames a bounded backwards window needs, read from a table that covers the whole generation. */
+export interface FrameTableRange {
+  /** Selected frames in file order covering `[startRow, endRow)`, empty when `endRow === 0`. */
+  readonly frames: readonly JsonlWindowIndexFrame[]
+  /** First row of the window. */
+  readonly startRow: number
+  /** Exclusive end row of the window. */
+  readonly endRow: number
+  /** Generation size in bytes the table covered when it was read. */
+  readonly sizeBytes: number
+}
+
+/** Result of locating a bounded backwards window through a generation's frame table. */
+export type FrameTableRangeOutcome =
+  | { readonly status: 'hit'; readonly range: FrameTableRange }
+  | { readonly status: 'missing' }
+  | { readonly status: 'declined' }
+
 /**
  * The table path for one generation.
  * @param generationPath - generation file path.
@@ -222,19 +240,48 @@ export class FrameTables {
         if (!Number.isSafeInteger(startRow) || startRow < 0 || startRow >= totalRows) return { status: 'declined' }
         const first = await table.findRow(startRow)
         if (first === undefined) return { status: 'declined' }
-        const records = await table.records(first, table.count)
-        const frames: JsonlWindowIndexFrame[] = []
-        let expectedOffset = (records[0] as FrameTableRecord).offset
-        let expectedRow = (records[0] as FrameTableRecord).firstRow
-        for (const record of records) {
-          if (record.offset !== expectedOffset || record.firstRow !== expectedRow || record.length === 0) {
-            return { status: 'declined' }
-          }
-          frames.push({ ...record, firstSeq: record.firstRow })
-          expectedOffset += record.length
-          expectedRow += record.events
-        }
+        const frames = validateFrameRecords(await table.records(first, table.count))
+        if (frames === undefined) return { status: 'declined' }
         return { status: 'hit', tail: { frames, startRow, totalRows, sizeBytes } }
+      } finally {
+        await table.close()
+      }
+    })
+    return result ?? { status: 'declined' }
+  }
+
+  /**
+   * Locate the contiguous frames covering a bounded backwards page before `beforeSeq`
+   * via O(log N) positional binary search on the binary frame table without reading or parsing `.window-index.json`.
+   * @param generationPath - generation file path.
+   * @param headerLine - exact header record text the table's header frame must decode to.
+   * @param beforeSeq - exclusive upper row bound of the requested window.
+   * @param maxEvents - positive event bound of the requested window.
+   * @param signal - optional cancellation.
+   * @returns the hit range, `missing`, or `declined`.
+   */
+  async rangeOutcome(
+    generationPath: string,
+    headerLine: string,
+    beforeSeq: number,
+    maxEvents: number,
+    signal?: AbortSignal,
+  ): Promise<FrameTableRangeOutcome> {
+    const result = await this.serialized<FrameTableRangeOutcome>(generationPath, async () => {
+      const covered = await extendTable(generationPath, headerLine, signal)
+      if (covered === 'missing' || covered === 'declined') return { status: covered }
+      const { table, sizeBytes, last } = covered
+      try {
+        const totalRows = last.firstRow + last.events
+        const endRow = Math.min(beforeSeq, totalRows)
+        if (endRow === 0) return { status: 'hit', range: { frames: [], startRow: 0, endRow: 0, sizeBytes } }
+        const startRow = Math.max(0, endRow - maxEvents)
+        const first = await table.findRow(startRow)
+        const lastIndex = await table.findRow(endRow - 1)
+        if (first === undefined || lastIndex === undefined || first > lastIndex) return { status: 'declined' }
+        const frames = validateFrameRecords(await table.records(first, lastIndex + 1))
+        if (frames === undefined) return { status: 'declined' }
+        return { status: 'hit', range: { frames, startRow, endRow, sizeBytes } }
       } finally {
         await table.close()
       }
@@ -254,6 +301,22 @@ export class FrameTables {
     })
     return run
   }
+}
+
+/** Validate contiguous non-empty frame records and project them to window-index frames. */
+function validateFrameRecords(records: readonly FrameTableRecord[]): readonly JsonlWindowIndexFrame[] | undefined {
+  const frames: JsonlWindowIndexFrame[] = []
+  let expectedOffset = (records[0] as FrameTableRecord).offset
+  let expectedRow = (records[0] as FrameTableRecord).firstRow
+  for (const record of records) {
+    if (record.offset !== expectedOffset || record.firstRow !== expectedRow || record.length === 0) {
+      return undefined
+    }
+    frames.push({ ...record, firstSeq: record.firstRow })
+    expectedOffset += record.length
+    expectedRow += record.events
+  }
+  return frames
 }
 
 /** An open table: its record count and positional record reads. */

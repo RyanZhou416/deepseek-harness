@@ -10,6 +10,8 @@ import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { generationLogPath } from '../src/format.ts'
 import { FrameTables, frameTablePath } from '../src/frame-table.ts'
+import { windowIndexPath } from '../src/window-index.ts'
+import { readJsonlFrameTableRangeOutcome } from '../src/window.ts'
 import { compressZstdFrame } from '../src/zstd.ts'
 import { meta } from '../../session-persistence/tests/contract.ts'
 
@@ -424,6 +426,75 @@ describe('JSONL frame table', () => {
     const tail = turnLog(10, first.length + middle.length)
     await appendRawFrame(path, tail)
     expect(await newest(mounted.persistence, 'zero-frame', 15)).toEqual([...middle, ...tail].slice(-15))
+    tables.dispose()
+  })
+
+  it('serves backwards beforeSeq pages via the binary frame table without building .window-index.json, including after appends and at beforeSeq=0', async () => {
+    const mounted = await mount(0)
+    const initial = turnLog(80)
+    await store(mounted.persistence, 'paged', initial)
+    const path = logOf(mounted, 'paged')
+    await mounted.persistence.open(SessionId('paged'), 'read')
+    await vi.waitFor(async () => { await stat(frameTablePath(path)) })
+
+    // Append more events so size/mtime advance; frame table extends incrementally with zero .window-index.json.
+    const appended = turnLog(20, initial.length)
+    await appendRawFrame(path, appended)
+    const all = [...initial, ...appended]
+
+    const mid = await mounted.persistence.readWindow(SessionId('paged'), { beforeSeq: 60, maxEvents: 15 })
+    expect(mid?.events).toEqual(all.slice(45, 60))
+    expect(mid?.hasMore).toBe(true)
+    expect(mid?.cursor).toBe(59)
+
+    const head = await mounted.persistence.readWindow(SessionId('paged'), { beforeSeq: 10, maxEvents: 25 })
+    expect(head?.events).toEqual(all.slice(0, 10))
+    expect(head?.hasMore).toBe(false)
+
+    const empty = await mounted.persistence.readWindow(SessionId('paged'), { beforeSeq: 0, maxEvents: 10 })
+    expect(empty?.events).toEqual([])
+    expect(empty?.hasMore).toBe(false)
+    expect(empty?.cursor).toBe(-1)
+
+    // .window-index.json was never needed or written.
+    await expect(stat(windowIndexPath(path))).rejects.toThrow()
+  })
+
+  it('declines rangeOutcome on disposed tables, gapped/non-contiguous records, and missing or invalid ranges', async () => {
+    const mounted = await mount(0)
+    const events = turnLog(60)
+    await store(mounted.persistence, 'range-edge', events)
+    const path = logOf(mounted, 'range-edge')
+    await mounted.persistence.open(SessionId('range-edge'), 'read')
+    await vi.waitFor(async () => { await stat(frameTablePath(path)) })
+    const headerLine = await readFirstHeaderLine(path)
+    const headerValue = JSON.parse(headerLine) as unknown
+
+    const disposed = new FrameTables()
+    disposed.dispose()
+    expect(await disposed.rangeOutcome(path, headerLine, 30, 10)).toEqual({ status: 'declined' })
+    expect(await readJsonlFrameTableRangeOutcome(disposed, path, headerValue, headerLine, 30, 10)).toEqual({ status: 'declined' })
+
+    // Corrupt a middle record's row index so findRow / validateFrameRecords declines cleanly.
+    const tables = new FrameTables()
+    const rawTable = await readFile(frameTablePath(path))
+    // Flip record 1 length to 0 while keeping last record valid so extendTable succeeds and rangeOutcome declines.
+    const badLen = Buffer.from(rawTable)
+    badLen.writeUInt32LE(0, recordAt(1) + 8)
+    await writeFile(frameTablePath(path), badLen)
+    expect(await tables.rangeOutcome(path, headerLine, 5, 5)).toEqual({ status: 'declined' })
+
+    // Corrupt record 1 firstRow so findRow(0) cannot locate row 0 (returns undefined).
+    const badRow = Buffer.from(rawTable)
+    badRow.writeBigUInt64LE(999n, recordAt(1) + 16)
+    await writeFile(frameTablePath(path), badRow)
+    expect(await tables.rangeOutcome(path, headerLine, 1, 1)).toEqual({ status: 'declined' })
+
+    // Missing table returns missing; decode failure (wrong headerValue for strict decoder) declines cleanly.
+    await writeFile(frameTablePath(path), rawTable)
+    expect(await readJsonlFrameTableRangeOutcome(tables, path, { bad: true }, headerLine, 20, 5)).toEqual({ status: 'declined' })
+    await rm(frameTablePath(path), { force: true })
+    expect(await tables.rangeOutcome(path, headerLine, 20, 5)).toEqual({ status: 'missing' })
     tables.dispose()
   })
 })

@@ -51,7 +51,8 @@ import { ensureDurableDirectoryWin32, publishNewFileWin32 } from './win32.ts'
 import { verifyCurrentGenerationInWorker } from './migration-verifier.ts'
 import { prepareCatalogFacts } from './catalog-migration.ts'
 import {
-  parseStoredHeaderSync, readJsonlFrameTableTailOutcome, readJsonlIndexedWindow, readJsonlPrefixSync, readJsonlTailWindow, windowEventLimit,
+  parseStoredHeaderSync, readJsonlFrameTableRangeOutcome, readJsonlFrameTableTailOutcome, readJsonlIndexedWindow,
+  readJsonlPrefixSync, readJsonlTailWindow, windowEventLimit,
 } from './window.ts'
 import { FrameTables } from './frame-table.ts'
 import type { ZstdFrameRange } from './zstd.ts'
@@ -1008,6 +1009,21 @@ export class JsonlSessionPersistence extends SessionPersistence {
     // establish it, so a seeded history keeps the complete read path.
     if (meta.isSeeded) return undefined
     if (beforeSeq !== undefined) {
+      if (this.compression === 'zstd') {
+        const tabled = await readJsonlFrameTableRangeOutcome(
+          this.frameTables, path, headerValue, headerLine, beforeSeq, maxEvents, signal,
+        )
+        if (tabled.status === 'hit') {
+          const adopted = await adoptStoredEventsCooperatively(meta, [...tabled.window.events], this.locate(meta), signal)
+          return {
+            header: meta,
+            inheritedEventCount: SessionLogOffset(0),
+            events: adopted.events,
+            cursor: adopted.events.at(-1)?.seq ?? -1,
+            hasMore: tabled.window.hasMore,
+          }
+        }
+      }
       let indexed: Awaited<ReturnType<typeof readJsonlIndexedWindow>>
       try {
         indexed = await readJsonlIndexedWindow(

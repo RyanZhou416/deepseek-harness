@@ -21,7 +21,7 @@ import {
   type JsonlWindowIndex, type JsonlWindowIndexFrame, type JsonlWindowIndexSource, type LoadedWindowIndex,
 } from './window-index.ts'
 import type { WindowIndexMemo } from './window-index-memo.ts'
-import type { FrameTables, FrameTableTail } from './frame-table.ts'
+import type { FrameTableRange, FrameTables, FrameTableTail } from './frame-table.ts'
 import { createZstdFrameDecoder, decompressZstdFrame, scanZstdFrames } from './zstd.ts'
 
 /** Default trailing event bound for one history window. */
@@ -462,6 +462,33 @@ export async function readJsonlFrameTableTailOutcome(
   return window === undefined ? { status: 'declined' } : { status: 'hit', window }
 }
 
+/**
+ * Read a bounded backwards window of a Zstandard generation through its persisted binary frame table,
+ * avoiding full-file reads and `.window-index.json` parsing or rebuilds.
+ * @param tables - backend-owned frame tables.
+ * @param sourcePath - selected current-generation file path.
+ * @param headerValue - parsed physical header of the same revision.
+ * @param headerLine - exact header record text the table must reproduce.
+ * @param beforeSeq - exclusive end of the requested window.
+ * @param maxEvents - clamped positive window bound.
+ * @param signal - optional cancellation.
+ * @returns the validated window, `missing`, or `declined`.
+ */
+export async function readJsonlFrameTableRangeOutcome(
+  tables: FrameTables,
+  sourcePath: string,
+  headerValue: unknown,
+  headerLine: string,
+  beforeSeq: number,
+  maxEvents: number,
+  signal?: AbortSignal,
+): Promise<JsonlFrameTableTailOutcome> {
+  const outcome = await tables.rangeOutcome(sourcePath, headerLine, beforeSeq, maxEvents, signal)
+  if (outcome.status !== 'hit') return outcome
+  const window = await decodeFrameTableRange(sourcePath, outcome.range, headerValue, signal)
+  return window === undefined ? { status: 'declined' } : { status: 'hit', window }
+}
+
 /** Read and strictly decode the selected trailing frames of a validated table tail. */
 async function decodeFrameTableTail(
   sourcePath: string,
@@ -469,12 +496,38 @@ async function decodeFrameTableTail(
   headerValue: unknown,
   signal: AbortSignal | undefined,
 ): Promise<JsonlIndexedWindow | undefined> {
-  const first = tail.frames[0] as JsonlWindowIndexFrame
-  const bytes = await readGenerationRange(sourcePath, first.offset, tail.sizeBytes, signal)
+  return decodeFrameTableRange(
+    sourcePath,
+    { frames: tail.frames, startRow: tail.startRow, endRow: tail.totalRows, sizeBytes: tail.sizeBytes },
+    headerValue,
+    signal,
+  )
+}
+
+/** Read and strictly decode the selected contiguous frames of a validated table range. */
+async function decodeFrameTableRange(
+  sourcePath: string,
+  range: FrameTableRange,
+  headerValue: unknown,
+  signal: AbortSignal | undefined,
+): Promise<JsonlIndexedWindow | undefined> {
+  if (range.frames.length === 0) {
+    return { events: [], hasMore: false, inheritedEventCount: 0 }
+  }
+  const first = range.frames[0] as JsonlWindowIndexFrame
+  const last = range.frames[range.frames.length - 1] as JsonlWindowIndexFrame
+  const bytes = await readGenerationRange(sourcePath, first.offset, last.offset + last.length, signal)
   if (bytes === undefined) return undefined
   const current = await readWindowIndexSource(sourcePath, signal)
-  if (current?.sizeBytes !== tail.sizeBytes) return undefined
-  return decodeIndexedFrames(selectedPlains(bytes, first, tail.frames, 'zstd', signal), tail.startRow, tail.totalRows, headerValue, 0, signal)
+  if (current?.sizeBytes !== range.sizeBytes) return undefined
+  return decodeIndexedFrames(
+    selectedPlains(bytes, first, range.frames, 'zstd', signal),
+    range.startRow,
+    range.endRow,
+    headerValue,
+    0,
+    signal,
+  )
 }
 
 /** Select, read, and decode one backwards window from an accepted index. */
