@@ -9,7 +9,8 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { freemem, homedir, tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { pruneStaleAcpLogs } from "./acp-logs.js";
 import { LlmError } from '@deepseek-ai/dsh-llm';
 import { AcpProcess } from "./acp-process.js";
 import { applyModelAndEffort, detachBridge, freshReanswer, historyPrefixIntact, isOwnMessage, MAIN_PURPOSE, messagePrefixKey, mountBridge, pendingInput, permissionState, planPrompt, } from "./acp-session.js";
@@ -88,6 +89,9 @@ export class AntigravityRuntime {
     lastAccount;
     conversations = new Map();
     tenants = new Map();
+    /** Recently closed tenant credentials kept briefly for MCP teardown notifications. */
+    retiringTenants = new Map();
+    lastLogPruneAt = 0;
     /** Per-turn call-id tags already issued or observed in history; keeps `<rootCallId>:ptc:<n>` unique session-wide. */
     usedTurnTags = new Set();
     mutex = new KeyedMutex();
@@ -128,11 +132,14 @@ export class AntigravityRuntime {
             listTools: tenantKey => this.listTools(tenantKey),
             callTool: request => this.callTool(request),
             authorize: (tenantKey, bearerToken) => this.authorizeTenant(tenantKey, bearerToken),
+            authorizeRetiring: (tenantKey, bearerToken) => this.authorizeRetiringTenant(tenantKey, bearerToken),
         }, { keepAliveMs: host.config.keepAliveMs, log: message => host.log.info(message) });
         this.quota = new QuotaReader(() => this.binary, host.runCommand, host.config.quotaTtlMs, host.cloudCodeTransport, () => this.quotaSource());
         this.trackEmailRefresh();
         this.sweeper = setInterval(() => this.sweep(), SWEEP_INTERVAL_MS);
         this.sweeper.unref?.();
+        const initialPrune = setTimeout(() => { this.maybePruneAcpLogs(); }, 30_000);
+        initialPrune.unref?.();
     }
     /**
      * Record the binding of one conversation so a later process can resume it.
@@ -1938,13 +1945,7 @@ export class AntigravityRuntime {
             throw mapError(error);
         }
     }
-    /** Constant-time check of one tenant's current bearer credential. */
-    authorizeTenant(tenantKey, bearerToken) {
-        if (tenantKey === undefined || bearerToken === undefined)
-            return false;
-        const secret = this.tenants.get(tenantKey)?.tenantSecret;
-        if (secret === undefined)
-            return false;
+    secretsEqual(bearerToken, secret) {
         const left = Buffer.from(bearerToken, 'utf8');
         const right = Buffer.from(secret, 'utf8');
         if (left.length !== right.length) {
@@ -1953,11 +1954,45 @@ export class AntigravityRuntime {
         }
         return timingSafeEqual(left, right);
     }
+    /** Constant-time check of one tenant's current bearer credential. */
+    authorizeTenant(tenantKey, bearerToken) {
+        if (tenantKey === undefined || bearerToken === undefined)
+            return false;
+        const secret = this.tenants.get(tenantKey)?.tenantSecret;
+        if (secret === undefined)
+            return false;
+        return this.secretsEqual(bearerToken, secret);
+    }
+    /** Constant-time check against recently closed tenants for notification-only teardown grace. */
+    authorizeRetiringTenant(tenantKey, bearerToken) {
+        if (tenantKey === undefined || bearerToken === undefined)
+            return false;
+        const entry = this.retiringTenants.get(tenantKey);
+        if (entry === undefined)
+            return false;
+        if (entry.expiresAt <= Date.now()) {
+            this.retiringTenants.delete(tenantKey);
+            return false;
+        }
+        return this.secretsEqual(bearerToken, entry.secret);
+    }
     releaseTenant(conv) {
         if (conv.tenantKey === undefined)
             return;
+        if (conv.tenantSecret !== undefined) {
+            this.retiringTenants.set(conv.tenantKey, { secret: conv.tenantSecret, expiresAt: Date.now() + 15_000 });
+        }
         this.tenants.delete(conv.tenantKey);
         this.bridge.forgetTenant(conv.tenantKey);
+    }
+    maybePruneAcpLogs(now = Date.now()) {
+        if (this.disposed || now - this.lastLogPruneAt < 3_600_000)
+            return;
+        this.lastLogPruneAt = now;
+        const dirs = [...this.slots.values()].map(slot => dirname(slot.layout.logFile));
+        if (this.primaryHome !== undefined)
+            dirs.push(this.primaryHome);
+        void pruneStaleAcpLogs(dirs).catch(() => undefined);
     }
     answerPermission(conv, request) {
         if (conv.replayingPrelude === true) {
@@ -2618,6 +2653,11 @@ export class AntigravityRuntime {
         }
     }
     sweep() {
+        const nowSweep = Date.now();
+        for (const [key, entry] of this.retiringTenants) {
+            if (entry.expiresAt <= nowSweep) this.retiringTenants.delete(key);
+        }
+        this.maybePruneAcpLogs(nowSweep);
         const mainTtl = this.host.config.idleSessionTtlMs;
         const lowMem = freemem() < LOW_MEMORY_BYTES;
         const effectiveMainTtl = lowMem ? Math.min(mainTtl, LOW_MEMORY_IDLE_TTL_MS) : mainTtl;

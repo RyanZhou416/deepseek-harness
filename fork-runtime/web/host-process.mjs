@@ -82,6 +82,18 @@ function recordLifecycle(message) {
   }
 }
 
+if (process.env.DSH_TEMP_HYGIENE !== 'off') {
+  const hygieneTimer = setTimeout(() => {
+    void import('./temp-hygiene.mjs')
+      .then(({ runHostDiskHygiene }) => runHostDiskHygiene({
+        diagnosticsDir: process.env.DSH_DIAGNOSTICS,
+        keepMemoryRuns: process.env.DSH_KEEP_MEMORY_RUNS === '1',
+      }))
+      .catch(() => undefined)
+  }, 15_000)
+  hygieneTimer.unref()
+}
+
 const launcherPid = process.ppid
 recordLifecycle(`started; launcher pid ${String(launcherPid)}`)
 process.on('exit', (code) => {

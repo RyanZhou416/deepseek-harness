@@ -135,7 +135,9 @@ export class McpBridge {
         }
         const authorization = req.headers.authorization;
         const bearerToken = authorization?.startsWith('Bearer ') ? authorization.slice('Bearer '.length) : undefined;
-        if (!this.router.authorize(tenantKey, bearerToken)) {
+        const activeAuthorized = this.router.authorize(tenantKey, bearerToken);
+        const retiringAuthorized = !activeAuthorized && this.router.authorizeRetiring?.(tenantKey, bearerToken) === true;
+        if (!activeAuthorized && !retiringAuthorized) {
             res.writeHead(401).end();
             return;
         }
@@ -159,8 +161,13 @@ export class McpBridge {
         const messages = Array.isArray(body) ? body : [body];
         const requests = messages.filter((m) => isRecord(m) && typeof m.method === 'string' && m.id !== undefined && m.id !== null);
         if (requests.length === 0) {
-            // Notifications and client responses only.
+            // Notifications (e.g. notifications/cancelled during session close) and client responses only.
             res.writeHead(202).end();
+            return;
+        }
+        if (retiringAuthorized) {
+            // Closed tenants never serve new RPC requests (tools/call, tools/list, initialize).
+            res.writeHead(401).end();
             return;
         }
         const call = requests.find(r => r.method === 'tools/call');
