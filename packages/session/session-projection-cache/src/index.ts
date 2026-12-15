@@ -84,6 +84,15 @@ export const DEFAULT_COMPACTION_BATCH_SIZE = 16
 /** Default delay before the background retention pass starts, so startup traffic lands first. */
 export const DEFAULT_COMPACTION_START_DELAY_MS = 10_000
 
+/**
+ * Default interval (30 minutes) between repeated retention passes on long-lived
+ * Hosts when new writes landed since the previous pass. `0` disables repeats.
+ */
+export const DEFAULT_COMPACTION_INTERVAL_MS = 30 * 60 * 1000
+
+/** Consecutive per-record replace failures allowed before aborting one retention pass. */
+const MAX_CONSECUTIVE_REPLACE_ERRORS = 5
+
 /** Default minimum resident events before a post-checkpoint live trim reclaims pre-compaction history. */
 export const DEFAULT_LIVE_TRIM_MIN_RESIDENT_EVENTS = 4096
 
@@ -212,6 +221,13 @@ export interface Config {
    */
   compactionStartDelayMs?: number
   /**
+   * Interval (milliseconds) between subsequent background retention passes on a
+   * long-lived Host. A repeat pass is skipped when no writes landed since the
+   * previous pass; `0` runs only the startup pass. Defaults to
+   * {@link DEFAULT_COMPACTION_INTERVAL_MS}.
+   */
+  compactionIntervalMs?: number
+  /**
    * Maximum log events audited synchronously during one checkpoint write before
    * switching to chunked asynchronous auditing with event-loop yields. Defaults
    * to {@link DEFAULT_AUDIT_CHUNK_SIZE}.
@@ -236,6 +252,7 @@ export const Config: z<Config> = z.object({
   maxRetainedBytes: z.natural().min(1).default(DEFAULT_MAX_RETAINED_BYTES),
   compactionBatchSize: z.natural().min(1).default(DEFAULT_COMPACTION_BATCH_SIZE),
   compactionStartDelayMs: z.natural().default(DEFAULT_COMPACTION_START_DELAY_MS),
+  compactionIntervalMs: z.natural().default(DEFAULT_COMPACTION_INTERVAL_MS),
   auditChunkSize: z.natural().min(1).default(DEFAULT_AUDIT_CHUNK_SIZE),
   liveTrimMinResidentEvents: z.natural().default(DEFAULT_LIVE_TRIM_MIN_RESIDENT_EVENTS),
   liveTrimMinReclaimEvents: z.natural().min(1).default(DEFAULT_LIVE_TRIM_MIN_RECLAIM_EVENTS),
@@ -284,6 +301,9 @@ export class SessionProjectionCache extends Service {
   /** Keys the cache wrote while a retention pass runs; the pass must not replace them. */
   private readonly writtenDuringCompaction = new Set<SessionId>()
   private compacting = false
+  private disposed = false
+  private retentionTimer: ReturnType<typeof setTimeout> | undefined
+  private lastCompactedGeneration = -1
   /**
    * Next sequence each live Session has audited into its resume row. A failed audit does not
    * advance, so every later checkpoint re-examines the unverified tail instead of trusting it.
@@ -361,9 +381,32 @@ export class SessionProjectionCache extends Service {
   private scheduleRetentionPass(): void {
     /* v8 ignore next -- Config resolves compactionStartDelayMs to its default before construction */
     const delay = this.config.compactionStartDelayMs ?? DEFAULT_COMPACTION_START_DELAY_MS
-    const timer = setTimeout(() => { void this.compactRetainedBytes() }, delay)
+    this.ctx.effect(() => () => {
+      this.disposed = true
+      if (this.retentionTimer !== undefined) {
+        clearTimeout(this.retentionTimer)
+        this.retentionTimer = undefined
+      }
+    }, 'sessionProjectionCache.retentionTimer')
+    this.armRetentionTimer(delay, true)
+  }
+
+  private armRetentionTimer(delayMs: number, initial: boolean): void {
+    const timer = setTimeout(() => {
+      this.retentionTimer = undefined
+      void this.runScheduledRetentionPass(initial)
+    }, delayMs)
     timer.unref()
-    this.ctx.effect(() => () => { clearTimeout(timer) }, 'sessionProjectionCache.retentionTimer')
+    this.retentionTimer = timer
+  }
+
+  private async runScheduledRetentionPass(initial: boolean): Promise<void> {
+    if (initial || this.writeGeneration !== this.lastCompactedGeneration) {
+      await this.compactRetainedBytes()
+    }
+    /* v8 ignore next -- Config resolves compactionIntervalMs to its default before construction */
+    const interval = this.config.compactionIntervalMs ?? DEFAULT_COMPACTION_INTERVAL_MS
+    if (!this.disposed && interval > 0) this.armRetentionTimer(interval, false)
   }
 
   /**
@@ -968,6 +1011,7 @@ export class SessionProjectionCache extends Service {
     if (table === undefined) return
     /* v8 ignore next -- the cache opens the domain for lazy reads, whose table always scans */
     if (table.scan === undefined) return
+    const startedGeneration = this.writeGeneration
     this.compacting = true
     try {
       /* v8 ignore next -- Config resolves compactionBatchSize to its default before construction */
@@ -1012,6 +1056,7 @@ export class SessionProjectionCache extends Service {
       let reclaimed = 0
       let processed = 0
       let withinBudget = true
+      let consecutiveReplaceErrors = 0
       const deleteBatch: InventoryEntry[] = []
       const flushDeleteBatch = async (): Promise<boolean> => {
         if (deleteBatch.length === 0) return true
@@ -1065,13 +1110,15 @@ export class SessionProjectionCache extends Service {
             this.writeGeneration += 1
             this.deleteListingHint(entry.id)
             this.deleteViewedHint(entry.id)
+            consecutiveReplaceErrors = 0
             lightened += 1
             lightBytes += keptBytes
             droppedBytes += entry.bytes - keptBytes
           } catch (error: unknown) {
             /* v8 ignore start -- fail-soft maintenance fault; the suite has no fault-injecting medium */
+            consecutiveReplaceErrors += 1
             this.ctx.logger.warn(`session projection cache: lightweight replace of "${entry.id}" failed (record kept complete): ${String(error)}`)
-            return
+            if (consecutiveReplaceErrors >= MAX_CONSECUTIVE_REPLACE_ERRORS) return
             /* v8 ignore stop */
           }
         }
@@ -1079,6 +1126,8 @@ export class SessionProjectionCache extends Service {
       }
       /* v8 ignore next -- flushDeleteBatch only returns false on medium fault */
       if (!(await flushDeleteBatch())) return
+      const watermark = this.writtenDuringCompaction.size === 0 ? this.writeGeneration : startedGeneration
+      this.lastCompactedGeneration = Math.max(this.lastCompactedGeneration, watermark)
       if (retained > 0 || lightened > 0 || deleted > 0) {
         this.ctx.logger.info(
           `session projection cache: retained ${String(retained)} records (${String(retainedBytes)} bytes) within the ${String(budget)}-byte budget; `

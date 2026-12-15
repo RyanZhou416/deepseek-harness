@@ -6,12 +6,14 @@
  * absent; an unsafe key or undeclared table is a caller error).
  */
 
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import type { KvUnit } from '@deepseek-ai/dsh-storage'
 import { JsonStorageBackend } from '../src/index.ts'
+import { renameWithRetry } from '../src/atomic.ts'
+import { ORPHAN_TMP_MIN_AGE_MS, sweepOrphanTmpFiles } from '../src/per-record-unit.ts'
 
 const roots: string[] = []
 
@@ -170,5 +172,53 @@ describe('per-record recordReader', () => {
     if (reader === undefined) throw new Error('per-record unit must expose a recordReader')
     expect(await reader.listKeys()).toEqual({ tables: { sessions: [] }, global: null })
     await unit.close()
+  })
+
+  it('sweeps stale orphaned atomic .tmp files on table open while preserving fresh .tmp and live records', async () => {
+    const root = await freshRoot()
+    const tableDir = join(root, 'reader', 'sessions')
+    await mkdir(tableDir, { recursive: true })
+    const staleTmp = join(tableDir, '.00000000-0000-4000-8000-000000000001.tmp')
+    const freshTmp = join(tableDir, '.00000000-0000-4000-8000-000000000002.tmp')
+    const otherFile = join(tableDir, '.unrelated.tmp')
+    await writeFile(staleTmp, 'stale')
+    await writeFile(freshTmp, 'fresh')
+    await writeFile(otherFile, 'other')
+    const oldTime = new Date(Date.now() - ORPHAN_TMP_MIN_AGE_MS - 60_000)
+    await utimes(staleTmp, oldTime, oldTime)
+    await writeFile(join(tableDir, 'keep.json'), JSON.stringify({ version: 2, record: { ok: true } }))
+
+    const unit = await openUnit(root)
+    const reader = unit.recordReader
+    if (reader === undefined) throw new Error('per-record unit must expose a recordReader')
+    expect(await reader.listKeys()).toEqual({ tables: { sessions: ['keep'] }, global: null })
+    await expect(access(staleTmp)).rejects.toThrow()
+    await expect(access(freshTmp)).resolves.toBeUndefined()
+    await expect(access(otherFile)).resolves.toBeUndefined()
+    // Missing files passed to sweepOrphanTmpFiles fail soft without throwing.
+    expect(await sweepOrphanTmpFiles(tableDir, ['.00000000-0000-4000-8000-000000000099.tmp'], 0)).toBe(0)
+    await unit.close()
+  })
+
+  it('retries transient rename lock errors and propagates exhausted or non-transient errors', async () => {
+    let attempts = 0
+    const transient = Object.assign(new Error('locked'), { code: 'EPERM' })
+    await renameWithRetry('a', 'b', async () => {
+      attempts += 1
+      if (attempts < 3) throw transient
+    }, [0, 0, 0])
+    expect(attempts).toBe(3)
+
+    await expect(renameWithRetry('a', 'b', async () => {
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+    }, [0])).rejects.toThrow('busy')
+
+    const nonTransient = Object.assign(new Error('missing'), { code: 'ENOENT' })
+    let nonTransientAttempts = 0
+    await expect(renameWithRetry('a', 'b', async () => {
+      nonTransientAttempts += 1
+      throw nonTransient
+    }, [0, 0])).rejects.toThrow('missing')
+    expect(nonTransientAttempts).toBe(1)
   })
 })

@@ -42,6 +42,7 @@ import {
 } from '@deepseek-ai/dsh-storage-domain'
 import SessionProjectionCache, {
   DEFAULT_COMPACTION_BATCH_SIZE,
+  DEFAULT_COMPACTION_INTERVAL_MS,
   DEFAULT_COMPACTION_START_DELAY_MS,
   DEFAULT_MAX_RETAINED_BYTES,
 } from '../src/index.ts'
@@ -1270,7 +1271,7 @@ describe('SessionProjectionCache record budget', () => {
   async function budgetHarness(
     root: string,
     maxRetainedBytes: number,
-    timing: { batchSize?: number; startDelayMs?: number } = {},
+    timing: { batchSize?: number; startDelayMs?: number; intervalMs?: number } = {},
   ) {
     const ctx = new Context()
     contexts.push(ctx)
@@ -1293,6 +1294,7 @@ describe('SessionProjectionCache record budget', () => {
       // Tests that do not exercise the pass keep it beyond the suite's lifetime;
       // the dispose in afterEach clears the timer.
       compactionStartDelayMs: timing.startDelayMs ?? 60_000,
+      ...(timing.intervalMs === undefined ? {} : { compactionIntervalMs: timing.intervalMs }),
     })
     const table = ctx.storageDomain.get(projectionCacheDomainSpec.name)!.table('sessions')
     return { ctx, cache: ctx.sessionProjectionCache, table, info, warn }
@@ -1303,6 +1305,7 @@ describe('SessionProjectionCache record budget', () => {
     expect(resolved.maxRetainedBytes).toBe(DEFAULT_MAX_RETAINED_BYTES)
     expect(resolved.compactionBatchSize).toBe(DEFAULT_COMPACTION_BATCH_SIZE)
     expect(resolved.compactionStartDelayMs).toBe(DEFAULT_COMPACTION_START_DELAY_MS)
+    expect(resolved.compactionIntervalMs).toBe(DEFAULT_COMPACTION_INTERVAL_MS)
     expect(() => SessionProjectionCache.Config({ writeEveryEvents: 1, writeIntervalMs: 1, maxRetainedBytes: 0 }))
       .toThrow()
     expect(() => SessionProjectionCache.Config({ writeEveryEvents: 1, writeIntervalMs: 1, maxRetainedBytes: 1.5 }))
@@ -1313,6 +1316,33 @@ describe('SessionProjectionCache record budget', () => {
       .toThrow()
     expect(() => SessionProjectionCache.Config({ writeEveryEvents: 1, writeIntervalMs: 1, compactionStartDelayMs: -1 }))
       .toThrow()
+    expect(() => SessionProjectionCache.Config({ writeEveryEvents: 1, writeIntervalMs: 1, compactionIntervalMs: -1 }))
+      .toThrow()
+  })
+
+  it('re-runs retention compaction on compactionIntervalMs only after new writes and skips idle repeats', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-projcache-repeat-'))
+    roots.push(root)
+    await seedRecord(root, 'initial-a', rowsFor(1, 'a'.repeat(300)))
+    const { ctx, cache, info } = await budgetHarness(root, 350, { batchSize: 4, startDelayMs: 15, intervalMs: 30 })
+    // Startup pass runs once.
+    await vi.waitFor(() => { expect(info).toHaveBeenCalledTimes(1) }, { timeout: 2000 })
+    // Idle repeat skips scan when no new writes landed.
+    await new Promise(resolve => setTimeout(resolve, 75))
+    expect(info).toHaveBeenCalledTimes(1)
+
+    // New write advances writeGeneration -> next interval pass compacts again.
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('later-b') })
+    session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'b'.repeat(300) }], source: { kind: 'user' } }), {
+      surfaceOp: 'append',
+    })
+    await cache.write(session)
+    await vi.waitFor(() => { expect(info).toHaveBeenCalledTimes(2) }, { timeout: 2000 })
+
+    // compactionIntervalMs: 0 stops scheduling further repeat passes.
+    cache.config.compactionIntervalMs = 0
+    await new Promise(resolve => setTimeout(resolve, 60))
+    expect(info).toHaveBeenCalledTimes(2)
   })
 
   it('opens from the key index and reads a record only when a listing needs it', async () => {

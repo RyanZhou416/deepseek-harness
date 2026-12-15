@@ -28,7 +28,7 @@
  */
 
 import { readFileSync } from 'node:fs'
-import { mkdir, readFile, readdir, rename, rm } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rename, rm, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Dirent } from 'node:fs'
 import { StorageError } from '@deepseek-ai/dsh-storage'
@@ -39,6 +39,12 @@ import type { UnitState } from './format.ts'
 
 /** Keys become path segments in this layout; this set is path-safe on every OS. */
 const SAFE_KEY_RE = /^[a-zA-Z0-9_-]+$/
+
+/** Temp files emitted by `writeAtomic`: `.<uuid>.tmp`. */
+const ORPHAN_TMP_RE = /^\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/i
+
+/** Minimum age (5 minutes) before an orphaned `.tmp` file is swept so live writes are untouched. */
+export const ORPHAN_TMP_MIN_AGE_MS = 5 * 60 * 1000
 
 /**
  * Record documents one table load keeps open at once. Unbounded fan-out over a
@@ -144,14 +150,52 @@ async function readTree(descriptor: KvUnitDescriptor, dir: string): Promise<PerR
  * @param dir - Absolute table directory path.
  * @returns the record keys in directory order.
  */
+/**
+ * Remove stale orphaned `.tmp` files left behind by interrupted atomic writes.
+ * Fail-soft per file so a concurrent delete or lock never fails table listing.
+ * @param dir - Table directory holding the candidate temp files.
+ * @param names - Matched temp filenames inside `dir`.
+ * @param minAgeMs - Minimum age in milliseconds before a temp file is removed.
+ * @param now - Clock returning current epoch milliseconds.
+ * @returns number of stale temp files removed.
+ */
+export async function sweepOrphanTmpFiles(
+  dir: string,
+  names: readonly string[],
+  minAgeMs = ORPHAN_TMP_MIN_AGE_MS,
+  now: () => number = Date.now,
+): Promise<number> {
+  const cutoff = now() - minAgeMs
+  let removed = 0
+  for (const name of names) {
+    const filePath = join(dir, name)
+    try {
+      const info = await stat(filePath)
+      if (info.mtimeMs <= cutoff) {
+        await rm(filePath, { force: true })
+        removed += 1
+      }
+    } catch {
+      // Fail-soft: file may have been renamed or unlinked concurrently.
+      continue
+    }
+  }
+  return removed
+}
+
 async function listTableKeys(dir: string): Promise<string[]> {
   const files = await readdir(dir, { withFileTypes: true })
   const keys: string[] = []
+  const orphanTmps: string[] = []
   for (const file of files) {
-    if (!file.name.endsWith('.json')) continue
-    const key = file.name.slice(0, -'.json'.length)
-    if (SAFE_KEY_RE.test(key)) keys.push(key)
+    if (file.name.endsWith('.json')) {
+      const key = file.name.slice(0, -'.json'.length)
+      if (SAFE_KEY_RE.test(key)) keys.push(key)
+    } else if (ORPHAN_TMP_RE.test(file.name)) {
+      orphanTmps.push(file.name)
+    }
   }
+  if (orphanTmps.length > 0) await sweepOrphanTmpFiles(dir, orphanTmps)
   return keys
 }
 
