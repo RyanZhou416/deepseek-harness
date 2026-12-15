@@ -76,11 +76,14 @@ function renderThrown(value: unknown): string {
 /** Install automatic same-session continuation and its race fences. */
 export function apply(ctx: Context): void {
   const states = new Map<Agent, DriverState>()
+  /** Agents whose disposal already ran; prevents late events from pinning disposed owners in `states`. */
+  const disposedAgents = new WeakSet<Agent>()
   // Releases drivers still joining subagents when the plugin unloads.
   const unloading = Promise.withResolvers<void>()
 
-  /** Create state for an exact currently live agent. */
-  function stateFor(agent: Agent): DriverState {
+  /** Create state for an exact currently live agent, returning `undefined` for disposed agents. */
+  function liveStateFor(agent: Agent): DriverState | undefined {
+    if (disposedAgents.has(agent)) return undefined
     const existing = states.get(agent)
     if (existing !== undefined) return existing
     const state: DriverState = {
@@ -260,19 +263,24 @@ export function apply(ctx: Context): void {
   // plugin's own scheduling tasks settle.
   ctx.effect(function* () {
     ctx.on('agent/error', ({ agent }) => {
-      const state = stateFor(agent)
-      disarm(state)
+      const state = liveStateFor(agent)
+      if (state !== undefined) disarm(state)
     })
 
-    ctx.on('agent/disposed', ({ agent }) => { states.delete(agent) })
+    ctx.on('agent/disposed', ({ agent }) => {
+      disposedAgents.add(agent)
+      states.delete(agent)
+    })
     ctx.on('agent/created', ({ agent }) => {
-      const state = stateFor(agent)
+      const state = liveStateFor(agent)
+      if (state === undefined) return
       state.attempt = undefined
       state.competingQueued = false
       state.needsCheckpoint = false
     })
     ctx.on('agent/status', ({ agent, status }) => {
-      const state = stateFor(agent)
+      const state = liveStateFor(agent)
+      if (state === undefined) return
       if (status === 'idle') {
         state.competingQueued = false
         const attempt = state.attempt
@@ -300,7 +308,8 @@ export function apply(ctx: Context): void {
       }
     })
     ctx.on('goal/changed', ({ agent, change }) => {
-      const state = stateFor(agent)
+      const state = liveStateFor(agent)
+      if (state === undefined) return
       state.needsCheckpoint = true
       // A host-initiated pause stops goal execution: abort the live turn so the
       // model cannot keep acting or resume in the same turn. A model-initiated
@@ -314,21 +323,24 @@ export function apply(ctx: Context): void {
 
     ctx.on('agent/inbox/inserted', ({ agent, message }) => {
       if (!agent.inbox.nextTurn.some(candidate => candidate.id === message.id)) return
-      const state = stateFor(agent)
+      const state = liveStateFor(agent)
+      if (state === undefined) return
       const attempt = state.attempt
       if (attempt !== undefined && sameQueued(message.content, message.source, attempt)) return
       state.competingQueued = true
       if (attempt?.phase === 'queued') attempt.stale = true
     })
     ctx.on('agent/inbox/claimed', ({ agent, message }) => {
-      const state = stateFor(agent)
+      const state = liveStateFor(agent)
+      if (state === undefined) return
       const attempt = state.attempt
       if (attempt !== undefined && sameQueued(message.content, message.source, attempt)) {
         attempt.phase = 'claimed'
       }
     })
     ctx.on('agent/inbox/discarded', ({ agent, message }) => {
-      const state = stateFor(agent)
+      const state = liveStateFor(agent)
+      if (state === undefined) return
       const attempt = state.attempt
       if (attempt !== undefined && sameQueued(message.content, message.source, attempt)) {
         attempt.cancelled = true
@@ -338,7 +350,9 @@ export function apply(ctx: Context): void {
     ctx.on('session/event', (session: Session, event: SessionEvent) => {
       const agent = ctx.agents.get(session.id)
       if (agent === undefined || agent.session !== session) return
-      const state = stateFor(agent)
+      const state = liveStateFor(agent)
+      /* v8 ignore next -- agent was just verified live via ctx.agents.get(session.id) === agent */
+      if (state === undefined) return
       switch (event.type) {
         case 'user/message':
           if (state.attempt !== undefined && event.data.id === state.attempt.messageId) {
@@ -389,7 +403,9 @@ export function apply(ctx: Context): void {
         isGoalRoundSource(message.source))
       if (submitted === undefined) return next()
       const { content, source } = submitted
-      const state = stateFor(agent)
+      const state = liveStateFor(agent)
+      /* v8 ignore next -- pre-step only fires while an Agent is executing before disposal */
+      if (state === undefined) return { kind: 'reject' }
       let valid = false
       try {
         valid = validReservation(state, content, source)
@@ -454,8 +470,9 @@ export function apply(ctx: Context): void {
     // Loading a lifecycle driver over existing agents never inherits hidden
     // automatic authority from an earlier producer instance.
     for (const agent of ctx.agents.list()) {
-      const state = stateFor(agent)
-      disarm(state)
+      const state = liveStateFor(agent)
+      /* v8 ignore next -- agents.list() only returns live Agents */
+      if (state !== undefined) disarm(state)
     }
 
     // Yielded after listener registration, so this close runs first and the

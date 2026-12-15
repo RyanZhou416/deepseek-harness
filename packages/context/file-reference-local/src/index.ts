@@ -55,7 +55,8 @@ export class LocalFileReferenceService extends FileReferenceService {
     }
     validateConfig(this.config)
 
-    const installPrompt = (agent: Agent): ReturnType<Context['inject']> => {
+    const installPrompt = (agent: Agent): ReturnType<Context['inject']> | undefined => {
+      if (ctx.agents.get(agent.id) !== agent) return undefined
       const existing = this.promptFibers.get(agent)
       if (existing !== undefined) return existing
       const fiber = agent.ctx.inject(['systemPrompt'], (scope) => {
@@ -111,6 +112,11 @@ export class LocalFileReferenceService extends FileReferenceService {
     signal: AbortSignal,
   ): Promise<FileReferenceCandidate[]> {
     const cwd = await this.ctx.workingDirectory.ensure(agent, signal)
+    if (this.ctx.agents.get(agent.id) !== agent) {
+      this.searches.get(agent)?.search.dispose()
+      this.searches.delete(agent)
+      return []
+    }
     let cached = this.searches.get(agent)
     if (cached?.cwd !== cwd) {
       cached?.search.dispose()

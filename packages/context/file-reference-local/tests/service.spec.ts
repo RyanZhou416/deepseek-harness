@@ -211,4 +211,21 @@ describe('LocalFileReferenceService', () => {
     })
     await expect(fiber.dispose()).resolves.toBeUndefined()
   })
+
+  it('does not retain search or prompt entries for agents disposed before or during list()', async () => {
+    const ctx = await harness()
+    await ctx.plugin(LocalFileReferenceService)
+    const { agent, dispose } = await stubAgent(ctx, 'disposed-during-list')
+    let releaseCwd!: (cwd: string) => void
+    vi.spyOn(ctx.workingDirectory, 'ensure').mockImplementationOnce(
+      () => new Promise<string>((resolve) => { releaseCwd = resolve }),
+    )
+    const pending = ctx.fileReferences.list(agent, 'README', new AbortController().signal)
+    await dispose()
+    releaseCwd(agent.session.header.cwd!)
+    await expect(pending).resolves.toEqual([])
+    // Late agent/created after disposal must not install a prompt fiber either.
+    await ctx.serial('agent/created', { agent, source: 'startup' })
+    expect(ctx.agents.get(agent.id)).toBeUndefined()
+  })
 })

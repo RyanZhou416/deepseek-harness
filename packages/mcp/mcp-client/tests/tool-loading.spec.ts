@@ -312,3 +312,15 @@ it('loads and calls an on-demand server\'s tool through the plugin and withdraws
   expect(ctx.tools.get('mcp__demo__load_tools')).toBeUndefined()
   expect(ctx.tools.get('mcp__demo__ping', agent)).toBeUndefined()
 })
+
+it('rejects late tool loads for a disposed agent without pinning it', async () => {
+  const ctx = await host()
+  const { sync } = await onDemand(ctx)
+  await sync([{ name: 'ping', description: 'Ping', inputSchema: object }])
+  const { agent, dispose } = await createAgent(ctx)
+  await dispose()
+  expect(await load(ctx, agent, ['ping'])).toMatchObject({
+    isError: true,
+    error: { message: expect.stringMatching(/disposed agent/) },
+  })
+})

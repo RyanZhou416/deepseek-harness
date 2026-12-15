@@ -894,6 +894,7 @@ export class SessionTitleService extends Service {
       return await fallback
     } finally {
       delete state.fallback
+      if (this.ctx.sessions.get(session.id) !== session) this.work.delete(session)
     }
   }
 }

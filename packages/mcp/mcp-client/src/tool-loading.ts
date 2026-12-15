@@ -38,6 +38,8 @@ export class McpToolLoader {
   /** The published generation's tools by raw name; empty while none is published. */
   private offered: ReadonlyMap<string, ToolDefinition> = new Map()
   private readonly loads = new Map<Agent, AgentLoads>()
+  /** Agents whose disposal already ran; prevents late calls from pinning disposed owners in `loads`. */
+  private readonly disposedAgents = new WeakSet<Agent>()
 
   /**
    * Define the loader and release each agent's loaded tools with the agent.
@@ -68,6 +70,7 @@ export class McpToolLoader {
       execute: (args, exec) => new Promise((resolve) => { resolve(this.load(args.tools, exec.agent)) }),
     })
     ctx.on('agent/disposed', ({ agent }) => {
+      this.disposedAgents.add(agent)
       const loads = this.loads.get(agent)
       this.loads.delete(agent)
       // Cordis contains disposal failures, and this plugin's unload awaits a disposal still in flight.
@@ -134,6 +137,7 @@ export class McpToolLoader {
   /** Validate every requested name before registering any in the agent's own scope. */
   private load(requested: readonly string[], agent: Agent | undefined): string {
     if (agent === undefined) throw new Error(`${this.name} requires an agent`)
+    if (this.disposedAgents.has(agent)) throw new Error(`${this.name} cannot load tools for a disposed agent`)
     if (requested.length === 0) throw new Error(`${this.name} requires at least one tool name`)
     const unknown = requested.filter(name => !this.offered.has(name))
     if (unknown.length > 0) {
