@@ -29,7 +29,10 @@ import { deriveSessionMessageStatus } from './status.ts'
 export const name = 'tool-session-message'
 
 /** Services required for exact sender identity, Session creation, and target activation. */
-export const inject = ['tools', 'agents', 'sessionController', 'sessionReferenceResolver', 'permissionPresets', 'agentDefaultModel', 'llm']
+export const inject = [
+  'tools', 'agents', 'sessionController', 'sessionQuery', 'sessionReferenceResolver',
+  'permissionPresets', 'agentDefaultModel', 'llm',
+]
 
 /** Model-visible source label for a relayed Session message. */
 export const SESSION_MESSAGE_GUIDANCE = 'Message from another Session'
@@ -124,6 +127,7 @@ async function inspectSession(
   signal: AbortSignal,
 ): Promise<{ meta: SessionHeader; events: readonly SessionEvent[] }> {
   using observation = await ctx.sessionQuery.observeSession(targetSessionId, { signal, projectionMode: 'none' })
+  // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
   return { meta: observation.header, events: [...observation.events] }
 }
 
@@ -610,7 +614,9 @@ export function apply(ctx: Context): void {
       if (args.action === 'find') {
         const query = args.query?.trim()
         if (query === undefined || query.length === 0) throw new TypeError('query must not be blank for find')
-        const candidates = await ctx.sessionReferenceResolver.listCandidates(caller, query, undefined, exec.signal)
+        const candidates = await ctx.sessionReferenceResolver.listCandidates(
+          caller, query, undefined, exec.signal, { excludeSubagentSessions: true },
+        )
         exec.signal.throwIfAborted()
         const archived = new Set(ctx.get('workspaceRegistry')?.archivedSessionIds ?? [])
         const sessions = candidates
@@ -630,9 +636,9 @@ export function apply(ctx: Context): void {
       const sessionId = SessionId(sessionIdText)
 
       if (args.action === 'status') {
-        const inspection = await inspectSession(ctx, sessionId, exec.signal)
+        const metadata = await ctx.sessionQuery.observeSessionMetadata(sessionId, { signal: exec.signal, projectionKeys: [] })
         exec.signal.throwIfAborted()
-        const header = inspection.meta
+        const header = metadata.header
         const archived = new Set(ctx.get('workspaceRegistry')?.archivedSessionIds ?? [])
         const isArchived = archived.has(sessionId)
         const cwd = header.cwd

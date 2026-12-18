@@ -3,14 +3,13 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { Context } from '@deepseek-ai/cordis'
+import { Context, Service } from '@deepseek-ai/cordis'
 import Include from '@deepseek-ai/cordis-plugin-include'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionController } from '@deepseek-ai/dsh-api-session-controller'
 import type SessionReferenceResolver from '@deepseek-ai/dsh-session-reference'
-import type { SessionQueryEngine } from '@deepseek-ai/dsh-session-query'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import SessionStore from '@deepseek-ai/dsh-session-store'
@@ -91,9 +90,32 @@ describe('tool-session-message through a real Loader composition', () => {
             return {
               name: 'fixture-session-query',
               apply(ctx: Context) {
-                ctx.provide('sessionQuery', {
-                  listSessions: () => Promise.resolve([]),
-                } as unknown as SessionQueryEngine)
+                // Register as a real Cordis Service so Cordis enforces `inject: [..., 'sessionQuery']` strictly.
+                class FixtureSessionQuery extends Service {
+                  static readonly inject = ['sessions']
+                  constructor(serviceCtx: Context) {
+                    super(serviceCtx, 'sessionQuery')
+                  }
+                  listSessions = () => Promise.resolve([])
+                  observeSessionMetadata = (sessionId: SessionId) => {
+                    const live = this.ctx.sessions.get(sessionId)
+                    if (live === undefined) return Promise.reject(new Error(`missing session ${sessionId}`))
+                    return Promise.resolve({
+                      header: live.header,
+                      projections: { asOfSeq: -1, values: {}, meta: {} },
+                    })
+                  }
+                  observeSession = async (sessionId: SessionId) => {
+                    const live = this.ctx.sessions.get(sessionId)
+                    if (live === undefined) throw new Error(`missing session ${sessionId}`)
+                    return {
+                      header: live.header,
+                      events: await live.readEvents(),
+                      [Symbol.dispose]: () => {},
+                    }
+                  }
+                }
+                ctx.plugin(FixtureSessionQuery)
               },
             }
           case 'fixture-permission-presets':
@@ -171,5 +193,30 @@ describe('tool-session-message through a real Loader composition', () => {
       senderSessionId: sender.id,
     })
     expect(message.content).toContainEqual({ type: 'text', text: 'Loader-composed delivery.' })
+
+    // Regression: real Cordis Service access via `ctx.sessionQuery` must succeed under Loader isolation.
+    const statusResult = await executeModelTool(context, {
+      signal: new AbortController().signal,
+      callId: ToolCallId('loader-session-status'),
+      name: 'session_query',
+      arguments: { action: 'status', session_id: target.id },
+      agent: sender,
+    })
+    expect(statusResult.isError).toBe(false)
+    expect(statusResult.content[0]?.type).toBe('text')
+    expect(statusResult.content[0]?.type === 'text' ? statusResult.content[0].text : '')
+      .toContain(`Session ${target.id} status: idle`)
+
+    const msgStatusResult = await executeModelTool(context, {
+      signal: new AbortController().signal,
+      callId: ToolCallId('loader-message-status'),
+      name: 'session_query',
+      arguments: { action: 'message_status', session_id: target.id, message_id: 'missing-msg' },
+      agent: sender,
+    })
+    expect(msgStatusResult.isError).toBe(false)
+    expect(msgStatusResult.content[0]?.type).toBe('text')
+    expect(msgStatusResult.content[0]?.type === 'text' ? msgStatusResult.content[0].text : '')
+      .toContain('session message missing-msg: unknown')
   })
 })

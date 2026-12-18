@@ -37,9 +37,11 @@ test('serialToolRetryHint and appendPromptNotice stay silent on attempt 0 and es
 
     const first = serialToolRetryHint(1, true);
     assert.ok(first && first.includes('AT MOST ONE tool call') && first.includes('todo_write'));
+    assert.ok(first.includes('ONLY to this single retry step') && first.includes('resume normal parallel tool calling'));
 
     const second = serialToolRetryHint(2, true);
     assert.ok(second && second.includes('Two consecutive generation attempts') && second.includes('ONLY ONE small'));
+    assert.ok(second.includes('ONLY to this single retry step') && second.includes('resume normal parallel tool calling'));
 
     const noTools = serialToolRetryHint(1, false);
     assert.ok(noTools && noTools.includes('concise, direct response') && !noTools.includes('todo_write'));

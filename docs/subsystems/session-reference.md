@@ -187,9 +187,10 @@ Exact-read consumer that prepares immutable cross-session message context.
  * working-directory affinity order; relevance breaks ties within it.
  * @param limit - optional positive result cap.
  * @param signal - optional cancellation boundary for host autocomplete teardown.
+ * @param options - optional corpus filters such as omitting delegated subagent Sessions.
  * @returns candidates with canonical mention labels and presentation titles.
  */
-async listCandidates( agent: Agent, query: string = '', limit: number = this.config.candidateLimit, signal?: AbortSignal, ): Promise<SessionReferenceCandidate[]>
+async listCandidates( agent: Agent, query: string = '', limit: number = this.config.candidateLimit, signal?: AbortSignal, options?: { readonly excludeSubagentSessions?: boolean }, ): Promise<SessionReferenceCandidate[]>
 
 /**
  * Remote face of {@link listCandidates}: the configured candidate limit

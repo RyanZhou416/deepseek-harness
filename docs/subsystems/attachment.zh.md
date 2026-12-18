@@ -378,9 +378,35 @@ bindPrompt( agent: Agent, receiptIds: readonly FileUploadReceiptId[], requestId:
  * @param requestId - prompt identity carried by the queue occurrence.
  */
 retirePrompt(agent: Agent, requestId: string): void
+
+/**
+ * Test whether an upload storage operation is actively running for this Session.
+ * @param session - resident Session being evaluated for idle eviction.
+ * @returns whether at least one upload is in flight for `session`.
+ */
+hasInFlightUpload(session: Session): boolean
+
+/**
+ * Park uncommitted staged receipts before a residency eviction disposes `session` so
+ * resuming the same Session id restores draft uploads without invalidating browser receipts.
+ * @param session - Session about to undergo idle residency eviction.
+ */
+parkResidencyReceipts(session: Session): void
+
+/**
+ * Reattach parked residency receipts to a resumed (or eviction-aborted) Agent's Session.
+ * @param agent - resident Agent that now owns the Session identity.
+ */
+restoreResidencyReceipts(agent: Agent): void
+
+/**
+ * Drop any residency-parked receipts for a Session that was permanently disposed.
+ * @param sessionId - Session identity leaving the Host outside residency eviction.
+ */
+discardParkedReceipts(sessionId: SessionId): void
 ```
 
-Types: [Agent](core.zh.md) · [SessionId](core.zh.md)
+Types: [Agent](core.zh.md) · [Session](session.zh.md) · [SessionId](core.zh.md)
 
 Source: [`packages/client/file-upload/src/index.ts`](../../packages/client/file-upload/src/index.ts)
 <!-- END GENERATED cordis-surface -->

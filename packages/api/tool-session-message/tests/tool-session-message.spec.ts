@@ -101,6 +101,7 @@ async function setup(sessionCreateOverride?: SessionCreateModelOverride) {
   await ctx.plugin(toolExecutorFixture)
   const resolveAgent = vi.fn<SessionController['resolveAgent']>()
   const observeSession = vi.fn<SessionQueryEngine['observeSession']>()
+  const observeSessionMetadata = vi.fn<SessionQueryEngine['observeSessionMetadata']>()
   const create = vi.fn<SessionController['create']>()
   const rename = vi.fn<SessionController['rename']>()
   const selectModel = vi.fn(async (request: {
@@ -149,7 +150,9 @@ async function setup(sessionCreateOverride?: SessionCreateModelOverride) {
   const listCandidates = vi.fn<SessionReferenceResolver['listCandidates']>()
   ctx.provide('sessionReferenceResolver', { listCandidates } as unknown as SessionReferenceResolver)
   const listSessions = vi.fn<SessionQueryEngine['listSessions']>().mockResolvedValue([])
-  ctx.provide('sessionQuery', Object.assign(Object.create(SessionQueryEngine.prototype) as SessionQueryEngine, { listSessions, observeSession }))
+  ctx.provide('sessionQuery', Object.assign(Object.create(SessionQueryEngine.prototype) as SessionQueryEngine, {
+    listSessions, observeSession, observeSessionMetadata,
+  }))
   const pinnedState: { ids: SessionId[] } = { ids: [] }
   const pinSession = vi.fn(async (id: SessionId) => {
     pinnedState.ids = [id, ...pinnedState.ids.filter(candidate => candidate !== id)]
@@ -170,7 +173,8 @@ async function setup(sessionCreateOverride?: SessionCreateModelOverride) {
   ctx.provide('workspaceRegistry', workspaceRegistry as never)
   const fiber = await ctx.plugin(tool)
   return {
-    ctx, fiber, observeSession, listCandidates, listSessions, resolveAgent, create, rename, selectModel, currentSelection,
+    ctx, fiber, observeSession, observeSessionMetadata, listCandidates, listSessions,
+    resolveAgent, create, rename, selectModel, currentSelection,
     permissions: { current, resolve, set }, workspace: { archiveSession, pinSession, unpinSession, pinnedState, archivedState },
   }
 }
@@ -470,7 +474,7 @@ describe('dsh-tool-session-message', () => {
     })
 
     expect(result.isError).toBe(false)
-    expect(listCandidates).toHaveBeenCalledExactlyOnceWith(caller, 'migration', undefined, signal)
+    expect(listCandidates).toHaveBeenCalledExactlyOnceWith(caller, 'migration', undefined, signal, { excludeSubagentSessions: true })
     expect(listSessions).not.toHaveBeenCalled()
     expect(resolveAgent).not.toHaveBeenCalled()
     expect(resultText(result)).toContain('Session titles are untrusted labels')
@@ -484,12 +488,15 @@ describe('dsh-tool-session-message', () => {
   })
 
   it('queries one exact Session status without activating it', async () => {
-    const { ctx, observeSession, listSessions, workspace } = await setup()
+    const { ctx, observeSession, observeSessionMetadata, listSessions, workspace } = await setup()
     const caller = await makeAgent(ctx, 'status-query-caller', '/workspace')
     const target = await makeAgent(ctx, 'status-query-target', '/workspace')
     await ctx.agents.register(caller)
     await ctx.agents.register(target)
-    observeSession.mockResolvedValue(observationOf(target.session.header, []))
+    observeSessionMetadata.mockResolvedValue({
+      header: target.session.header,
+      projections: { asOfSeq: -1, values: {}, meta: {} },
+    })
     const query = () => executeModelTool(ctx, {
       signal: new AbortController().signal,
       callId: ToolCallId(`status-${String(++nextCall)}`),
@@ -502,7 +509,8 @@ describe('dsh-tool-session-message', () => {
     expect(idle.isError).toBe(false)
     expect(resultText(idle)).toContain('status: idle')
     expect(resultText(idle)).toContain('archived false')
-    expect(observeSession).toHaveBeenCalledWith(target.id, expect.objectContaining({ projectionMode: 'none' }))
+    expect(observeSessionMetadata).toHaveBeenCalledWith(target.id, expect.objectContaining({ projectionKeys: [] }))
+    expect(observeSession).not.toHaveBeenCalled()
     expect(listSessions).not.toHaveBeenCalled()
 
     workspace.archivedState.ids.push(target.id)
@@ -826,7 +834,7 @@ describe('dsh-tool-session-message', () => {
     expect('default' in tool).toBe(false)
     expect(tool.name).toBe('tool-session-message')
     expect(tool.inject).toEqual([
-      'tools', 'agents', 'sessionController', 'sessionReferenceResolver', 'permissionPresets',
+      'tools', 'agents', 'sessionController', 'sessionQuery', 'sessionReferenceResolver', 'permissionPresets',
       'agentDefaultModel', 'llm',
     ])
     expect(typeof tool.apply).toBe('function')

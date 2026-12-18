@@ -111,6 +111,8 @@ export class SessionReferenceResolver extends TypertRemoteService {
   private readonly config: Required<Omit<Config, 'maxReferenceBytes'>> & { maxReferenceBytes: number | undefined }
   /** The latest candidate search index; each discovery call updates it with the complete current list. */
   private candidateIndex: TextSearchIndex<LabelledCandidate> | undefined
+  /** The latest ordinary-only candidate search index for calls that exclude delegated subagent Sessions. */
+  private ordinaryCandidateIndex: TextSearchIndex<LabelledCandidate> | undefined
   /**
    * Event-invalidated session listing reused by remote keystroke refinement (`query !== ''`) so
    * typing `@foo` does not walk persistence on every character. Opening `@` (`query === ''`)
@@ -207,14 +209,20 @@ export class SessionReferenceResolver extends TypertRemoteService {
   private async readSessionRecords(
     reuseCached: boolean,
     query: string,
+    excludeSubagentSessions: boolean,
     signal?: AbortSignal,
   ): Promise<readonly SessionRecord[]> {
-    if (reuseCached && query !== '' && this.remoteListing !== undefined) {
+    if (!excludeSubagentSessions && reuseCached && query !== '' && this.remoteListing !== undefined) {
       return this.remoteListing
     }
     const epoch = this.remoteListingEpoch
-    const records = await settleWithCancellation(this.ctx.sessionQuery.listSessions(signal), signal)
-    if (reuseCached && epoch === this.remoteListingEpoch) {
+    const records = await settleWithCancellation(
+      excludeSubagentSessions
+        ? this.ctx.sessionQuery.listSessions(signal, { excludeSubagentSessions: true })
+        : this.ctx.sessionQuery.listSessions(signal),
+      signal,
+    )
+    if (!excludeSubagentSessions && reuseCached && epoch === this.remoteListingEpoch) {
       this.remoteListing = records
     }
     return records
@@ -238,6 +246,7 @@ export class SessionReferenceResolver extends TypertRemoteService {
    * working-directory affinity order; relevance breaks ties within it.
    * @param limit - optional positive result cap.
    * @param signal - optional cancellation boundary for host autocomplete teardown.
+   * @param options - optional corpus filters such as omitting delegated subagent Sessions.
    * @returns candidates with canonical mention labels and presentation titles.
    */
   async listCandidates(
@@ -245,21 +254,25 @@ export class SessionReferenceResolver extends TypertRemoteService {
     query: string = '',
     limit: number = this.config.candidateLimit,
     signal?: AbortSignal,
+    options?: { readonly excludeSubagentSessions?: boolean },
   ): Promise<SessionReferenceCandidate[]> {
     const reuseCached = this.useRemoteListingCache
+    const excludeSubagentSessions = options?.excludeSubagentSessions === true
     if (!Number.isSafeInteger(limit) || limit <= 0) {
       throw new SessionReferenceError('candidate limit must be a positive safe integer', 'SESSION_REFERENCE_INVALID_REFERENCE')
     }
     const targetCwd = agent.session.header.cwd
     assertNotCancelled(signal)
-    const records = (await this.readSessionRecords(reuseCached, query, signal))
+    const records = (await this.readSessionRecords(reuseCached, query, excludeSubagentSessions, signal))
       .filter(record => record.header.id !== agent.id)
       .map(record => ({ record }))
     const labelled = this.projectedLabels(records)
     // Discovery runs at keystroke rate: each call updates the previous call's
     // index so unchanged titles, ids, and paths keep their preparation.
-    const index = this.candidateIndex?.update(labelled, candidateKeys) ?? new TextSearchIndex(labelled, candidateKeys)
-    this.candidateIndex = index
+    const previousIndex = excludeSubagentSessions ? this.ordinaryCandidateIndex : this.candidateIndex
+    const index = previousIndex?.update(labelled, candidateKeys) ?? new TextSearchIndex(labelled, candidateKeys)
+    if (excludeSubagentSessions) this.ordinaryCandidateIndex = index
+    else this.candidateIndex = index
     return index.search(query).map((match, rank) => ({ ...match, rank }))
       .sort((a, b) => candidateRank(a.record.header.cwd, targetCwd) - candidateRank(b.record.header.cwd, targetCwd)
         || a.rank - b.rank)

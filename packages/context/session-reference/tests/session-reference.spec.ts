@@ -799,6 +799,32 @@ describe('session reference discovery and preparation', () => {
     })])
   })
 
+  it('forwards excludeSubagentSessions to sessionQuery.listSessions and maintains an ordinary candidate index separately', async () => {
+    const ctx = await harness()
+    const target = await createLiveSession(ctx, { id: brandString<SessionId>('target'), meta: { cwd: '/same' } })
+    const ordinary = await createLiveSession(ctx, { id: brandString<SessionId>('ordinary'), meta: { cwd: '/same', createdAt: 10 } })
+    await createLiveSession(ctx, { id: brandString<SessionId>('delegated'), meta: { cwd: '/same', createdAt: 20, origin: 'subagent' } })
+    const listSpy = vi.spyOn(ctx.sessionQuery, 'listSessions')
+
+    // First call builds the ordinary index; second call exercises ordinaryCandidateIndex.update().
+    const signal = new AbortController().signal
+    const first = await ctx.sessionReferenceResolver.listCandidates(
+      fakeAgent(target), 'ordinary', undefined, signal, { excludeSubagentSessions: true },
+    )
+    const second = await ctx.sessionReferenceResolver.listCandidates(
+      fakeAgent(target), '', undefined, signal, { excludeSubagentSessions: true },
+    )
+    expect(first.map(c => c.sessionId)).toEqual([ordinary.id])
+    expect(second.map(c => c.sessionId)).toEqual([ordinary.id])
+    expect(listSpy).toHaveBeenNthCalledWith(1, signal, { excludeSubagentSessions: true })
+    expect(listSpy).toHaveBeenNthCalledWith(2, signal, { excludeSubagentSessions: true })
+
+    // Standard all-session listing still includes delegated subagents without interference.
+    const all = await ctx.sessionReferenceResolver.listCandidates(fakeAgent(target), '', undefined, signal)
+    expect(all.map(c => c.sessionId)).toContain(brandString<SessionId>('delegated'))
+    expect(listSpy).toHaveBeenNthCalledWith(3, signal)
+  })
+
   it('falls back to the projected title when a subagent projection has no label', async () => {
     const ctx = await harness()
     const target = await createLiveSession(ctx, { id: brandString<SessionId>('target'), meta: { cwd: '/same' } })

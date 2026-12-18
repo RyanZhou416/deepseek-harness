@@ -214,7 +214,7 @@ export function serialToolRetryHint(attempt, hasTools = true) {
             'To complete this step reliably:',
             '1. Emit AT MOST ONE tool call in this response (do NOT call multiple tools in parallel).',
             '2. Skip calling todo_write in this step if you need to call another tool (you can update todos in a later step).',
-            'Proceed directly with the single most important next action.',
+            'This restriction applies ONLY to this single retry step; once this step succeeds, resume normal parallel tool calling and todo_write freely on all subsequent steps. Proceed directly with the single most important next action.',
         ].join('\n');
     }
     return [
@@ -222,6 +222,7 @@ export function serialToolRetryHint(attempt, hasTools = true) {
         'You MUST avoid parallel tool calls and large combined tool payloads in this step:',
         '1. Emit ONLY ONE small, self-contained tool call (NEVER combine todo_write with another tool, and NEVER emit multiple tool calls in one response).',
         '2. If no single small tool call is safe, reply briefly in plain text stating the next concrete step without calling any tool.',
+        'This restriction applies ONLY to this single retry step; once this step succeeds, resume normal parallel tool calling and todo_write freely on all subsequent steps.',
     ].join('\n');
 }
 /**
