@@ -23,6 +23,10 @@ export const MAIN_PURPOSE = 'main';
 export function freshReanswer() {
     return { rounds: 0, key: undefined, blocks: [], blocksAreReplay: false, granted: 0, awaiting: false, freshSession: false };
 }
+/** Fresh per-request recovery state for upstream mid-stream bare `INVALID_ARGUMENT` (HTTP 400) failures. */
+export function freshInvalidArgRecovery() {
+    return { key: undefined, attempts: 0 };
+}
 /** Snapshot the conflict, identity, and liveness facts the permission gate reads. */
 export function permissionState(conv) {
     return {

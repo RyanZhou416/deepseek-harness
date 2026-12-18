@@ -169,6 +169,93 @@ export const CALL_TOOL = {
 /** Maximum in-place continuation prompts sent per turn when `agy` ends a turn right after a native permission denial. */
 export const MAX_PERMISSION_CONTINUATIONS = 2;
 /**
+ * Maximum self-healing serialized-tool retries per identical request after upstream
+ * aborts generation with a bare generic `INVALID_ARGUMENT (code 400): Request contains
+ * an invalid argument.`. Caps total tries at `1 + MAX_INVALID_ARG_SERIAL_RETRIES` (3)
+ * instead of burning 5 identical blind cold replays.
+ */
+export const MAX_INVALID_ARG_SERIAL_RETRIES = 2;
+/** Pattern matching upstream's bare generic HTTP 400 with no field or schema detail. */
+const BARE_INVALID_ARGUMENT_DETAIL = /\bINVALID_ARGUMENT\b[\s\S]{0,60}\bRequest contains an invalid argument\b/i;
+/**
+ * Whether an error is upstream's bare generic `INVALID_ARGUMENT (code 400): Request
+ * contains an invalid argument.` (observed mid-stream on `gemini-4-neon` when emitting
+ * parallel `call_mcp_tool` calls, especially alongside `todo_write`).
+ * Specific 400 diagnostics (such as unsupported image MIME types or context limits) return false.
+ * @param error - thrown failure from a turn or JSON-RPC call.
+ * @returns true only for the bare generic 400.
+ */
+export function isBareInvalidArgumentError(error) {
+    if (error === undefined || error === null)
+        return false;
+    const code = error?.code;
+    if (code === 'CONTEXT_WINDOW_EXCEEDED' || code === 'UPSTREAM_INVALID_ARGUMENT')
+        return false;
+    const message = error instanceof Error ? error.message : String(error);
+    return BARE_INVALID_ARGUMENT_DETAIL.test(message);
+}
+/**
+ * Protocol-level retry hint appended to the final ACP prompt block after a bare
+ * `INVALID_ARGUMENT (code 400)` abort so the retry avoids deterministic parallel
+ * `call_mcp_tool` generation without disabling parallel tools on normal turns.
+ * @param attempt - 1-based serialized retry index (`0` returns `undefined`).
+ * @param hasTools - whether the current request exposes tools.
+ * @returns notice text to append, or `undefined` on the initial normal attempt.
+ */
+export function serialToolRetryHint(attempt, hasTools = true) {
+    if (!Number.isInteger(attempt) || attempt <= 0)
+        return undefined;
+    if (!hasTools) {
+        return '[HARNESS_NOTICE] The previous generation attempt for this step was aborted mid-stream by the upstream server with HTTP 400 (INVALID_ARGUMENT). Retry this step with a concise, direct response.';
+    }
+    if (attempt === 1) {
+        return [
+            '[HARNESS_NOTICE] The previous generation attempt for this step was aborted mid-stream by the upstream server with HTTP 400 (INVALID_ARGUMENT), which commonly occurs when streaming multiple parallel MCP tool calls (especially alongside todo_write).',
+            'To complete this step reliably:',
+            '1. Emit AT MOST ONE tool call in this response (do NOT call multiple tools in parallel).',
+            '2. Skip calling todo_write in this step if you need to call another tool (you can update todos in a later step).',
+            'Proceed directly with the single most important next action.',
+        ].join('\n');
+    }
+    return [
+        '[HARNESS_NOTICE] Two consecutive generation attempts for this step were aborted mid-stream by the upstream server with HTTP 400 (INVALID_ARGUMENT).',
+        'You MUST avoid parallel tool calls and large combined tool payloads in this step:',
+        '1. Emit ONLY ONE small, self-contained tool call (NEVER combine todo_write with another tool, and NEVER emit multiple tool calls in one response).',
+        '2. If no single small tool call is safe, reply briefly in plain text stating the next concrete step without calling any tool.',
+    ].join('\n');
+}
+/**
+ * Return a new prompt-block array with a trailing text notice appended when `notice` is non-empty.
+ * Does not mutate the caller's array.
+ * @param blocks - ACP prompt blocks.
+ * @param notice - optional notice text.
+ * @returns original blocks when `notice` is empty, otherwise a shallow copy with the notice block appended.
+ */
+export function appendPromptNotice(blocks, notice) {
+    if (typeof notice !== 'string' || notice.trim().length === 0)
+        return blocks;
+    return [...blocks, { type: 'text', text: `\n\n${notice}` }];
+}
+/**
+ * Retryable failure emitted while serialized-tool recovery retries remain for a bare
+ * `INVALID_ARGUMENT (code 400)`. Uses a short 1s retry hint so DSH retries promptly.
+ * @param cause - underlying bare 400 failure.
+ * @returns retryable `TRANSPORT` LlmError.
+ */
+export function upstreamInvalidArgumentRetryError(cause) {
+    const raw = cause instanceof Error ? cause.message : String(cause);
+    return new LlmError(labeled('TRANSPORT', raw), 'TRANSPORT', { cause, providerRetryAfterMs: 1_000 });
+}
+/**
+ * Non-retryable terminal failure raised once serialized-tool recovery retries are exhausted
+ * for a bare `INVALID_ARGUMENT (code 400)`.
+ * @param cause - underlying bare 400 failure.
+ * @returns non-retryable `UPSTREAM_INVALID_ARGUMENT` LlmError with actionable guidance.
+ */
+export function upstreamInvalidArgumentExhaustedError(cause) {
+    return new LlmError(labeled('UPSTREAM_INVALID_ARGUMENT', '上游流式生成工具调用时连续触发 HTTP 400 (INVALID_ARGUMENT)，已自动尝试单工具串行重试仍未恢复；本次工具调用未执行。建议临时切换模型/思考档位跑过此步，或明确指示先只执行单个小步骤（跳过 todo_write）。'), 'UPSTREAM_INVALID_ARGUMENT', { cause });
+}
+/**
  * Failure that ends one step as degraded, so the harness request-retry layer
  * asks for the identical request again about a second later and the plugin
  * re-answers inside the same ACP session.

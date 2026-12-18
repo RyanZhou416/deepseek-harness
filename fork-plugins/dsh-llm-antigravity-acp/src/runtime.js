@@ -13,11 +13,11 @@ import { basename, dirname, join } from 'node:path';
 import { pruneStaleAcpLogs } from "./acp-logs.js";
 import { LlmError } from '@deepseek-ai/dsh-llm';
 import { AcpProcess } from "./acp-process.js";
-import { applyModelAndEffort, detachBridge, freshReanswer, historyPrefixIntact, isOwnMessage, MAIN_PURPOSE, messagePrefixKey, mountBridge, pendingInput, permissionState, planPrompt, } from "./acp-session.js";
+import { applyModelAndEffort, detachBridge, freshInvalidArgRecovery, freshReanswer, historyPrefixIntact, isOwnMessage, MAIN_PURPOSE, messagePrefixKey, mountBridge, pendingInput, permissionState, planPrompt, } from "./acp-session.js";
 import { AccountPool, accountProfileOf, accountVisibleModels, buildLayouts, ensureLayout, familyForModel, loginCommand, pluginHome, proxyUrlFromEnv, readAccountEmail, SYSTEM_ACCOUNT_ID, TRANSIENT_COOLDOWN_MS, } from "./accounts.js";
 import { ModelCatalog, intersectVisible, isListedModel, nearestEffort } from "./catalog.js";
 import { asDegradeAction, asEffort, asEngineMode, asQuotaSource, current, EFFORTS } from "./config.js";
-import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isReanswerFailure, pumpStep, relayNotice } from "./conversation.js";
+import { AcpTurn, appendPromptNotice, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isBareInvalidArgumentError, isReanswerFailure, MAX_INVALID_ARG_SERIAL_RETRIES, pumpStep, relayNotice, serialToolRetryHint, upstreamInvalidArgumentExhaustedError, upstreamInvalidArgumentRetryError } from "./conversation.js";
 import { unlockAccountKeychain } from "./credential.js";
 import { AGENT_TOOL_PREFIX, CHUNKED_REPLAY_CHUNK_BYTES, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, MAX_REPLAY_CHUNKS, prepareNativeRequest, renderFullToolContracts, renderTranscript, replayPrompt, replayPromptChunks, splitSystem, UNLOCKED_REPLAY_BUDGET_BYTES, } from "./history.js";
 import { labeled } from "./labels.js";
@@ -1356,6 +1356,9 @@ export class AntigravityRuntime {
             conv.reanswer.awaiting = false;
             conv.reanswer.freshSession = false;
         }
+        if (conv.invalidArgRecovery.key !== key) {
+            conv.invalidArgRecovery = { key, attempts: 0 };
+        }
         if (conv.reanswer.awaiting) {
             yield* this.reanswer(conv, slot, proc, options, effort, systemText, preparedMessages, activeSchemas, tools, engineMode, promptCloak, effectiveCwd, sandboxMode, writableRoots);
             return;
@@ -1419,6 +1422,11 @@ export class AntigravityRuntime {
             const toolDelta = consumeToolDelta(conv, tools);
             if (toolDelta.length > 0)
                 blocks.unshift({ type: 'text', text: `${toolDelta}\n\n` });
+        }
+        const serialHint = serialToolRetryHint(conv.invalidArgRecovery.attempts, tools.length > 0);
+        if (serialHint !== undefined) {
+            blocks = appendPromptNotice(blocks, serialHint);
+            this.host.log.warn(`antigravity-acp: applying serialized single-tool retry hint (${conv.invalidArgRecovery.attempts}/${MAX_INVALID_ARG_SERIAL_RETRIES}) for ${conv.key} on ${options.model}`);
         }
         const nextKnownIds = messageIds(preparedMessages);
         conv.reportedToolCalls.clear();
@@ -1723,6 +1731,7 @@ export class AntigravityRuntime {
             backfilledSteps: 0,
             health: new RouteHealth(purpose === MAIN_PURPOSE, () => this.fastDecodeWallTps()),
             reanswer: freshReanswer(),
+            invalidArgRecovery: freshInvalidArgRecovery(),
             promptGen: 0,
             promptSettled: Promise.resolve(),
             knownIds: undefined,
@@ -2322,8 +2331,19 @@ export class AntigravityRuntime {
                 conv.turn = undefined;
             conv.dirty = true;
             this.sessions.forget(conv.dshSessionId);
+            if (isBareInvalidArgumentError(error)) {
+                if (conv.invalidArgRecovery.attempts < MAX_INVALID_ARG_SERIAL_RETRIES) {
+                    conv.invalidArgRecovery.attempts += 1;
+                    this.host.log.warn(`antigravity-acp: upstream bare INVALID_ARGUMENT (code 400) on ${options.model} (${conv.invalidArgRecovery.attempts}/${MAX_INVALID_ARG_SERIAL_RETRIES} serialized retry scheduled) for ${conv.key}`);
+                    throw upstreamInvalidArgumentRetryError(error);
+                }
+                conv.invalidArgRecovery = freshInvalidArgRecovery();
+                this.host.log.warn(`antigravity-acp: upstream bare INVALID_ARGUMENT (code 400) persisted after ${MAX_INVALID_ARG_SERIAL_RETRIES} serialized retries on ${options.model} for ${conv.key}; stopping retries`);
+                throw upstreamInvalidArgumentExhaustedError(error);
+            }
             throw mapError(error);
         }
+        conv.invalidArgRecovery = freshInvalidArgRecovery();
         if (finishKind === 'tool-calls') {
             conv.knownIds = ctx.nextKnownIds;
             return;

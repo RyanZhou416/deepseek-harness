@@ -19,6 +19,7 @@ const FAILURE_LABELS = {
     EMPTY_RESPONSE: '空响应',
     DEGRADED_ROUTE: '自动重答',
     DEGRADED_ROUTE_EXHAUSTED: '降智未恢复',
+    UPSTREAM_INVALID_ARGUMENT: '上游参数中断',
     PROCESS_CLEANUP_FAILED: '进程未退出',
     PLAN_REQUIRED: '套餐不含该模型',
     PROVIDER_ERROR: '模型请求失败',
