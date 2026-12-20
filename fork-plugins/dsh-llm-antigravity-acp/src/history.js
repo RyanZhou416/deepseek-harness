@@ -36,10 +36,10 @@ const PRELUDE_ACK_INSTRUCTION = 'History replay chunk received. Reply with only 
 const TOOL_CONDENSED_MARKER = '\n[... tool output condensed for context replay ...]\n';
 /** Upper bound of the omission notice, reserved before history is selected. */
 const OMISSION_NOTICE_RESERVE_BYTES = 128;
-/** Maximum number of non-offloaded user images re-attached inline from kept history turns. */
-const MAX_REPLAY_HISTORY_IMAGES = 8;
-/** Total base64 byte ceiling across re-attached history images (after at least the newest image fits). */
-const MAX_REPLAY_HISTORY_IMAGE_BYTES = 12 * 1024 * 1024;
+/** Maximum number of non-offloaded user/tool images re-attached inline from kept history or tool turns. */
+export const MAX_REPLAY_HISTORY_IMAGES = 8;
+/** Total base64 byte ceiling across re-attached inline images (after at least the first image fits). */
+export const MAX_REPLAY_HISTORY_IMAGE_BYTES = 12 * 1024 * 1024;
 /** User-role message source kinds injected by DSH context providers rather than typed by a human. */
 const BACKGROUND_USER_SOURCES = new Set([
     'runtime-context',
@@ -493,7 +493,12 @@ export function renderTranscript(messages, cloak = false) {
     }
     return lines.join('\n\n');
 }
-function renderBlocks(content) {
+/**
+ * Render structured message content blocks into transcript text.
+ * @param content - message content blocks.
+ * @returns newline-joined text representation.
+ */
+export function renderBlocks(content) {
     const parts = [];
     for (const block of content) {
         switch (block.type) {
@@ -756,7 +761,7 @@ function splitOversizedSegment(text, maxBytes) {
 async function resolveHistoryImages(kept, input, resolveImage) {
     const seenIds = new Set();
     for (const message of input) {
-        if (message.role !== 'user')
+        if (message.role !== 'user' && message.role !== 'tool')
             continue;
         for (const block of message.content) {
             if (block.type === 'image' && block.offloaded !== true) {
@@ -768,7 +773,7 @@ async function resolveHistoryImages(kept, input, resolveImage) {
     let totalBytes = 0;
     outer: for (let i = kept.length - 1; i >= 0; i--) {
         const message = kept[i];
-        if (message.role !== 'user')
+        if (message.role !== 'user' && message.role !== 'tool')
             continue;
         for (let j = message.content.length - 1; j >= 0; j--) {
             const block = message.content[j];
@@ -1018,10 +1023,31 @@ export async function inputPrompt(input, resolveImage, options) {
     }
     const ordered = [...background, ...foreground];
     const blocks = [];
+    let inlineToolImageCount = 0;
+    let inlineToolImageBytes = 0;
     for (const message of ordered) {
         let group;
         if (message.role === 'user') {
             group = await promptBlocks(message.content, resolveImage);
+        }
+        else if (message.role === 'tool') {
+            const text = renderTranscript([message], options?.cloak === true);
+            group = text.length > 0 ? [{ type: 'text', text }] : [];
+            for (const block of message.content) {
+                if (block.type !== 'image' || block.offloaded === true)
+                    continue;
+                if (inlineToolImageCount >= MAX_REPLAY_HISTORY_IMAGES)
+                    break;
+                const image = await resolveImage(block);
+                if (image === undefined)
+                    continue;
+                const bytes = utf8Bytes(image.data);
+                if (inlineToolImageCount > 0 && inlineToolImageBytes + bytes > MAX_REPLAY_HISTORY_IMAGE_BYTES)
+                    continue;
+                group.push({ type: 'image', data: image.data, mimeType: image.mimeType });
+                inlineToolImageCount += 1;
+                inlineToolImageBytes += bytes;
+            }
         }
         else {
             const text = renderTranscript([message], options?.cloak === true);

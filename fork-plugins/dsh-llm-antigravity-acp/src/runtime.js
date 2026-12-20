@@ -19,7 +19,7 @@ import { ModelCatalog, intersectVisible, isListedModel, nearestEffort } from "./
 import { asDegradeAction, asEffort, asEngineMode, asQuotaSource, current, EFFORTS } from "./config.js";
 import { AcpTurn, appendPromptNotice, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isBareInvalidArgumentError, isReanswerFailure, MAX_INVALID_ARG_SERIAL_RETRIES, pumpStep, relayNotice, serialToolRetryHint, upstreamInvalidArgumentExhaustedError, upstreamInvalidArgumentRetryError } from "./conversation.js";
 import { unlockAccountKeychain } from "./credential.js";
-import { AGENT_TOOL_PREFIX, CHUNKED_REPLAY_CHUNK_BYTES, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, MAX_REPLAY_CHUNKS, prepareNativeRequest, renderFullToolContracts, renderTranscript, replayPrompt, replayPromptChunks, splitSystem, UNLOCKED_REPLAY_BUDGET_BYTES, } from "./history.js";
+import { AGENT_TOOL_PREFIX, CHUNKED_REPLAY_CHUNK_BYTES, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, MAX_REPLAY_CHUNKS, MAX_REPLAY_HISTORY_IMAGE_BYTES, MAX_REPLAY_HISTORY_IMAGES, prepareNativeRequest, renderBlocks, renderFullToolContracts, renderTranscript, replayPrompt, replayPromptChunks, splitSystem, UNLOCKED_REPLAY_BUDGET_BYTES, } from "./history.js";
 import { labeled } from "./labels.js";
 import { JsonRpcClosedError, JsonRpcRemoteError } from "./jsonrpc.js";
 import { McpBridge } from "./mcp-bridge.js";
@@ -29,11 +29,11 @@ import { RouteHealth } from "./route-health.js";
 import { RunFingerprintCache } from "./run-fingerprint.js";
 import { SessionStore } from "./session-store.js";
 import { newSlot, rebaseSlot, slotDeniesModel, slotDisablesModel } from "./slots.js";
-import { answerPermission as decidePermission, boundBridgeContent, consumeToolDelta, filterToolsForEngineMode, MAX_EAGER_BRIDGE_TOOL_BYTES, resolveActiveToolSchemas, toBridgeTools, } from "./tool-bridge.js";
+import { answerPermission as decidePermission, boundBridgeContent, buildInlineToolResultPrompt, consumeToolDelta, filterToolsForEngineMode, MAX_EAGER_BRIDGE_TOOL_BYTES, resolveActiveToolSchemas, toBridgeTools, } from "./tool-bridge.js";
 import { hasGenMetadata, isGemini4Flagship, peekMaxGenMetadataIdx, peekMaxModelStepIdx, readGenUsageAfter, readModelStepTail, readModelStepsAfter, sessionDbPath, } from "./usage-db.js";
 import { delay, digest, KeyedMutex } from "./util.js";
 // The tool-bridge helpers stay importable from this module for existing consumers.
-export { boundBridgeContent, boundBridgeToolText, compactBridgeTool, consumeToolDelta, filterToolsForEngineMode, MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, NATIVE_OVERLAPPING_DSH_TOOLS, resolveActiveToolSchemas, } from "./tool-bridge.js";
+export { boundBridgeContent, boundBridgeToolText, buildInlineToolResultPrompt, compactBridgeTool, consumeToolDelta, filterToolsForEngineMode, MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, NATIVE_OVERLAPPING_DSH_TOOLS, resolveActiveToolSchemas, } from "./tool-bridge.js";
 /** Parked calls answer with a still-running notice before Gemini cache TTL expiry and agy's 180-second MCP deadline. */
 export const DEFAULT_RELAY_AFTER_MS = 85_000;
 const DEFAULT_SUBAGENT_SESSION_TTL_MS = 45_000;
@@ -43,6 +43,10 @@ const LOW_MEMORY_BYTES = 1.5 * 1024 * 1024 * 1024;
 const LOW_MEMORY_IDLE_TTL_MS = 60_000;
 /** Automatic re-answers granted for one identical request before a degraded answer is delivered as it is. Matches the harness request-retry budget so the plugin never gives up while DSH would still retry. */
 const MAX_REANSWERS_PER_REQUEST = 4;
+/** Brief grace before resolving cancelled MCP calls when rerouting tool images inline, so `agy` aborts the HTTP stream first (typically ~4ms). */
+const INLINE_IMAGE_CANCEL_GRACE_MS = 50;
+/** Maximum time to wait for a cancelled tool turn to settle before falling back to a full session rebuild. */
+const INLINE_IMAGE_CANCEL_TIMEOUT_MS = 3_000;
 /**
  * Automatic re-answers granted across every step of one user turn (the steps
  * that answer the same latest user message). Without it each tool step is a new
@@ -2385,13 +2389,37 @@ export class AntigravityRuntime {
         const suffix = [toolDelta, extraText].filter(Boolean).join('\n\n');
         const pending = [...turn.pendingCalls.values()];
         turn.pendingCalls.clear();
-        if (turn.finished || !this.isTurnLive(turn)) {
-            const transcript = renderTranscript(pending.map(call => results.get(call.id)), promptCloak);
+        const inlineImages = await this.collectInlineToolImages(pending, results);
+        const turnLive = !turn.finished && this.isTurnLive(turn);
+        if (!turnLive || inlineImages.totalCount > 0) {
+            if (turnLive) {
+                const settled = await this.cancelParkedTurnForInlineImages(conv, proc, pending);
+                if (!settled)
+                    return false;
+                this.host.log.info?.(`antigravity-acp: delivering ${inlineImages.totalCount} tool image(s) inline via session/prompt for ${conv.key}`);
+            }
+            const entries = pending.map((call) => {
+                const message = results.get(call.id);
+                return {
+                    id: message.toolCallId,
+                    name: call.name,
+                    isError: message.isError === true,
+                    text: renderBlocks(message.content),
+                    images: inlineImages.byCallId.get(call.id) ?? [],
+                };
+            });
+            const blocks = buildInlineToolResultPrompt(entries, {
+                suffix,
+                hasInlineImages: inlineImages.totalCount > 0,
+            });
             conv.reportedToolCalls.clear();
             conv.turn = new AcpTurn(this.nextTurnTag(messages), conv.engineMode === 'native');
+            conv.health.beginTurn();
+            conv.reanswer.blocks = blocks;
+            conv.reanswer.blocksAreReplay = false;
             if (conv.sessionId !== undefined)
                 this.pinUsageCursors(conv, sessionDbPath(slot.layout.geminiDir, conv.sessionId));
-            this.startPrompt(conv, proc, [{ type: 'text', text: `${transcript}${suffix ? `\n\n${suffix}` : ''}\n\nContinue the task with these tool results.` }]);
+            this.startPrompt(conv, proc, blocks);
             return true;
         }
         for (const [index, call] of pending.entries()) {
@@ -2401,6 +2429,94 @@ export class AntigravityRuntime {
             if (tail.length > 0)
                 result.content.push({ type: 'text', text: tail });
             call.result.resolve(result);
+        }
+        return true;
+    }
+    /**
+     * Resolve readable, non-offloaded images carried by the pending tool results.
+     * Returns an empty map when image reading is unavailable or no tool result
+     * contains a readable image, leaving ordinary tool calls on the MCP path.
+     * @param pending - tool calls parked on the active turn.
+     * @param results - DSH tool result messages keyed by toolCallId.
+     * @returns resolved inline images grouped by call id and total image count.
+     */
+    async collectInlineToolImages(pending, results) {
+        const byCallId = new Map();
+        let totalCount = 0;
+        if (typeof this.host.canReadImages !== 'function' || !this.host.canReadImages()) {
+            return { byCallId, totalCount };
+        }
+        let totalBytes = 0;
+        const cache = new Map();
+        outer: for (const call of pending) {
+            const message = results.get(call.id);
+            if (message === undefined)
+                continue;
+            for (const block of message.content) {
+                if (block.type !== 'image' || block.offloaded === true)
+                    continue;
+                const attachmentId = block.attachment?.attachmentId;
+                let resolved;
+                if (attachmentId !== undefined && cache.has(attachmentId)) {
+                    resolved = cache.get(attachmentId);
+                }
+                else {
+                    try {
+                        resolved = await this.host.readImage(block);
+                    }
+                    catch (_readFailure) {
+                        // Unreadable image attachments fall back to text-only tool results.
+                        resolved = undefined;
+                    }
+                    if (attachmentId !== undefined)
+                        cache.set(attachmentId, resolved);
+                }
+                if (resolved === undefined)
+                    continue;
+                const bytes = Buffer.byteLength(resolved.data, 'utf8');
+                if (totalCount > 0 && totalBytes + bytes > MAX_REPLAY_HISTORY_IMAGE_BYTES)
+                    continue;
+                let list = byCallId.get(call.id);
+                if (list === undefined) {
+                    list = [];
+                    byCallId.set(call.id, list);
+                }
+                list.push({ attachmentId: attachmentId ?? '', data: resolved.data, mimeType: resolved.mimeType });
+                totalCount += 1;
+                totalBytes += bytes;
+                if (totalCount >= MAX_REPLAY_HISTORY_IMAGES)
+                    break outer;
+            }
+        }
+        return { byCallId, totalCount };
+    }
+    /**
+     * Cancel a live parked MCP tool turn so its image-bearing results can be
+     * delivered via `session/prompt` inline media on the same warm ACP session
+     * (avoiding `agy`'s MCP media offload to disk).
+     * @param conv - active conversation.
+     * @param proc - its ACP process.
+     * @param pending - parked tool calls whose bridge promises must be released.
+     * @returns true when the cancelled turn settled cleanly in time; false to rebuild.
+     */
+    async cancelParkedTurnForInlineImages(conv, proc, pending) {
+        const prevSettled = conv.promptSettled;
+        conv.promptGen += 1;
+        if (conv.sessionId !== undefined)
+            proc.cancel(conv.sessionId);
+        let settled = await awaitSettled(prevSettled, this.host.config.inlineImageCancelGraceMs ?? INLINE_IMAGE_CANCEL_GRACE_MS);
+        for (const call of pending) {
+            call.result.resolve({
+                content: [{ type: 'text', text: '(Tool result image delivered inline in the following prompt turn.)' }],
+                isError: false,
+            });
+        }
+        if (!settled) {
+            settled = await awaitSettled(prevSettled, this.host.config.inlineImageCancelTimeoutMs ?? INLINE_IMAGE_CANCEL_TIMEOUT_MS);
+        }
+        if (!settled) {
+            this.host.log.warn(`antigravity-acp: timed out waiting for cancelled tool turn to settle before inline image delivery in ${conv.key}; rebuilding session.`);
+            return false;
         }
         return true;
     }
@@ -2427,7 +2543,14 @@ export class AntigravityRuntime {
                     items.push({ type: 'text', text: block.text });
             }
             else if (block.type === 'image' && block.offloaded !== true && this.host.canReadImages()) {
-                const image = await this.host.readImage(block);
+                let image;
+                try {
+                    image = await this.host.readImage(block);
+                }
+                catch (_readFailure) {
+                    // Unreadable image attachments degrade to an unavailable placeholder instead of failing the turn.
+                    image = undefined;
+                }
                 if (image !== undefined)
                     items.push({ type: 'image', data: image.data, mimeType: image.mimeType });
                 else
@@ -3016,6 +3139,27 @@ function turnSettled(turn, timeoutMs) {
             await delay(100);
         }
     })();
+}
+/**
+ * Wait for a settlement promise with a bounded timeout whose timer is cleared
+ * immediately upon settlement so it never delays teardown or tests.
+ * @param promise - promise expected to resolve when the prior prompt settles.
+ * @param timeoutMs - wait ceiling in milliseconds.
+ * @returns true when `promise` settled before `timeoutMs`.
+ */
+function awaitSettled(promise, timeoutMs) {
+    if (promise === undefined)
+        return Promise.resolve(true);
+    let settled = false;
+    let timer;
+    const wait = promise.then(() => { settled = true; }, () => { settled = true; });
+    const timeout = new Promise((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+    });
+    return Promise.race([wait, timeout]).finally(() => {
+        clearTimeout(timer);
+    }).then(() => settled);
 }
 /**
  * Whether a failure is Google's account-verification demand (403 VALIDATION_REQUIRED).

@@ -747,3 +747,49 @@ export function boundBridgeContent(toolName, items, reservedBytes = 0, isError =
         ...items.filter(item => item.type !== 'text'),
     ];
 }
+/**
+ * Text byte ceiling shared across tool results sent inside one `USER_INPUT`
+ * prompt turn (well below agy's ~192 KB single-message truncation threshold).
+ */
+const INLINE_TOOL_PROMPT_TEXT_BUDGET = 120_000;
+/**
+ * Build ACP `session/prompt` content blocks for tool results that must be
+ * delivered via a new prompt turn — either because the prior ACP turn already
+ * finished, or because one or more tool results carry inline images that `agy`
+ * would offload to disk if returned through MCP `tools/call`.
+ *
+ * Each tool's resolved images are emitted immediately after its `<tool_result>`
+ * text block so multi-image tool steps preserve 1-to-1 pairing between file
+ * metadata and pixels.
+ * @param entries - ordered tool results with their resolved inline images.
+ * @param options - optional trailing suffix and whether inline images are present.
+ * @returns ACP prompt blocks.
+ */
+export function buildInlineToolResultPrompt(entries, options = {}) {
+    const blocks = [];
+    const perToolBudget = Math.max(4_096, Math.floor(INLINE_TOOL_PROMPT_TEXT_BUDGET / Math.max(1, entries.length)));
+    for (const entry of entries) {
+        if (blocks.length > 0)
+            blocks.push({ type: 'text', text: '\n\n' });
+        const body = utf8Bytes(entry.text) > perToolBudget
+            ? boundBridgeToolText(entry.isError ? '' : entry.name, entry.text, perToolBudget)
+            : entry.text;
+        blocks.push({
+            type: 'text',
+            text: `<tool_result id="${entry.id}"${entry.isError ? ' error="true"' : ''}>\n${body}\n</tool_result>`,
+        });
+        for (const image of entry.images) {
+            blocks.push({ type: 'image', data: image.data, mimeType: image.mimeType });
+        }
+    }
+    const suffix = options.suffix ?? '';
+    const instruction = options.hasInlineImages === true
+        ? 'The tool call(s) above already succeeded and their image output is attached directly inline above so you can inspect the pixels. Do NOT re-invoke those image tools just to view the same images; continue the task with these results.'
+        : 'Continue the task with these tool results.';
+    const tail = [suffix, instruction].filter(Boolean).join('\n\n');
+    if (blocks.length > 0)
+        blocks.push({ type: 'text', text: `\n\n${tail}` });
+    else
+        blocks.push({ type: 'text', text: tail });
+    return blocks;
+}
