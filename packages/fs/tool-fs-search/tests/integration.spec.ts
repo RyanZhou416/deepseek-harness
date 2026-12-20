@@ -104,13 +104,29 @@ describe('search tools over the real subprocess service + the packaged rg', () =
         join('packages', 'core', 'src', 'old.ts'),
         join('packages', 'core', 'src', '.hidden.ts'),
       ] })
-      expect(spawn.mock.calls[0]?.[0].argv.slice(3, 6)).toEqual([
-        '--glob=!**', '--glob={packages,core,src}/', '--glob=packages/core/src/*.ts',
+      expect(spawn.mock.calls[0]?.[0].argv.slice(3, 8)).toEqual([
+        '--glob=!**', '--glob=packages/', '--glob=packages/core/', '--glob=packages/core/src/', '--glob=packages/core/src/*.ts',
       ])
       expect(spawn.mock.calls[0]?.[0].argv).not.toContain('--')
     })
 
-    it.each(['*.ts', '**/*.ts', 'src/**/*.ts', '!src/*.ts', './src/*.ts', 'src/../src/*.ts', '.git/*.ts'])(
+    it('prunes Unicode and ** directory prefixes so nested subtrees skip unrelated directories', async () => {
+      await mkdir(join(dir, '文档', '工作流', '子目录'), { recursive: true })
+      await writeFile(join(dir, '文档', '工作流', '子目录', 'note.md'), '# ok\n')
+      const spawn = vi.spyOn(ctx.subprocess, 'spawn')
+      const result = await call('glob', { pattern: '文档/工作流/**/*.md' }, agent())
+      expect(result.isError).toBe(false)
+      expect(text(result)).toBe(join('文档', '工作流', '子目录', 'note.md'))
+      expect(spawn.mock.calls[0]?.[0].argv.slice(3, 8)).toEqual([
+        '--glob=!**',
+        '--glob=文档/',
+        '--glob=文档/工作流/',
+        '--glob=文档/工作流/**/',
+        '--glob=文档/工作流/**/*.md',
+      ])
+    })
+
+    it.each(['*.ts', '**/*.ts', '!src/*.ts', './src/*.ts', 'src/../src/*.ts', '.git/*.ts'])(
       'keeps the original traversal for %s', async (pattern) => {
         const spawn = vi.spyOn(ctx.subprocess, 'spawn')
         const result = await call('glob', { pattern }, agent())
@@ -125,7 +141,7 @@ describe('search tools over the real subprocess service + the packaged rg', () =
       expect(text(result)).toBe('No files found')
     })
 
-    it.each([[1, 8170, 8192], [1, 8171, 0], [1500, 1, 23], [16, 240, 262]])('keeps %i directories of length %i searchable through Native execution', async (depth, length, pruningBytes) => {
+    it.each([[1, 8170, 8190], [1, 8173, 0], [1500, 1, 23], [16, 240, 262]])('keeps %i directories of length %i searchable through Native execution', async (depth, length, pruningBytes) => {
       const pattern = `${Array.from({ length: depth }, () => 'a'.repeat(length)).join('/')}/*.ts`
       const spawn = vi.spyOn(ctx.subprocess, 'spawn')
       const result = await executeModelToolFixture(ctx, {
@@ -145,7 +161,7 @@ describe('search tools over the real subprocess service + the packaged rg', () =
     it('preserves case-sensitive matching while pruning directories', async () => {
       const spawn = vi.spyOn(ctx.subprocess, 'spawn')
       expect(text(await call('glob', { pattern: 'SRC/*.ts' }, agent()))).toBe('No files found')
-      expect(spawn.mock.calls[0]?.[0].argv).toContain('--glob={SRC}/')
+      expect(spawn.mock.calls[0]?.[0].argv).toContain('--glob=SRC/')
     })
 
     it('prunes without adding a search root or following a directory link', async () => {
@@ -181,7 +197,7 @@ describe('search tools over the real subprocess service + the packaged rg', () =
       const argv = spawn.mock.calls[0]?.[0].argv
       expect(argv?.filter(part => part === '--')).toHaveLength(1)
       expect(argv?.slice(-2)).toEqual(['--', '.'])
-      expect(argv).not.toContain('--glob=!**')
+      expect(argv).toContain('--glob=src/')
     })
 
     it('discovers files in a directory named dash without treating it as stdin', async () => {

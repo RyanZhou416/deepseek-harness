@@ -380,6 +380,11 @@ describe('command construction (plain argv)', () => {
       '--glob=!**/.bzr', '--glob=!**/.bzr/**',
       '--glob=!**/.jj', '--glob=!**/.jj/**',
       '--glob=!**/.sl', '--glob=!**/.sl/**',
+      '--glob=!**/node_modules', '--glob=!**/node_modules/**',
+      '--glob=!**/.pnpm-store', '--glob=!**/.pnpm-store/**',
+      '--glob=!**/Intermediate', '--glob=!**/Intermediate/**',
+      '--glob=!**/DerivedDataCache', '--glob=!**/DerivedDataCache/**',
+      '--glob=!**/.build', '--glob=!**/.build/**',
     ])
   })
 
@@ -391,7 +396,32 @@ describe('command construction (plain argv)', () => {
       '--glob=!**/.bzr', '--glob=!**/.bzr/**',
       '--glob=!**/.jj', '--glob=!**/.jj/**',
       '--glob=!**/.sl', '--glob=!**/.sl/**',
+      '--glob=!**/node_modules', '--glob=!**/node_modules/**',
+      '--glob=!**/.pnpm-store', '--glob=!**/.pnpm-store/**',
+      '--glob=!**/Intermediate', '--glob=!**/Intermediate/**',
+      '--glob=!**/DerivedDataCache', '--glob=!**/DerivedDataCache/**',
+      '--glob=!**/.build', '--glob=!**/.build/**',
       '--', 'docs dir'])
+  })
+
+  it('glob: omits --sort=modified when sortByModified is false and unlocks heavy dirs when explicitly named', () => {
+    const argv = buildGlobCommand({ pattern: 'node_modules/pkg/**/*.ts', path: 'Intermediate' }, { sortByModified: false })
+    expect(argv).not.toContain('--sort=modified')
+    expect(argv).not.toContain('--glob=!**/node_modules')
+    expect(argv).not.toContain('--glob=!**/Intermediate')
+    expect(argv).toContain('--glob=!**/.pnpm-store')
+    expect(argv).toContain('--glob=node_modules/')
+    expect(argv).toContain('--glob=node_modules/pkg/')
+    expect(argv).toContain('--glob=node_modules/pkg/**/')
+
+    // Oversized nested prefix past 8 KiB drops pruning cleanly without falling back to unanchored brace globs.
+    const hugeNested = `${Array.from({ length: 20 }, () => 'a'.repeat(240)).join('/')}/**/*.ts`
+    expect(buildGlobCommand({ pattern: hugeNested })).not.toContain('--glob=!**')
+    // Pattern ending with ** also emits the recursive directory glob.
+    expect(buildGlobCommand({ pattern: 'docs/sub/**' })).toContain('--glob=docs/sub/**/')
+    // Relative dot/parent segments skip prefix pruning.
+    expect(buildGlobCommand({ pattern: 'a/./b/*.ts' })).not.toContain('--glob=!**')
+    expect(buildGlobCommand({ pattern: 'a/../b/*.ts' })).not.toContain('--glob=!**')
   })
 
   it('grep: fixed rg --json argv with the pattern in --regexp= form', () => {
@@ -926,13 +956,18 @@ describe('glob results', () => {
     subprocess.handler = () => runResult('sub/a.ts\n')
     const result = await call(ctx, 'glob', { pattern: '*.ts', path: 'sub' })
     expect(result.isError).toBe(false)
-    expect(subprocess.spawns[0]?.argv).toEqual([rgPath, '--no-config', '--files', '--glob=*.ts', '--sort=modified', '--no-ignore', '--hidden',
+    expect(subprocess.spawns[0]?.argv).toEqual([rgPath, '--no-config', '--files', '--glob=*.ts', '--no-ignore', '--hidden',
       '--glob=!**/.git', '--glob=!**/.git/**',
       '--glob=!**/.svn', '--glob=!**/.svn/**',
       '--glob=!**/.hg', '--glob=!**/.hg/**',
       '--glob=!**/.bzr', '--glob=!**/.bzr/**',
       '--glob=!**/.jj', '--glob=!**/.jj/**',
       '--glob=!**/.sl', '--glob=!**/.sl/**',
+      '--glob=!**/node_modules', '--glob=!**/node_modules/**',
+      '--glob=!**/.pnpm-store', '--glob=!**/.pnpm-store/**',
+      '--glob=!**/Intermediate', '--glob=!**/Intermediate/**',
+      '--glob=!**/DerivedDataCache', '--glob=!**/DerivedDataCache/**',
+      '--glob=!**/.build', '--glob=!**/.build/**',
       '--', 'sub'])
   })
 

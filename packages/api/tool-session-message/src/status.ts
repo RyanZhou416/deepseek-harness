@@ -40,6 +40,42 @@ export function deriveSessionMessageStatus(
   messageId: MessageId,
   targetRunning: boolean,
 ): DerivedSessionMessageStatus {
+  return foldSessionMessageStatus(events, messageId, targetRunning).status
+}
+
+/**
+ * Derive message status from a trailing log window when that window proves the
+ * exact same outcome as folding the full log, or return `undefined` so the
+ * caller falls back to a full observation.
+ *
+ * A complete window (`completeLog === true`) is always exact. A partial tail
+ * window is exact iff it observed both the message's origin (`agent/inbox/spliced`
+ * insertion or in-turn `user/message` admission) and at least one turn boundary
+ * (`turn/start` or `turn/end`) that resets open-turn tool activity.
+ * @param events - contiguous trailing Session events in ascending seq order.
+ * @param messageId - accepted message identity returned by `session` action `send`.
+ * @param targetRunning - whether the target Agent currently reports running.
+ * @param completeLog - true when `events` begins at seq 0 with no omitted prefix.
+ * @returns exact derived status, or `undefined` when an earlier prefix is needed.
+ */
+export function deriveSessionMessageStatusFromWindow(
+  events: readonly SessionEvent[],
+  messageId: MessageId,
+  targetRunning: boolean,
+  completeLog: boolean,
+): DerivedSessionMessageStatus | undefined {
+  const folded = foldSessionMessageStatus(events, messageId, targetRunning)
+  if (completeLog || (folded.sawMessageOrigin && folded.sawTurnBoundary)) {
+    return folded.status
+  }
+  return undefined
+}
+
+function foldSessionMessageStatus(
+  events: readonly SessionEvent[],
+  messageId: MessageId,
+  targetRunning: boolean,
+): { readonly status: DerivedSessionMessageStatus; readonly sawMessageOrigin: boolean; readonly sawTurnBoundary: boolean } {
   const inbox: Record<InboxTarget, UserMessage[]> = { 'next-turn': [], 'next-step': [] }
   const activeTools = new Map<string, string>()
   const activePtcTools = new Map<string, string>()
@@ -47,10 +83,13 @@ export function deriveSessionMessageStatus(
   let messageTurn: number | undefined
   let state: SessionMessageState = 'unknown'
   let turnEndReason: string | undefined
+  let sawMessageOrigin = false
+  let sawTurnBoundary = false
 
   for (const event of events) {
     switch (event.type) {
       case 'turn/start':
+        sawTurnBoundary = true
         currentTurn = event.data.turn
         activeTools.clear()
         activePtcTools.clear()
@@ -68,6 +107,7 @@ export function deriveSessionMessageStatus(
           ...event.data.inserted,
         )
         if (event.data.inserted.some(message => message.id === messageId)) {
+          sawMessageOrigin = true
           state = event.data.target === 'next-step' ? 'pending-context' : 'queued'
           turnEndReason = undefined
         }
@@ -75,6 +115,7 @@ export function deriveSessionMessageStatus(
       }
       case 'user/message':
         if (event.data.id === messageId) {
+          if (currentTurn !== undefined) sawMessageOrigin = true
           state = 'model-context'
           messageTurn = currentTurn
         }
@@ -92,6 +133,7 @@ export function deriveSessionMessageStatus(
         activePtcTools.delete(event.data.subCallId)
         break
       case 'turn/end':
+        sawTurnBoundary = true
         if (event.data.turn === messageTurn) {
           if (state === 'claimed') state = 'rejected'
           else if (state === 'model-context') state = 'completed'
@@ -121,10 +163,14 @@ export function deriveSessionMessageStatus(
     ? 'processing-tool'
     : state
   return {
-    state: resolvedState,
-    blocking,
-    activeTools: activeToolNames,
-    ...(messageTurn === undefined ? {} : { turn: messageTurn }),
-    ...(turnEndReason === undefined ? {} : { turnEndReason }),
+    status: {
+      state: resolvedState,
+      blocking,
+      activeTools: activeToolNames,
+      ...(messageTurn === undefined ? {} : { turn: messageTurn }),
+      ...(turnEndReason === undefined ? {} : { turnEndReason }),
+    },
+    sawMessageOrigin,
+    sawTurnBoundary,
   }
 }

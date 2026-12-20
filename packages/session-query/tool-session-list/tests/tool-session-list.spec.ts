@@ -282,6 +282,15 @@ describe('read-only Session list tools', () => {
     expect(corpus).toHaveBeenCalledOnce()
   })
 
+  it('still filters out subagent rows if a query backend ignores excludeSubagentSessions', async () => {
+    const mounted = await mount({ headers: [header('ordinary', 10)] })
+    vi.spyOn(mounted.ctx.sessionQuery, 'listSessions').mockResolvedValueOnce([
+      { header: header('ordinary', 10), live: false, persisted: true },
+      { header: header('leaked-child', 20, { origin: 'subagent', parentSession: SessionId('ordinary') }), live: false, persisted: true },
+    ])
+    expect(value(await mounted.call('list_session'))).toEqual([item('ordinary', 10)])
+  })
+
   it('defaults to twenty rows and accepts the upper page limit', async () => {
     const headers = Array.from({ length: 101 }, (_, index) => header(`session-${String(index).padStart(3, '0')}`, index))
     const mounted = await mount({ headers })
@@ -310,8 +319,9 @@ describe('read-only Session list tools', () => {
   it('propagates cancellation during corpus discovery without reading metadata or activating Agents', async () => {
     const mounted = await mount({ headers: [header('cold', 10)] })
     const controller = new AbortController()
-    const list = vi.spyOn(mounted.ctx.sessionQuery, 'listSessions').mockImplementation(async (signal) => {
+    const list = vi.spyOn(mounted.ctx.sessionQuery, 'listSessions').mockImplementation(async (signal, options) => {
       expect(signal).toBe(controller.signal)
+      expect(options).toEqual({ excludeSubagentSessions: true })
       controller.abort(new Error('list cancelled'))
       return []
     })

@@ -270,12 +270,26 @@ type ModelTask = ScheduleRecord & Pick<ScheduleCatalogEntry, 'target' | 'status'
   readonly lastDelivery?: Pick<ScheduleDeliveryReceipt, 'scheduledAt' | 'deliveredAt' | 'targetSessionId'>
 }
 
+/** Max characters of a task prompt included inline by `schedule_list`; longer prompts preview here and stay complete in `schedule_view`. */
+const MAX_LIST_PROMPT_CHARS = 240
+
+/** Keep short prompts verbatim in `schedule_list` and preview long prompts so pages stay within output limits. */
+function listPromptPreview(prompt: string): string {
+  if (prompt.length <= MAX_LIST_PROMPT_CHARS) return prompt
+  let end = MAX_LIST_PROMPT_CHARS
+  const lastCode = prompt.charCodeAt(end - 1)
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) end -= 1
+  return `${prompt.slice(0, end)}… [truncated, ${prompt.length} chars total; call schedule_view with id for full prompt]`
+}
+
 /** Preserve timing, destination, and edit revision while withholding Host bookkeeping. */
-function modelTask(task: ScheduleCatalogEntry): ModelTask {
+function modelTask(task: ScheduleCatalogEntry, previewPrompt = false): ModelTask {
   const { involvedSessionIds: _involved, createdAt: _created, executionActive: _execution,
     deliveryFloorEndsAt: _floor, lastDelivery, ...record } = task
   return {
-    ...record, scheduledAtLocal: formatScheduleLocalTime(task, task.scheduledAt),
+    ...record,
+    ...previewPrompt ? { prompt: listPromptPreview(record.prompt) } : {},
+    scheduledAtLocal: formatScheduleLocalTime(task, task.scheduledAt),
     ...lastDelivery === undefined ? {} : { lastDelivery: {
       scheduledAt: lastDelivery.scheduledAt, deliveredAt: lastDelivery.deliveredAt, targetSessionId: lastDelivery.targetSessionId,
     } },
@@ -414,7 +428,7 @@ function registerScheduleTools(ctx: Context): void {
         ...(active === undefined ? {} : { active }),
         ...(limit === undefined ? {} : { limit }),
         ...(offset === undefined ? {} : { offset }),
-      }).then(page => ({ ...page, items: page.items.map(modelTask) })))
+      }).then(page => ({ ...page, items: page.items.map(task => modelTask(task, true)) })))
     },
     presentCall: () => present('List scheduled tasks', 'read'),
   }))

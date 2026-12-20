@@ -94,7 +94,7 @@ export async function listSessions(
   signal.throwIfAborted()
   let headers: readonly SessionHeader[]
   if (input.workspace_id === undefined) {
-    headers = (await ctx.sessionQuery.listSessions(signal)).map(record => record.header)
+    headers = (await ctx.sessionQuery.listSessions(signal, { excludeSubagentSessions: true })).map(record => record.header)
     signal.throwIfAborted()
   } else {
     const workspace = ctx.workspaceRegistry.get(WorkspaceId(input.workspace_id))

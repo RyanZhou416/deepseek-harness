@@ -264,7 +264,7 @@ export class OutputCollector {
     const lossy = fromByte < windowStart
     const slice = lossy ? buffer : buffer.subarray(fromByte - windowStart)
     return {
-      text: slice.toString('utf8'),
+      text: decodeUtf8Tail(slice, lossy || (this.dropped && fromByte === windowStart)),
       nextOffset: this.total,
       lossy,
       ...this.spillFile !== undefined ? { spillPath: this.spillFile } : {},
@@ -305,9 +305,22 @@ export class OutputCollector {
   finalize(): CollectedOutput {
     this.seal()
     return {
-      text: Buffer.concat(this.chunks).toString('utf8'),
+      text: decodeUtf8Tail(Buffer.concat(this.chunks), this.dropped),
       truncated: this.dropped,
       ...this.spillFile !== undefined ? { spillPath: this.spillFile } : {},
     }
   }
+}
+
+/**
+ * Decode a retained tail buffer as UTF-8 without emitting replacement characters
+ * (`U+FFFD`) when byte-exact head trimming landed mid-character inside a multi-byte
+ * UTF-8 sequence.
+ */
+function decodeUtf8Tail(buffer: Buffer, headTrimmed: boolean): string {
+  if (!headTrimmed) return buffer.toString('utf8')
+  let start = 0
+  const limit = Math.min(3, buffer.length)
+  while (start < limit && ((buffer[start] as number) & 0xc0) === 0x80) start += 1
+  return buffer.subarray(start).toString('utf8')
 }

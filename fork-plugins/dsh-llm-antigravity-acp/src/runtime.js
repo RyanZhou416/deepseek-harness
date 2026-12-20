@@ -2425,7 +2425,7 @@ export class AntigravityRuntime {
         for (const [index, call] of pending.entries()) {
             const message = results.get(call.id);
             const tail = index === pending.length - 1 && suffix.length > 0 ? `\n\n${suffix}` : '';
-            const result = await this.toBridgeResult(call.name, message.content, message.isError === true, Buffer.byteLength(tail, 'utf8'));
+            const result = await this.toBridgeResult(call.name, message.content, message.isError === true, Buffer.byteLength(tail, 'utf8'), conv.engineMode ?? this.engineMode());
             if (tail.length > 0)
                 result.content.push({ type: 'text', text: tail });
             call.result.resolve(result);
@@ -2535,7 +2535,7 @@ export class AntigravityRuntime {
      * a suffix over three quarters of the ceiling is kept whole and can carry the result past it.
      * @returns the bridge result.
      */
-    async toBridgeResult(toolName, content, isError, reservedBytes = 0) {
+    async toBridgeResult(toolName, content, isError, reservedBytes = 0, engineMode = this.engineMode()) {
         const items = [];
         for (const block of content) {
             if (block.type === 'text') {
@@ -2564,7 +2564,7 @@ export class AntigravityRuntime {
         }
         if (items.length === 0)
             items.push({ type: 'text', text: '(no output)' });
-        return { content: boundBridgeContent(toolName, items, reservedBytes, isError), ...isError ? { isError: true } : {} };
+        return { content: boundBridgeContent(toolName, items, reservedBytes, isError, { engineMode }), ...isError ? { isError: true } : {} };
     }
     /** Abandon the live turn and end any in-flight step with a retryable `TRANSPORT` failure. */
     dropTurn(conv, reason) {

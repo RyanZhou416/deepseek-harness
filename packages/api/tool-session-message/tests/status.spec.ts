@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { createToolResultMessage, createUserMessage, MessageId, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { deriveSessionMessageStatus } from '../src/status.ts'
+import { deriveSessionMessageStatus, deriveSessionMessageStatusFromWindow } from '../src/status.ts'
 
 let nextSeq = 0
 
@@ -182,6 +182,31 @@ describe('deriveSessionMessageStatus', () => {
     })
     expect(deriveSessionMessageStatus(events, MessageId('unknown-message'), false)).toEqual({
       state: 'unknown', blocking: 'none', activeTools: [],
+    })
+  })
+
+  it('derives exact status from a partial tail window only when message origin and turn boundary are both observed', () => {
+    const { message, insert, start, claim } = fixture()
+    const admitted = sessionEvent('user/message', message)
+    const ended = sessionEvent('turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+    // Complete window always resolves even when the message is absent.
+    expect(deriveSessionMessageStatusFromWindow([start, ended], MessageId('absent'), false, true)).toEqual({
+      state: 'unknown', blocking: 'none', activeTools: [],
+    })
+    // Partial window missing the message returns undefined to trigger full-log fallback.
+    expect(deriveSessionMessageStatusFromWindow([start, ended], message.id, false, false)).toBeUndefined()
+    // Partial window missing any turn boundary returns undefined because prior open tools are unknown.
+    expect(deriveSessionMessageStatusFromWindow([insert], message.id, false, false)).toBeUndefined()
+    // Partial window with user/message before any turn/start in window returns undefined because messageTurn is unknown.
+    expect(deriveSessionMessageStatusFromWindow([admitted, ended], message.id, false, false)).toBeUndefined()
+    // Partial window with both turn boundary and message origin resolves exactly.
+    expect(deriveSessionMessageStatusFromWindow([insert, start, claim, admitted, ended], message.id, false, false)).toEqual({
+      state: 'completed', blocking: 'none', activeTools: [], turn: 1, turnEndReason: 'completed',
+    })
+    // Partial window observing in-turn user/message admission after turn/start also resolves exactly.
+    expect(deriveSessionMessageStatusFromWindow([start, admitted, ended], message.id, false, false)).toEqual({
+      state: 'completed', blocking: 'none', activeTools: [], turn: 1, turnEndReason: 'completed',
     })
   })
 })

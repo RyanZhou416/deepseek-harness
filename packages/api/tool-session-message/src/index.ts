@@ -23,7 +23,8 @@ import type { AgentMessageSource } from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-tool-registry-ptc/types'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
-import { deriveSessionMessageStatus } from './status.ts'
+import { deriveSessionMessageStatus, deriveSessionMessageStatusFromWindow } from './status.ts'
+import type { DerivedSessionMessageStatus } from './status.ts'
 
 /** Cordis plugin name used by Loader diagnostics. */
 export const name = 'tool-session-message'
@@ -113,6 +114,9 @@ async function resolveTarget(ctx: Context, targetSessionId: SessionId): Promise<
   if ('error' in resolved) throw resolved.error
   return resolved.agent
 }
+
+/** Trailing event window tried before materializing a stored Session's full log for `message_status`. */
+const MESSAGE_STATUS_TAIL_EVENTS = 1_024
 
 /**
  * Read one attached or persisted Session without activating its Agent.
@@ -660,15 +664,35 @@ export function apply(ctx: Context): void {
       if (messageIdText === undefined || messageIdText.length === 0) {
         throw new TypeError('message_id must not be empty for message_status')
       }
-      const inspection = await inspectSession(ctx, sessionId, exec.signal)
-      exec.signal.throwIfAborted()
+      const messageId = brandString<MessageId>(messageIdText)
       const target = ctx.agents.get(sessionId)
       const targetActivity: 'running' | 'idle' | 'offline' = target?.status ?? 'offline'
-      const status = deriveSessionMessageStatus(
-        inspection.events,
-        brandString<MessageId>(messageIdText),
-        targetActivity === 'running',
-      )
+      let status: DerivedSessionMessageStatus | undefined
+      if (target === undefined) {
+        const windowRead = await ctx.sessionQuery.readWindow(sessionId, {
+          maxEvents: MESSAGE_STATUS_TAIL_EVENTS,
+          projections: false,
+          signal: exec.signal,
+        })
+        exec.signal.throwIfAborted()
+        if (windowRead !== undefined) {
+          status = deriveSessionMessageStatusFromWindow(
+            windowRead.window.events,
+            messageId,
+            false,
+            !windowRead.window.hasMore,
+          )
+        }
+      }
+      if (status === undefined) {
+        const inspection = await inspectSession(ctx, sessionId, exec.signal)
+        exec.signal.throwIfAborted()
+        status = deriveSessionMessageStatus(
+          inspection.events,
+          messageId,
+          targetActivity === 'running',
+        )
+      }
       return {
         action: 'message_status' as const,
         message: {

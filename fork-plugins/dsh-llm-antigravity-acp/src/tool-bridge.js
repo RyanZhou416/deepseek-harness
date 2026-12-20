@@ -622,19 +622,27 @@ function lineNumberOf(line) {
  * output truncation never removes the middle of it. Text within the budget is
  * returned unchanged. A `read` result keeps its header and the complete lines from
  * the start that fit, closes its `<content>` wrapper, and ends with a notice naming
- * the shown line range and the `offset` that continues it. Every other tool keeps a
- * line-aligned head and tail around a marker that states what was omitted and how
- * to narrow the query.
+ * the shown line range and the `offset` that continues it. A `web_search` result
+ * preserves every source link and proportionally shortens per-source excerpts so no
+ * URLs are dropped. Every other tool keeps a line-aligned head and tail around a
+ * marker that states what was omitted and how to narrow the query.
  * @param toolName - DSH tool name without the `mcp_dsh_` prefix.
  * @param text - tool output text.
  * @param maxBytes - UTF-8 budget of the returned text.
+ * @param options - optional engine mode controlling which recovery tools the omission note names.
  * @returns text of at most `maxBytes` UTF-8 bytes.
  */
-export function boundBridgeToolText(toolName, text, maxBytes = MAX_BRIDGE_RESULT_BYTES) {
+export function boundBridgeToolText(toolName, text, maxBytes = MAX_BRIDGE_RESULT_BYTES, options = {}) {
     const totalBytes = utf8Bytes(text);
     if (totalBytes <= maxBytes)
         return text;
-    const bounded = toolName === 'read' ? boundReadText(text, totalBytes, maxBytes) : boundHeadTail(text, totalBytes, maxBytes);
+    let bounded;
+    if (toolName === 'read')
+        bounded = boundReadText(text, totalBytes, maxBytes);
+    else if (toolName === 'web_search')
+        bounded = boundWebSearchText(text, maxBytes) ?? boundHeadTail(text, totalBytes, maxBytes, options.engineMode);
+    else
+        bounded = boundHeadTail(text, totalBytes, maxBytes, options.engineMode);
     // The notices are reserved at their widest, so this only guards budgets too small for any notice.
     return utf8Bytes(bounded) <= maxBytes ? bounded : utf8Head(bounded, maxBytes);
 }
@@ -688,12 +696,122 @@ function boundReadText(text, totalBytes, maxBytes) {
     const shown = kept.join('\n');
     return `${header}${shown}\n\n${readNotice(first, last, totalLines, utf8Bytes(shown), totalBytes, cutLineBytes)}${tail}`;
 }
-function omissionMarker(bytes, lines) {
+const WEB_SEARCH_COMPACT_NOTE = '[Summaries shortened per source to fit the ~9.5 KB MCP result limit; call web_fetch for full page content.]';
+const SOURCE_EXCERPT_SEP = ' — ';
+const SUMMARY_ELLIPSIS = '…';
+/** Find the index of the closing `)` of a markdown link `- [label](url)` on one `web_search` source line. */
+function findSourceLinkEnd(line) {
+    if (!line.startsWith('- ['))
+        return -1;
+    const urlStart = line.indexOf('](', 3);
+    if (urlStart < 0)
+        return -1;
+    // Walk from the URL opening paren so nested parens in URLs stay balanced.
+    let depth = 0;
+    for (let i = urlStart + 1; i < line.length; i += 1) {
+        const ch = line[i];
+        if (ch === '(')
+            depth += 1;
+        else if (ch === ')') {
+            depth -= 1;
+            if (depth === 0)
+                return i;
+        }
+        else if (ch === ' ') {
+            break;
+        }
+    }
+    return -1;
+}
+/** Split one `web_search` source line into its preserved markdown link, optional excerpt, and optional trailing date. */
+function parseWebSearchSourceLine(line) {
+    const linkEnd = findSourceLinkEnd(line);
+    if (linkEnd < 0)
+        return undefined;
+    const link = line.slice(0, linkEnd + 1);
+    const rest = line.slice(linkEnd + 1);
+    if (!rest.startsWith(SOURCE_EXCERPT_SEP))
+        return { link, excerpt: '', dateSuffix: rest };
+    const afterSep = rest.slice(SOURCE_EXCERPT_SEP.length);
+    const dateMatch = afterSep.match(/ (\([^()]{1,40}\))$/);
+    if (dateMatch !== null) {
+        const excerpt = afterSep.slice(0, afterSep.length - dateMatch[0].length);
+        return { link, excerpt, dateSuffix: dateMatch[0] };
+    }
+    return { link, excerpt: afterSep, dateSuffix: '' };
+}
+/**
+ * Compact an oversized `web_search` result by preserving every source's title,
+ * URL, and date while proportionally shortening long excerpts via water-filling.
+ * Returns `undefined` when the text does not match the structured source list or
+ * even the link skeleton exceeds `maxBytes`.
+ */
+function boundWebSearchText(text, maxBytes) {
+    const lines = text.split('\n');
+    const sourcesHeaderIdx = lines.indexOf('Sources:');
+    if (sourcesHeaderIdx < 0)
+        return undefined;
+    const firstSourceIdx = sourcesHeaderIdx + 1;
+    let endSourceIdx = firstSourceIdx;
+    const parsed = [];
+    while (endSourceIdx < lines.length && lines[endSourceIdx].startsWith('- [')) {
+        const entry = parseWebSearchSourceLine(lines[endSourceIdx]);
+        if (entry === undefined)
+            break;
+        parsed.push(entry);
+        endSourceIdx += 1;
+    }
+    if (parsed.length < 2)
+        return undefined;
+    const headText = lines.slice(0, firstSourceIdx).join('\n');
+    const tailLines = lines.slice(endSourceIdx);
+    const tailText = tailLines.length > 0 ? `\n${tailLines.join('\n')}` : '';
+    const noteBlock = `\n\n${WEB_SEARCH_COMPACT_NOTE}`;
+    const baseLines = parsed.map(entry => `${entry.link}${entry.excerpt.length === 0 ? entry.dateSuffix : ''}`);
+    const skeletonBytes = utf8Bytes(headText) + 1 + utf8Bytes(baseLines.join('\n')) + utf8Bytes(tailText) + utf8Bytes(noteBlock);
+    const sepBytes = utf8Bytes(SOURCE_EXCERPT_SEP);
+    const ellipsisBytes = utf8Bytes(SUMMARY_ELLIPSIS);
+    // Reserve dateSuffix bytes for entries that have an excerpt too (always preserved alongside the link).
+    const dateBytesTotal = parsed.reduce((sum, entry) => sum + (entry.excerpt.length > 0 ? utf8Bytes(entry.dateSuffix) : 0), 0);
+    let remaining = maxBytes - skeletonBytes - dateBytesTotal;
+    if (remaining < 0)
+        return undefined;
+    const withExcerpt = parsed
+        .map((entry, idx) => ({ idx, excerpt: entry.excerpt, fullBytes: sepBytes + utf8Bytes(entry.excerpt) }))
+        .filter(item => item.excerpt.length > 0);
+    const renderedExcerpts = new Array(parsed.length).fill('');
+    // Water-filling: keep short excerpts whole and share leftover bytes among longer ones.
+    withExcerpt.sort((a, b) => a.fullBytes - b.fullBytes);
+    for (let i = 0; i < withExcerpt.length; i += 1) {
+        const item = withExcerpt[i];
+        const share = Math.floor(remaining / (withExcerpt.length - i));
+        if (item.fullBytes <= share) {
+            renderedExcerpts[item.idx] = `${SOURCE_EXCERPT_SEP}${item.excerpt}`;
+            remaining -= item.fullBytes;
+        }
+        else {
+            const textBudget = share - sepBytes - ellipsisBytes;
+            if (textBudget >= 12) {
+                const clipped = utf8Head(item.excerpt, textBudget).trimEnd();
+                const piece = clipped.length > 0 ? `${SOURCE_EXCERPT_SEP}${clipped}${SUMMARY_ELLIPSIS}` : '';
+                renderedExcerpts[item.idx] = piece;
+                remaining -= utf8Bytes(piece);
+            }
+        }
+    }
+    const finalSources = parsed.map((entry, idx) => `${entry.link}${renderedExcerpts[idx]}${entry.dateSuffix}`).join('\n');
+    const assembled = `${headText}\n${finalSources}${tailText}${noteBlock}`;
+    return utf8Bytes(assembled) <= maxBytes ? assembled : undefined;
+}
+function omissionMarker(bytes, lines, engineMode = 'bridge') {
+    if (engineMode === 'native') {
+        return `\n[... ${bytes} bytes (${lines} lines) omitted to fit the ~9.5 KB MCP result limit. Narrow the query, read smaller slices, or filter command output to see the omitted lines ...]\n`;
+    }
     return `\n[... ${bytes} bytes (${lines} lines) omitted to fit the ~9.5 KB MCP result limit. Narrow the query to see them: ${AGENT_TOOL_PREFIX}read with offset and limit, a narrower ${AGENT_TOOL_PREFIX}grep pattern or path, or a filtered command ...]\n`;
 }
-function boundHeadTail(text, totalBytes, maxBytes) {
+function boundHeadTail(text, totalBytes, maxBytes, engineMode = 'bridge') {
     const lines = text.split('\n');
-    const space = Math.max(0, maxBytes - utf8Bytes(omissionMarker(NOTICE_NUMBER_RESERVE, NOTICE_NUMBER_RESERVE)));
+    const space = Math.max(0, maxBytes - utf8Bytes(omissionMarker(NOTICE_NUMBER_RESERVE, NOTICE_NUMBER_RESERVE, engineMode)));
     const headBudget = Math.floor(space * HEAD_SHARE);
     const tailBudget = space - headBudget;
     let headCount = 0;
@@ -722,7 +840,7 @@ function boundHeadTail(text, totalBytes, maxBytes) {
     const partialHead = headCount === 0 ? 1 : 0;
     const partialTail = tailCount === 0 && lines.length - headCount - partialHead > 0 ? 1 : 0;
     const omittedLines = Math.max(0, lines.length - headCount - tailCount - partialHead - partialTail);
-    return `${head}${omissionMarker(omittedBytes, omittedLines)}${tail}`;
+    return `${head}${omissionMarker(omittedBytes, omittedLines, engineMode)}${tail}`;
 }
 /**
  * Bound the text of one MCP tool result as a whole. Results within the budget
@@ -734,16 +852,17 @@ function boundHeadTail(text, totalBytes, maxBytes) {
  * @param items - bridge content items.
  * @param reservedBytes - UTF-8 bytes the caller appends to the result afterwards.
  * @param isError - whether the tool failed; a failed result has no line window to page, so it is bounded head and tail.
+ * @param options - optional engine mode controlling which recovery tools the omission note names.
  * @returns the bounded content items.
  */
-export function boundBridgeContent(toolName, items, reservedBytes = 0, isError = false) {
+export function boundBridgeContent(toolName, items, reservedBytes = 0, isError = false, options = {}) {
     const budget = Math.max(MAX_BRIDGE_RESULT_BYTES / 4, MAX_BRIDGE_RESULT_BYTES - reservedBytes);
     const texts = items.flatMap(item => item.type === 'text' ? [item.text] : []);
     if (texts.reduce((sum, text) => sum + utf8Bytes(text), 0) <= budget)
         return [...items];
     // An empty name selects the head-and-tail strategy.
     return [
-        { type: 'text', text: boundBridgeToolText(isError ? '' : toolName, texts.join('\n'), budget) },
+        { type: 'text', text: boundBridgeToolText(isError ? '' : toolName, texts.join('\n'), budget, options) },
         ...items.filter(item => item.type !== 'text'),
     ];
 }
@@ -772,7 +891,7 @@ export function buildInlineToolResultPrompt(entries, options = {}) {
         if (blocks.length > 0)
             blocks.push({ type: 'text', text: '\n\n' });
         const body = utf8Bytes(entry.text) > perToolBudget
-            ? boundBridgeToolText(entry.isError ? '' : entry.name, entry.text, perToolBudget)
+            ? boundBridgeToolText(entry.isError ? '' : entry.name, entry.text, perToolBudget, options)
             : entry.text;
         blocks.push({
             type: 'text',

@@ -97,6 +97,7 @@ describe('tool-session-message through a real Loader composition', () => {
                     super(serviceCtx, 'sessionQuery')
                   }
                   listSessions = () => Promise.resolve([])
+                  readWindow = () => Promise.resolve(undefined)
                   observeSessionMetadata = (sessionId: SessionId) => {
                     const live = this.ctx.sessions.get(sessionId)
                     if (live === undefined) return Promise.reject(new Error(`missing session ${sessionId}`))

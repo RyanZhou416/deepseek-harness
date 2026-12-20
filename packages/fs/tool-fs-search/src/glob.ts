@@ -10,7 +10,8 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import { sep } from 'node:path'
+import { stat } from 'node:fs/promises'
+import { isAbsolute, resolve, sep } from 'node:path'
 import { ToolArgsError, defineTool } from '@deepseek-ai/dsh-tools'
 import type { GenericCallView, SearchResultView, ToolResult } from '@deepseek-ai/dsh-tools'
 import type { SpillRef } from '@deepseek-ai/dsh-spill'
@@ -37,6 +38,34 @@ export const GLOB_MAX_RESULTS = 100
  */
 export const GLOB_VCS_EXCLUDES: readonly string[] = ['.git', '.svn', '.hg', '.bzr', '.jj', '.sl']
 
+/**
+ * High-volume build/dependency artifact directories excluded by default unless the
+ * caller's `pattern` or `path` explicitly names that directory segment.
+ */
+export const GLOB_HEAVY_EXCLUDES: readonly string[] = [
+  'node_modules',
+  '.pnpm-store',
+  'Intermediate',
+  'DerivedDataCache',
+  '.build',
+]
+
+/** Max matched paths locally `stat`-sorted by mtime before keeping ripgrep order. */
+const GLOB_LOCAL_STAT_SORT_LIMIT = 4_000
+/** Concurrency cap for local parallel `stat` calls when sorting matched paths. */
+const GLOB_STAT_CONCURRENCY = 64
+/** Max added argv bytes for prefix-directory pruning globs. */
+const GLOB_PRUNE_ARGV_BUDGET_BYTES = 8 * 1024
+
+/** Optional argv tuning for {@link buildGlobCommand}. */
+export interface BuildGlobCommandOptions {
+  /**
+   * Whether ripgrep itself sorts by mtime (`--sort=modified`, which forces
+   * single-threaded traversal). Defaults to `true` for remote exec hosts;
+   * local execution passes `false` and sorts matched files in parallel.
+   */
+  readonly sortByModified?: boolean
+}
 /** Resolved glob-tool caps — plugin config after defaulting (see `Config` in index.ts). */
 export interface GlobToolCaps {
   /** Whether over-cap pages are sampled across top-level entries instead of taking the modification-time head. */
@@ -83,45 +112,129 @@ export function parseGlobArgs(args: { pattern: string; path?: string }): GlobInp
   return { pattern: args.pattern, ...args.path !== undefined ? { path: args.path } : {} }
 }
 
+/** Whether a path segment is safe to emit as a literal directory-only ripgrep glob. */
+function isLiteralDirectorySegment(segment: string): boolean {
+  if (!/^[\p{L}\p{N}_ .-]+$/u.test(segment)) return false
+  if (segment === '.' || segment === '..') return false
+  return !GLOB_VCS_EXCLUDES.includes(segment)
+}
+
+/** Whether `pattern` or `path` explicitly references one directory name (case-insensitive segment match). */
+function explicitlyTargetsDirectory(input: GlobInput, dirName: string): boolean {
+  const needle = dirName.toLowerCase()
+  const candidates = [input.pattern, ...(input.path === undefined ? [] : [input.path])]
+  for (const raw of candidates) {
+    for (const part of raw.split(/[\\/]/)) {
+      if (part.toLowerCase() === needle) return true
+    }
+  }
+  return false
+}
+
+/**
+ * Build anchored directory-only pruning globs for any leading literal directory
+ * prefix of `pattern` (including Unicode directory names, `**` subtrees, and
+ * explicit `path` roots) within the 8 KiB argv budget. When a deep flat prefix
+ * exceeds the budget in anchored form, falls back to a deduplicated brace-list
+ * directory glob if that fits the budget.
+ */
+function buildPrefixPruningGlobs(pattern: string): string[] {
+  const segments = pattern.split('/')
+  if (segments.length <= 1) return []
+  // Relative dot/parent navigation cannot be safely anchored without resolving against the filesystem.
+  if (segments.some(part => part === '.' || part === '..')) return []
+  const dirSegments = segments.slice(0, -1)
+  const prefix: string[] = []
+  for (const part of dirSegments) {
+    if (!isLiteralDirectorySegment(part)) break
+    prefix.push(part)
+  }
+  if (prefix.length === 0) return []
+  const remainder = segments.slice(prefix.length)
+  const hasNestedBelowPrefix = remainder.length > 1 || (remainder[0]?.includes('**') === true)
+  const anchored = ['--glob=!**']
+  for (let i = 0; i < prefix.length; i += 1) {
+    anchored.push(`--glob=${prefix.slice(0, i + 1).join('/')}/`)
+  }
+  if (hasNestedBelowPrefix) {
+    anchored.push(`--glob=${prefix.join('/')}/**/`)
+  }
+  const anchoredBytes = anchored.reduce((bytes, arg) => bytes + Buffer.byteLength(arg, 'utf8') + 1, 0)
+  if (anchoredBytes <= GLOB_PRUNE_ARGV_BUDGET_BYTES) return anchored
+  if (hasNestedBelowPrefix) return []
+  // Trailing slashes admit directories only, never files with the same names.
+  const directoryGlob = `--glob={${[...new Set(prefix)].join(',')}}/`
+  const fallback = ['--glob=!**', directoryGlob]
+  const fallbackBytes = fallback.reduce((bytes, arg) => bytes + Buffer.byteLength(arg, 'utf8') + 1, 0)
+  return fallbackBytes <= GLOB_PRUNE_ARGV_BUDGET_BYTES ? fallback : []
+}
+
+/**
+ * Sort matched local paths in ascending modification-time order (matching
+ * `rg --sort=modified`) using bounded parallel `stat` calls, preserving original
+ * order when a path cannot be stated or when ties occur.
+ */
+async function sortLocalPathsByMtime(
+  paths: string[],
+  workdir: string,
+  signal: AbortSignal,
+): Promise<string[]> {
+  if (paths.length <= 1 || paths.length > GLOB_LOCAL_STAT_SORT_LIMIT) return paths
+  const entries = paths.map((displayPath, index) => ({ displayPath, index, mtimeMs: Number.POSITIVE_INFINITY }))
+  let cursor = 0
+  const worker = async (): Promise<void> => {
+    while (cursor < entries.length) {
+      signal.throwIfAborted()
+      const slot = entries[cursor] as (typeof entries)[number]
+      cursor += 1
+      const fullPath = isAbsolute(slot.displayPath) ? slot.displayPath : resolve(workdir, slot.displayPath)
+      try {
+        slot.mtimeMs = (await stat(fullPath)).mtimeMs
+      } catch (_statFailed) {
+        // Unstatable or synthetic paths keep their relative order at the tail.
+      }
+    }
+  }
+  const workerCount = Math.min(GLOB_STAT_CONCURRENCY, entries.length)
+  await Promise.all(Array.from({ length: workerCount }, () => worker()))
+  entries.sort((a, b) => (a.mtimeMs - b.mtimeMs) || (a.index - b.index))
+  return entries.map(entry => entry.displayPath)
+}
+
 /**
  * Build the fixed `rg --files` argv for one `glob` call. Every
  * model-controlled value ({@link GlobInput.pattern}, {@link GlobInput.path})
  * is a plain argv element — no shell layer exists, so no quoting applies; the
  * search root rides behind `--` so a leading-dash path can never be parsed as
- * a flag. `--sort=modified` orders by modification time, `--no-ignore
- * --hidden` searches ignored and hidden files, and
- * {@link GLOB_VCS_EXCLUDES} keeps VCS metadata out. Simple directory prefixes
- * prune unrelated subtrees through directory-name globs without changing the
- * search root, path separators, or symlink handling. The last matching glob
- * wins. A fixed 8 KiB budget bounds added argv bytes; larger additions retain
- * the original traversal, since even linear growth can exceed command-line limits.
+ * a flag. `--no-ignore --hidden` searches ignored and hidden files,
+ * {@link GLOB_VCS_EXCLUDES} keeps VCS metadata out, and
+ * {@link GLOB_HEAVY_EXCLUDES} skips high-volume build/dependency caches unless
+ * explicitly named by the request. Leading literal directory prefixes (including
+ * Unicode names and `**` subtrees) prune unrelated subtrees through anchored
+ * directory-only globs without changing the search root, path separators, or
+ * symlink handling. A fixed 8 KiB budget bounds added argv bytes; larger
+ * additions retain the original traversal.
  *
  * @param input - the validated arguments.
+ * @param options - optional ripgrep sorting control (`sortByModified` defaults to `true`).
  * @returns the complete ripgrep argument vector (excluding the binary itself).
  */
-export function buildGlobCommand(input: GlobInput): string[] {
-  const directories = input.pattern.split('/').slice(0, -1)
-  const pruning: string[] = []
-  if (input.path === undefined && directories.length > 0
-    && directories.every(part => /^[\w .-]+$/.test(part) && part !== '.' && part !== '..' && !GLOB_VCS_EXCLUDES.includes(part))) {
-    // Trailing slashes admit directories only, never files with the same names.
-    const directoryGlob = `--glob={${[...new Set(directories)].join(',')}}/`
-    if (directoryGlob.length + '--glob=!**'.length + 2 <= 8 * 1024) {
-      pruning.push('--glob=!**', directoryGlob)
-    }
-  }
+export function buildGlobCommand(input: GlobInput, options: BuildGlobCommandOptions = {}): string[] {
+  const pruning = buildPrefixPruningGlobs(input.pattern)
+  const heavyExcludes = GLOB_HEAVY_EXCLUDES.filter(name => !explicitlyTargetsDirectory(input, name))
+  const excludes = [...GLOB_VCS_EXCLUDES, ...heavyExcludes]
   const parts = [
     '--files',
     ...pruning,
     `--glob=${input.pattern}`,
-    '--sort=modified',
+    ...(options.sortByModified === false ? [] : ['--sort=modified']),
     '--no-ignore',
     '--hidden',
-    // Two negated globs per VCS name: the bare form prunes the directory
+    // Two negated globs per excluded directory: the bare form prunes the directory
     // during traversal; the /** form still excludes the contents when the
     // search root is AT or INSIDE the directory (where the bare form,
     // matched against root-prefixed paths, never fires).
-    ...GLOB_VCS_EXCLUDES.flatMap(name => [
+    ...excludes.flatMap(name => [
       `--glob=!**/${name}`,
       `--glob=!**/${name}/**`,
     ]),
@@ -369,8 +482,9 @@ export function applyGlobTool(ctx: Context, caps: GlobToolCaps): void {
     },
     async execute(args, exec) {
       const input = parseGlobArgs(args)
-      const argv = buildGlobCommand(input)
-      const run = exec.host === undefined
+      const isLocal = exec.host === undefined
+      const argv = buildGlobCommand(input, { sortByModified: !isLocal })
+      const run = isLocal
         ? await runRipgrep(ctx, exec, 'glob', argv, caps.rawOutputMaxBytes, caps.graceMs, caps.stderrMaxBytes)
         : await searchExecHost(exec, exec.host, 'glob', argv, caps.rawOutputMaxBytes)
       const root = input.path === undefined ? '.' : toWorkdirRelative(input.path, run.workdir)
@@ -383,7 +497,8 @@ export function applyGlobTool(ctx: Context, caps: GlobToolCaps): void {
       }
       const outcome = classifySearchRun('glob', run, all.length)
       if (outcome.error !== undefined) throw outcome.error
-      return { root, paths: all, ...outcome.incomplete !== undefined ? { incomplete: outcome.incomplete } : {} }
+      const paths = isLocal ? await sortLocalPathsByMtime(all, run.workdir, exec.signal) : all
+      return { root, paths, ...outcome.incomplete !== undefined ? { incomplete: outcome.incomplete } : {} }
     },
     presentCall: presentGlobCall,
     presentResult: presentGlobResult,

@@ -638,4 +638,26 @@ describe('Schedule model tools', () => {
     for (const name of TOOL_NAMES) expect(test.ctx.tools.get(name, test.agent)).toBeUndefined()
     expect((await execute(test, 'schedule_list', {})).isError).toBe(true)
   })
+
+  it('previews long prompts in schedule_list while keeping full prompts in schedule_view', async () => {
+    const test = await setup()
+    const longPrompt = `${'a'.repeat(239)}🚀${'b'.repeat(400)}`
+    const asciiLongPrompt = 'x'.repeat(300)
+    const created = await call(test, 'schedule_create', { ...TASK, title: 'Long patrol', prompt: longPrompt }) as { id: string; prompt: string }
+    const createdAscii = await call(test, 'schedule_create', { ...TASK, title: 'ASCII patrol', prompt: asciiLongPrompt }) as { id: string; prompt: string }
+    expect(created.prompt).toBe(longPrompt)
+
+    const listed = await call(test, 'schedule_list', {}) as { items: Array<{ id: string; prompt: string }> }
+    expect(listed.items).toHaveLength(2)
+    const emojiItem = listed.items.find(item => item.id === created.id)
+    const asciiItem = listed.items.find(item => item.id === createdAscii.id)
+    expect(emojiItem?.prompt.startsWith('a'.repeat(239))).toBe(true)
+    expect(emojiItem?.prompt).toContain(`truncated, ${longPrompt.length} chars total; call schedule_view with id for full prompt`)
+    expect(emojiItem?.prompt).not.toContain('\uFFFD')
+    expect(asciiItem?.prompt.startsWith('x'.repeat(240))).toBe(true)
+    expect(asciiItem?.prompt).toContain('truncated, 300 chars total; call schedule_view with id for full prompt')
+
+    const viewed = await call(test, 'schedule_view', { id: created.id }) as { prompt: string }
+    expect(viewed.prompt).toBe(longPrompt)
+  })
 })

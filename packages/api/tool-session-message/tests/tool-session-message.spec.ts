@@ -102,6 +102,7 @@ async function setup(sessionCreateOverride?: SessionCreateModelOverride) {
   const resolveAgent = vi.fn<SessionController['resolveAgent']>()
   const observeSession = vi.fn<SessionQueryEngine['observeSession']>()
   const observeSessionMetadata = vi.fn<SessionQueryEngine['observeSessionMetadata']>()
+  const readWindow = vi.fn<SessionQueryEngine['readWindow']>().mockResolvedValue(undefined)
   const create = vi.fn<SessionController['create']>()
   const rename = vi.fn<SessionController['rename']>()
   const selectModel = vi.fn(async (request: {
@@ -151,7 +152,7 @@ async function setup(sessionCreateOverride?: SessionCreateModelOverride) {
   ctx.provide('sessionReferenceResolver', { listCandidates } as unknown as SessionReferenceResolver)
   const listSessions = vi.fn<SessionQueryEngine['listSessions']>().mockResolvedValue([])
   ctx.provide('sessionQuery', Object.assign(Object.create(SessionQueryEngine.prototype) as SessionQueryEngine, {
-    listSessions, observeSession, observeSessionMetadata,
+    listSessions, observeSession, observeSessionMetadata, readWindow,
   }))
   const pinnedState: { ids: SessionId[] } = { ids: [] }
   const pinSession = vi.fn(async (id: SessionId) => {
@@ -173,7 +174,7 @@ async function setup(sessionCreateOverride?: SessionCreateModelOverride) {
   ctx.provide('workspaceRegistry', workspaceRegistry as never)
   const fiber = await ctx.plugin(tool)
   return {
-    ctx, fiber, observeSession, observeSessionMetadata, listCandidates, listSessions,
+    ctx, fiber, observeSession, observeSessionMetadata, readWindow, listCandidates, listSessions,
     resolveAgent, create, rename, selectModel, currentSelection,
     permissions: { current, resolve, set }, workspace: { archiveSession, pinSession, unpinSession, pinnedState, archivedState },
   }
@@ -790,6 +791,50 @@ describe('dsh-tool-session-message', () => {
     expect(result.isError).toBe(false)
     expect(resultText(result)).toContain('pending-context; target running; blocking terminal (terminal_send)')
     expect(sendOf(target)).not.toHaveBeenCalled()
+  })
+
+  it('reads offline message_status from a bounded tail window without materializing the full log when exact', async () => {
+    const { ctx, observeSession, readWindow } = await setup()
+    const caller = await makeAgent(ctx, 'window-status-caller', '/caller')
+    await ctx.agents.register(caller)
+    const offlineId = SessionId('offline-giant-session')
+    const tracked = {
+      ...createUserMessage({
+        content: [{ type: 'text', text: 'ping' }],
+        source: { kind: 'user' },
+      }),
+      id: MessageId('recent-msg'),
+    }
+    readWindow.mockResolvedValueOnce({
+      window: {
+        header: { ...caller.session.header, id: offlineId },
+        inheritedEventCount: SessionLogOffset(0),
+        events: [
+          { type: 'turn/start', seq: SessionSeq(100), time: 100, data: { turn: 9 } },
+          { type: 'user/message', seq: SessionSeq(101), time: 101, data: tracked },
+          { type: 'turn/end', seq: SessionSeq(102), time: 102, data: { turn: 9, reason: { kind: 'completed' } } },
+        ] as SessionEvent[],
+        cursor: 102,
+        hasMore: true,
+      },
+    })
+
+    const result = await executeModelTool(ctx, {
+      signal: new AbortController().signal,
+      callId: ToolCallId('window-status-call'),
+      name: 'session_query',
+      arguments: { action: 'message_status', session_id: offlineId, message_id: tracked.id },
+      agent: caller,
+    })
+
+    expect(result.isError).toBe(false)
+    expect(resultText(result)).toContain('completed; target offline; blocking none')
+    expect(result.value).toMatchObject({
+      action: 'message_status',
+      message: { state: 'completed', turn: 9, turnEndReason: 'completed' },
+    })
+    expect(readWindow).toHaveBeenCalledWith(offlineId, expect.objectContaining({ projections: false }))
+    expect(observeSession).not.toHaveBeenCalled()
   })
 
   it('validates status identity and reports an offline unknown pair', async () => {
