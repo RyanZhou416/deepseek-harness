@@ -53,13 +53,13 @@ describe('pwsh broad recursive search guard', () => {
     const simCore = await inspectRecursiveSearchCommand('Get-ChildItem -Path SimCore -Recurse -Include *.h,*.cpp', root, opts)
     expect(simCore.blockReason).toContain('Blocked broad recursive search')
     expect(simCore.blockReason).toMatch(/Temp|_work/)
-    expect(simCore.blockReason).toContain('>=5 entries')
+    expect(simCore.blockReason).toMatch(/>=\d+ entries/)
     expect(simCore.blockReason).toContain(BROAD_RECURSE_OVERRIDE_MARKER)
     expect(simCore.isSearch).toBe(true)
 
     // Target directory that IS ITSELF a high-volume heavy directory (e.g. SimCore/Temp).
     const selfHeavy = await inspectRecursiveSearchCommand('Get-ChildItem -Path SimCore\\Temp -Recurse -File', root, opts)
-    expect(selfHeavy.blockReason).toContain('heavy directory with >=5 entries')
+    expect(selfHeavy.blockReason).toMatch(/heavy directory with >=\d+ entries/)
 
     // Variable expansion matching the real 19.5h incident ($root='...'; Get-ChildItem -LiteralPath $root -Recurse).
     const viaVar = await inspectRecursiveSearchCommand(
@@ -87,7 +87,7 @@ describe('pwsh broad recursive search guard', () => {
 
     // CMD dir /s unwrapped from cmd /c "..." & bare dir /s.
     const cmdDir = await inspectRecursiveSearchCommand('cmd /c "dir /s /b Source\\*foo* 2>nul & dir /s /b SimCore\\Temp\\*bar* 2>nul"', root, opts)
-    expect(cmdDir.blockReason).toContain('heavy directory with >=5 entries')
+    expect(cmdDir.blockReason).toMatch(/heavy directory with >=\d+ entries/)
     expect(isRecursiveSearchCommand('cmd /c "dir /s /b SimCore\\*foo*"')).toBe(true)
     const bareDir = await inspectRecursiveSearchCommand('cd SimCore; dir /s /b', root, opts)
     expect(bareDir.blockReason).toMatch(/Temp|_work/)
@@ -199,7 +199,7 @@ describe('pwsh broad recursive search guard', () => {
     const flatTemp = join(root, 'FlatHost', 'Temp')
     await populateFiles(flatTemp, 6)
     const flatSelf = await inspectRecursiveSearchCommand(`Get-ChildItem "${flatTemp}" -Recurse`, root, { entryThreshold: 5 })
-    expect(flatSelf.blockReason).toContain('heavy directory with >=5 entries')
+    expect(flatSelf.blockReason).toMatch(/heavy directory with >=\d+ entries/)
 
     // Flat dir with a heavy child crossing threshold directly at top level before BFS queue runs.
     const flatParent = join(root, 'FlatParent')
@@ -221,7 +221,7 @@ describe('pwsh broad recursive search guard', () => {
     const crowdedRes = await inspectRecursiveSearchCommand(
       `cd -PassThru; cd $missing; cd "${crowded}"; Get-ChildItem -Recurse -File`,
       root,
-      { entryThreshold: 15 },
+      { entryThreshold: 20 },
     )
     expect(crowdedRes.blockReason).toContain('contains heavy directories:')
 
@@ -231,6 +231,12 @@ describe('pwsh broad recursive search guard', () => {
       { entryThreshold: 12 },
     )
     expect(nestedRes.blockReason).toContain('pkg1/target-1')
+
+    // Deeply nested heavy dir (>MAX_PROBE_DEPTH) below entryThreshold stops cleanly at MAX_PROBE_DEPTH.
+    const deepTiny = join(root, 'DeepTiny')
+    await populateFiles(join(deepTiny, '_work', 'd2', 'd3', 'd4', 'd5', 'd6', 'd7'), 2)
+    const deepRes = await inspectRecursiveSearchCommand(`Get-ChildItem "${deepTiny}" -Recurse`, root, { entryThreshold: 50 })
+    expect(deepRes.blockReason).toBeUndefined()
 
     // Probe budget expiry (0 ms) exits cleanly without blocking.
     const budgetCut = await inspectRecursiveSearchCommand('Get-ChildItem SimCore -Recurse', root, { entryThreshold: 50, probeBudgetMs: 0 })

@@ -55,8 +55,14 @@ const MAX_SHALLOW_CHILDREN_TO_PROBE = 24
 /** Maximum directory depth traversed during bounded volume verification. */
 const MAX_PROBE_DEPTH = 6
 
+/** Parallel directory reads per BFS wave during bounded volume verification. */
+const PROBE_READDIR_CONCURRENCY = 16
+
+/** Entry batch buffer size passed to `opendir` to minimize syscalls while still capping single huge directories. */
+const PROBE_OPENDIR_BUFFER_SIZE = 256
+
 /** Default wall-clock budget (ms) for bounded volume verification per target directory. */
-const DEFAULT_PROBE_BUDGET_MS = 80
+const DEFAULT_PROBE_BUDGET_MS = 200
 
 /** Cap on heavy directory names listed in the rejection diagnostic. */
 const MAX_REPORTED_HEAVY_DIRS = 5
@@ -487,18 +493,21 @@ function isHeavyDirName(name: string, heavySet: ReadonlySet<string>): boolean {
   return heavySet.has(lower) || lower.startsWith('target-')
 }
 
-/** Stream entries from one directory, yielding nothing when missing or unreadable. */
-async function* iterateDirSafe(dir: string): AsyncGenerator<Dirent> {
+/** Read up to `maxEntries` direct entries from one directory, returning an empty list when missing or unreadable. */
+async function readDirCapped(dir: string, maxEntries: number): Promise<Dirent[]> {
   let stream: Dir | undefined
   try {
-    stream = await opendir(dir)
+    stream = await opendir(dir, { bufferSize: PROBE_OPENDIR_BUFFER_SIZE })
   } catch (_openFailed) {
     // Missing, non-directory, or unreadable paths are left for PowerShell itself to report.
-    return
+    return []
   }
+  const entries: Dirent[] = []
   for await (const entry of stream) {
-    yield entry
+    entries.push(entry)
+    if (entries.length >= maxEntries) break
   }
+  return entries
 }
 
 /** Sort priority putting build/cache trees before `.git` so huge build caches cross the threshold fastest. */
@@ -516,8 +525,8 @@ interface HeavyDirectoryProbeResult {
 /**
  * Probe whether `targetDir` is itself a heavy directory or contains heavy
  * 1st/2nd-level subdirectories AND actually reaches `entryThreshold` entries
- * within `probeBudgetMs` via bounded BFS `opendir`. Small directories that
- * merely share a name (such as an empty plugin `Intermediate/`) return `undefined`.
+ * within `probeBudgetMs` via bounded parallel BFS `opendir`. Small directories
+ * that merely share a name (such as an empty plugin `Intermediate/`) return `undefined`.
  */
 async function probeHeavyDirectory(
   targetDir: string,
@@ -527,12 +536,13 @@ async function probeHeavyDirectory(
 ): Promise<HeavyDirectoryProbeResult | undefined> {
   const targetName = basename(targetDir)
   const selfHeavy = isHeavyDirName(targetName, heavySet)
+  const topEntries = await readDirCapped(targetDir, Math.max(entryThreshold, 1024))
+  if (topEntries.length === 0) return undefined
 
-  let totalCount = 0
+  let totalCount = topEntries.length
   const candidates: Array<{ readonly label: string; readonly fullPath: string }> = []
   const subdirs: string[] = []
-  for await (const entry of iterateDirSafe(targetDir)) {
-    totalCount += 1
+  for (const entry of topEntries) {
     if (entry.isDirectory()) {
       if (isHeavyDirName(entry.name, heavySet)) {
         candidates.push({ label: entry.name, fullPath: join(targetDir, entry.name) })
@@ -540,13 +550,15 @@ async function probeHeavyDirectory(
         subdirs.push(entry.name)
       }
     }
-    if (totalCount >= entryThreshold && (selfHeavy || candidates.length > 0)) break
   }
-  if (totalCount === 0) return undefined
 
   if (candidates.length === 0 && !selfHeavy) {
-    for (const sub of subdirs.slice(0, MAX_SHALLOW_CHILDREN_TO_PROBE)) {
-      for await (const child of iterateDirSafe(join(targetDir, sub))) {
+    const shallowSubs = subdirs.slice(0, MAX_SHALLOW_CHILDREN_TO_PROBE)
+    const shallowResults = await Promise.all(
+      shallowSubs.map(async sub => ({ sub, entries: await readDirCapped(join(targetDir, sub), entryThreshold) })),
+    )
+    for (const { sub, entries } of shallowResults) {
+      for (const child of entries) {
         if (!child.isDirectory()) continue
         if (isHeavyDirName(child.name, NESTED_HEAVY_DIR_NAMES)) {
           candidates.push({ label: `${sub}/${child.name}`, fullPath: join(targetDir, sub, child.name) })
@@ -571,19 +583,25 @@ async function probeHeavyDirectory(
   const deadline = performance.now() + probeBudgetMs
 
   while (queue.length > 0 && totalCount < entryThreshold && performance.now() < deadline) {
-    const item = queue.shift() as { readonly dir: string; readonly depth: number; readonly label: string }
-    let localCount = 0
-    for await (const entry of iterateDirSafe(item.dir)) {
-      totalCount += 1
-      localCount += 1
-      if (item.depth < MAX_PROBE_DEPTH && entry.isDirectory()) {
-        queue.push({ dir: join(item.dir, entry.name), depth: item.depth + 1, label: item.label })
+    const batch = queue.splice(0, PROBE_READDIR_CONCURRENCY)
+    const perDirCap = entryThreshold - totalCount
+    const wave = await Promise.all(
+      batch.map(async item => ({ item, entries: await readDirCapped(item.dir, perDirCap) })),
+    )
+    for (const { item, entries } of wave) {
+      if (entries.length > 0 && !seenHits.has(item.label)) {
+        seenHits.add(item.label)
+        hits.push(item.label)
+      }
+      totalCount += entries.length
+      if (item.depth < MAX_PROBE_DEPTH) {
+        for (const entry of entries) {
+          if (entry.isDirectory()) {
+            queue.push({ dir: join(item.dir, entry.name), depth: item.depth + 1, label: item.label })
+          }
+        }
       }
       if (totalCount >= entryThreshold) break
-    }
-    if (localCount > 0 && !seenHits.has(item.label)) {
-      seenHits.add(item.label)
-      hits.push(item.label)
     }
   }
 
