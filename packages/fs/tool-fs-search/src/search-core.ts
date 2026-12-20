@@ -57,6 +57,12 @@ export const SEARCH_STDERR_MAX_BYTES = 64 * 1024
 export const SEARCH_GRACE_MS = 3_000
 
 /**
+ * Default ripgrep worker thread cap (`--threads`) for local searches so a broad
+ * search cannot saturate every CPU core and disk queue on the host machine.
+ */
+export const SEARCH_RIPGREP_THREADS = 4
+
+/**
  * Default cap in bytes on one search's serialized `presentationMeta` (the
  * `searchMetaMaxBytes` config). The inline match/path caps already bound the item
  * COUNT, but retained matches of a broad search (many long lines) can still
@@ -280,6 +286,7 @@ export function interpretRipgrep(
  * @param rawOutputMaxBytes - cap on the complete raw stdout the tool will parse.
  * @param graceMs - the seam's terminate-escalation grace period.
  * @param stderrMaxBytes - cap on the retained stderr diagnostic tail.
+ * @param ripgrepThreads - optional `--threads` cap prepended to `argv` for local host protection.
  * @returns the complete stdout, the exit status, the stderr excerpt, and the resolved workdir.
  */
 export async function runRipgrep(
@@ -290,6 +297,7 @@ export async function runRipgrep(
   rawOutputMaxBytes: number,
   graceMs: number,
   stderrMaxBytes: number,
+  ripgrepThreads?: number,
 ): Promise<RipgrepRun> {
   if (exec.signal.aborted) {
     throw new SearchError(`${toolName} was aborted before completion (tool timeout or caller cancellation)`, 'SEARCH_ABORTED')
@@ -297,10 +305,11 @@ export async function runRipgrep(
   const workdir = exec.agent === undefined
     ? process.cwd()
     : await ctx.workingDirectory.ensure(exec.agent, exec.signal)
+  const effectiveArgv = ripgrepThreads === undefined ? argv : [`--threads=${ripgrepThreads}`, ...argv]
   let handle: SubprocessHandle
   try {
     handle = await spawnRipgrep(ctx.subprocess, {
-      argv,
+      argv: effectiveArgv,
       cwd: workdir,
       stdio: {
         stdin: 'ignore',

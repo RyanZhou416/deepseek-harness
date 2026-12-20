@@ -364,6 +364,13 @@ describe('config validation', () => {
       graceMs: MAX_TIMER_DELAY_MS + 1,
     })).rejects.toThrow(`tool-fs-search: graceMs must be no greater than ${MAX_TIMER_DELAY_MS}`)
   })
+
+  it('rejects a non-positive or fractional ripgrepThreads at load', async () => {
+    for (const bad of [0, -1, 1.5]) {
+      await expect(setup({ config: { ripgrepThreads: bad } }))
+        .rejects.toThrow('tool-fs-search: ripgrepThreads must be a positive integer')
+    }
+  })
 })
 
 describe('command construction (plain argv)', () => {
@@ -476,7 +483,7 @@ describe('workdir derivation and signal forwarding', () => {
     const spec = subprocess.spawns[0]
     // --no-config keeps a host RIPGREP_CONFIG_PATH from injecting a
     // preprocessor into this unconfined spawn.
-    expect(spec?.argv).toEqual([rgPath, '--no-config', '--json', '--regexp=needle'])
+    expect(spec?.argv).toEqual([rgPath, '--no-config', '--threads=4', '--json', '--regexp=needle'])
     expect(spec?.stdio.stdin).toBe('ignore')
     // stdout gets the tool's parse budget; stderr is a diagnostic excerpt;
     // both are the seam's diagnostic-tail shape (no spill files requested).
@@ -956,7 +963,7 @@ describe('glob results', () => {
     subprocess.handler = () => runResult('sub/a.ts\n')
     const result = await call(ctx, 'glob', { pattern: '*.ts', path: 'sub' })
     expect(result.isError).toBe(false)
-    expect(subprocess.spawns[0]?.argv).toEqual([rgPath, '--no-config', '--files', '--glob=*.ts', '--no-ignore', '--hidden',
+    expect(subprocess.spawns[0]?.argv).toEqual([rgPath, '--no-config', '--threads=4', '--files', '--glob=*.ts', '--no-ignore', '--hidden',
       '--glob=!**/.git', '--glob=!**/.git/**',
       '--glob=!**/.svn', '--glob=!**/.svn/**',
       '--glob=!**/.hg', '--glob=!**/.hg/**',
@@ -1277,8 +1284,8 @@ describe('grep results', () => {
     expect(text(empty)).toBe('Found 1 match\n\nnotes.md\nLine 1: alpha')
     expect(empty.content).toEqual(omitted.content)
     expect(subprocess.spawns.map(spec => spec.argv)).toEqual([
-      [rgPath, '--no-config', '--json', '--regexp=alpha', '--', '.'],
-      [rgPath, '--no-config', '--json', '--regexp=alpha', '--', '.'],
+      [rgPath, '--no-config', '--threads=4', '--json', '--regexp=alpha', '--', '.'],
+      [rgPath, '--no-config', '--threads=4', '--json', '--regexp=alpha', '--', '.'],
     ])
   })
 

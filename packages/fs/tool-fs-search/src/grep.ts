@@ -51,6 +51,8 @@ export interface GrepToolCaps {
   stderrMaxBytes: number
   /** Cooperative tool-call budget (ms) attached as `ToolDefinition.timeoutMs`. */
   timeoutMs: number
+  /** Optional ripgrep `--threads` cap for local searches. */
+  ripgrepThreads?: number
 }
 
 /** Validated `grep` arguments. */
@@ -342,7 +344,7 @@ export function applyGrepTool(ctx: Context, caps: GrepToolCaps): void {
       const input = parseGrepArgs(args)
       const argv = buildGrepCommand(input)
       const run = exec.host === undefined
-        ? await runRipgrep(ctx, exec, 'grep', argv, caps.rawOutputMaxBytes, caps.graceMs, caps.stderrMaxBytes)
+        ? await runRipgrep(ctx, exec, 'grep', argv, caps.rawOutputMaxBytes, caps.graceMs, caps.stderrMaxBytes, caps.ripgrepThreads)
         : await searchExecHost(exec, exec.host, 'grep', argv, caps.rawOutputMaxBytes)
 
       const all: GrepMatch[] = []

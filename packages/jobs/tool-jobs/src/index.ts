@@ -33,6 +33,15 @@ declare module '@deepseek-ai/dsh-llm' {
 export const name = 'tool-jobs'
 export const inject = ['tools', 'jobs', 'systemPrompt']
 
+/** Default elapsed runtime before a live background job asks its owner whether to continue (30 minutes). */
+export const DEFAULT_LONG_RUNNING_WARN_AFTER_MS = 1_800_000
+
+/** Default repeat interval between follow-up long-running warnings (30 minutes). */
+export const DEFAULT_LONG_RUNNING_WARN_REPEAT_MS = 1_800_000
+
+/** Node `setTimeout` upper bound (32-bit signed integer ms). */
+const MAX_TIMER_DELAY_MS = 2_147_483_647
+
 /**
  * How an uncollected completion reaches an owner that is already idle: `wakeup`
  * opens a turn for it, `quiet` leaves it pending until something else wakes the
@@ -64,6 +73,17 @@ export interface Config {
    * never inlines.
    */
   inlineOutputBytes?: number
+  /**
+   * Elapsed runtime in milliseconds before sending a long-running check-in asking
+   * the owning agent whether the job still needs to continue (default 30 minutes).
+   * Set to 0 to disable long-running warnings.
+   */
+  longRunningWarnAfterMs?: number
+  /**
+   * Repeat interval in milliseconds for follow-up long-running warnings while the
+   * job remains active (default 30 minutes). Set to 0 to warn only once.
+   */
+  longRunningWarnRepeatMs?: number
 }
 
 export const Config: z<Config> = z.object({
@@ -72,6 +92,8 @@ export const Config: z<Config> = z.object({
   completionDelivery: z.union(['quiet', 'wakeup'] as const).default('wakeup'),
   maxConsecutiveWakes: z.number().min(1),
   inlineOutputBytes: z.natural().default(2048),
+  longRunningWarnAfterMs: z.number().min(0).default(DEFAULT_LONG_RUNNING_WARN_AFTER_MS),
+  longRunningWarnRepeatMs: z.number().min(0).default(DEFAULT_LONG_RUNNING_WARN_REPEAT_MS),
 })
 
 /** Shared schema for job-control outputs. */
@@ -130,6 +152,32 @@ function completionSummary(job: JobView): string {
   return boundContextSummary(`${job.kind} ${job.label} ${statusLine(publicJob(job))}`)
 }
 
+/** Compact human-readable elapsed duration for long-running job warnings. */
+function formatElapsed(ms: number): string {
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000))
+  const hours = Math.floor(totalSeconds / 3600)
+  const minutes = Math.floor((totalSeconds % 3600) / 60)
+  if (hours > 0) return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`
+  if (minutes > 0) return `${minutes}m`
+  return `${totalSeconds}s`
+}
+
+/** Bounded single-line label preview shared by completion and long-running notices. */
+function shortJobLabel(job: JobView): string {
+  const text = job.label.trimStart()
+  const newline = text.indexOf('\n')
+  return boundContextSummary(newline === -1 ? text : `${text.slice(0, newline)}…`)
+}
+
+/** Build the model-facing check-in asking whether a long-running background job should continue. */
+function longRunningNotice(job: JobView, elapsedMs: number, warningNumber: number, activityNote: string): string {
+  return `background job ${job.id} (${job.kind}: ${shortJobLabel(job)}) has been running for ${formatElapsed(elapsedMs)} `
+    + `(warning #${warningNumber}; ${activityNote}). `
+    + 'Evaluate whether this job still needs to keep running: '
+    + `if it is stuck, redundant, or no longer needed, stop it now with job_kill(job_id: "${job.id}"); `
+    + `if it should keep running, inspect progress with job_output(job_id: "${job.id}") as needed and briefly state why.`
+}
+
 /**
  * The job's label as a notice names it: the first non-empty line, bounded
  * like a notice summary. The model wrote the full command and holds the job id.
@@ -137,10 +185,7 @@ function completionSummary(job: JobView): string {
  * @returns ` (kind: label) finished [status: …]`.
  */
 function noticeDetail(job: JobView): string {
-  const text = job.label.trimStart()
-  const newline = text.indexOf('\n')
-  const label = boundContextSummary(newline === -1 ? text : `${text.slice(0, newline)}…`)
-  return ` (${job.kind}: ${label}) finished ${statusLine(publicJob(job))}`
+  return ` (${job.kind}: ${shortJobLabel(job)}) finished ${statusLine(publicJob(job))}`
 }
 
 /**
@@ -229,6 +274,15 @@ interface PendingNotice {
   readonly held?: string
 }
 
+/** Active long-running warning timer and output-activity cursor for one owned background job. */
+interface LongRunningMonitor {
+  readonly owner: NonNullable<JobView['owner']>
+  lastOutputBytes: number
+  lastActivityAt: number
+  warningsSent: number
+  timer: ReturnType<typeof setTimeout> | undefined
+}
+
 /** The consuming read as the model sees it: the delta, then the result once, then the status line. */
 function readBody(read: JobRead): { text: string; job: PublicJobSnapshot } {
   const delta = renderModelDelta(read.chunks, read.lossy, read.job.output.spillPaths ?? [])
@@ -244,6 +298,8 @@ export function apply(ctx: Context, config: Config): void {
   const delivery = config.completionDelivery ?? 'wakeup'
   const wakeBudget = config.maxConsecutiveWakes
   const inlineBytes = config.inlineOutputBytes ?? 2048
+  const warnAfterMs = config.longRunningWarnAfterMs ?? DEFAULT_LONG_RUNNING_WARN_AFTER_MS
+  const warnRepeatMs = config.longRunningWarnRepeatMs ?? DEFAULT_LONG_RUNNING_WARN_REPEAT_MS
 
   // Turns this plugin opened on each owner since that owner last consumed
   // human input. Keyed by the exact Agent, so a same-session replacement
@@ -256,6 +312,12 @@ export function apply(ctx: Context, config: Config): void {
   // `Infinity` would spell an "unbounded" that omitting the field already means.
   if (wakeBudget !== undefined && !Number.isSafeInteger(wakeBudget)) {
     throw new Error(`tool-jobs: maxConsecutiveWakes (${wakeBudget}) must be a whole number of turns`)
+  }
+  if (!Number.isInteger(warnAfterMs) || warnAfterMs < 0 || warnAfterMs > MAX_TIMER_DELAY_MS) {
+    throw new Error(`tool-jobs: longRunningWarnAfterMs (${warnAfterMs}) must be an integer between 0 and ${MAX_TIMER_DELAY_MS}`)
+  }
+  if (!Number.isInteger(warnRepeatMs) || warnRepeatMs < 0 || warnRepeatMs > MAX_TIMER_DELAY_MS) {
+    throw new Error(`tool-jobs: longRunningWarnRepeatMs (${warnRepeatMs}) must be an integer between 0 and ${MAX_TIMER_DELAY_MS}`)
   }
 
   // Each completion notice until the model receives its output. A notice
@@ -370,6 +432,92 @@ export function apply(ctx: Context, config: Config): void {
    * Deliver one settlement that no caller already collected.
    * @param event - the settlement to announce.
    */
+  /** Deliver one tool-jobs notice to its owning agent via wakeup (within budget) or next-step injection. */
+  const deliverToOwner = (owner: Agent, message: ReturnType<typeof createUserMessage>): void => {
+    if (delivery === 'wakeup' && owner.status === 'idle') {
+      if (wakeBudget === undefined) {
+        owner.followup(message)
+        return
+      }
+      const spent = spentWakes.get(owner) ?? 0
+      if (spent < wakeBudget) {
+        spentWakes.set(owner, spent + 1)
+        owner.followup(message)
+        return
+      }
+    }
+    owner.inject(message)
+  }
+
+  const longRunningMonitors = new Map<JobId, LongRunningMonitor>()
+  const clearMonitor = (id: JobId): void => {
+    const monitor = longRunningMonitors.get(id)
+    if (monitor === undefined) return
+    if (monitor.timer !== undefined) clearTimeout(monitor.timer)
+    longRunningMonitors.delete(id)
+  }
+  ctx.effect(() => () => {
+    for (const id of [...longRunningMonitors.keys()]) clearMonitor(id)
+  }, 'tool-jobs.longRunningMonitors()')
+
+  const scheduleMonitor = (id: JobId, monitor: LongRunningMonitor, delayMs: number): void => {
+    const timer = setTimeout(() => {
+      monitor.timer = undefined
+      const latest = ctx.jobs.list(monitor.owner).find(candidate => candidate.id === id)
+      if (latest === undefined) {
+        clearMonitor(id)
+        return
+      }
+      const owner = ctx.get('agents')?.get(monitor.owner)
+      if (owner === undefined) {
+        clearMonitor(id)
+        return
+      }
+      const now = Date.now()
+      const deltaBytes = latest.output.total - monitor.lastOutputBytes
+      const activityNote = deltaBytes > 0
+        ? `output: ${latest.output.total} bytes (+${deltaBytes} bytes since last check)`
+        : `output: ${latest.output.total} bytes (no new output for ${formatElapsed(now - monitor.lastActivityAt)})`
+      if (deltaBytes > 0) {
+        monitor.lastOutputBytes = latest.output.total
+        monitor.lastActivityAt = now
+      }
+      monitor.warningsSent += 1
+      const elapsedMs = Math.max(0, now - latest.startedAt)
+      const message = createUserMessage({
+        content: [{ type: 'text', text: longRunningNotice(latest, elapsedMs, monitor.warningsSent, activityNote) }],
+        source: {
+          kind: 'tool-jobs',
+          form: 'notice',
+          summary: boundContextSummary(`long-running ${latest.kind} ${shortJobLabel(latest)} (${formatElapsed(elapsedMs)})`),
+        },
+      })
+      deliverToOwner(owner, message)
+      if (warnRepeatMs > 0 && longRunningMonitors.get(id) === monitor) {
+        scheduleMonitor(id, monitor, warnRepeatMs)
+      } else {
+        clearMonitor(id)
+      }
+    }, delayMs)
+    timer.unref()
+    monitor.timer = timer
+  }
+
+  const startMonitor = (job: JobView): void => {
+    if (warnAfterMs === 0 || job.owner === undefined) return
+    clearMonitor(job.id)
+    const now = Date.now()
+    const monitor: LongRunningMonitor = {
+      owner: job.owner,
+      lastOutputBytes: job.output.total,
+      lastActivityAt: now,
+      warningsSent: 0,
+      timer: undefined,
+    }
+    longRunningMonitors.set(job.id, monitor)
+    scheduleMonitor(job.id, monitor, warnAfterMs)
+  }
+
   const deliverSettlement = (event: SettledEvent): void => {
     if (event.cause === 'teardown' || event.job.owner === undefined) return
     // The destination is the agent registered for the owner session now. An
@@ -398,28 +546,30 @@ export function apply(ctx: Context, config: Config): void {
     pending.set(event.job.id, {
       owner: event.job.owner, messageId: message.id, inline: inline !== undefined, ...held === undefined ? {} : { held },
     })
-    if (delivery === 'wakeup' && owner.status === 'idle') {
-      if (wakeBudget === undefined) {
-        owner.followup(message)
-        return
-      }
-      const spent = spentWakes.get(owner) ?? 0
-      if (spent < wakeBudget) {
-        spentWakes.set(owner, spent + 1)
-        owner.followup(message)
-        return
-      }
-    }
-    owner.inject(message)
+    deliverToOwner(owner, message)
   }
 
   ctx.jobs.events.subscribe({ owners: 'scope' }, (event) => {
+    if (event.type === 'registered') {
+      startMonitor(event.job)
+      return
+    }
+    if (event.type === 'progress') {
+      const monitor = longRunningMonitors.get(event.job.id)
+      if (monitor !== undefined) {
+        monitor.lastActivityAt = Date.now()
+        monitor.lastOutputBytes = Math.max(monitor.lastOutputBytes, event.job.output.total)
+      }
+      return
+    }
     if (event.type === 'removed') {
+      clearMonitor(event.job.id)
       killedByModel.delete(event.job.id)
       pending.delete(event.job.id)
       return
     }
     if (event.type !== 'settled') return
+    clearMonitor(event.job.id)
     // The model's own kill result and a live waiter's collection both deliver
     // this settlement; only a settlement no caller collected is held for a
     // released read that has not committed yet. Holding an already-delivered

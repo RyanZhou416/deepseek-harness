@@ -1340,4 +1340,33 @@ describe('launch failures without a job registry', () => {
     })
     expect(result).toMatchObject({ isError: true, error: { info: { name: 'SubprocessError', code: 'SUBPROCESS_SPAWN_NOT_FOUND' } } })
   })
+
+  it('blocks broad recursive searches unless overridden or disabled via config', async () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'dsh-pwsh-guard-'))
+    onTestFinished(() => { rmSync(workspace, { recursive: true, force: true }) })
+    const heavy = join(workspace, 'SimCore', '_work')
+    const { mkdirSync } = await import('node:fs')
+    mkdirSync(heavy, { recursive: true })
+
+    const enabled = await setup()
+    const blocked = await executeToolFixture(enabled.ctx, {
+      signal: new AbortController().signal,
+      callId: brandString<ToolCallId>('broad-recurse-blocked'),
+      name: 'pwsh',
+      arguments: { command: 'Get-ChildItem -Path SimCore -Recurse -Include *.h', description: 'Search SimCore', workdir: workspace },
+    })
+    expect(blocked).toMatchObject({
+      isError: true,
+      error: { info: { name: 'BroadRecursiveSearchError', code: 'BROAD_RECURSIVE_SEARCH_BLOCKED' } },
+    })
+
+    const disabled = await setup({ guardBroadRecursiveSearch: false })
+    const allowed = await executeToolFixture(disabled.ctx, {
+      signal: new AbortController().signal,
+      callId: brandString<ToolCallId>('broad-recurse-disabled'),
+      name: 'pwsh',
+      arguments: { command: 'Get-ChildItem -Path SimCore -Recurse -Include *.h', description: 'Search SimCore', workdir: workspace },
+    })
+    expect(allowed.isError).toBe(false)
+  })
 })

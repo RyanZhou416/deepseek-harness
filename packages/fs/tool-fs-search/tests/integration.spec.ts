@@ -104,7 +104,7 @@ describe('search tools over the real subprocess service + the packaged rg', () =
         join('packages', 'core', 'src', 'old.ts'),
         join('packages', 'core', 'src', '.hidden.ts'),
       ] })
-      expect(spawn.mock.calls[0]?.[0].argv.slice(3, 8)).toEqual([
+      expect(spawn.mock.calls[0]?.[0].argv.slice(4, 9)).toEqual([
         '--glob=!**', '--glob=packages/', '--glob=packages/core/', '--glob=packages/core/src/', '--glob=packages/core/src/*.ts',
       ])
       expect(spawn.mock.calls[0]?.[0].argv).not.toContain('--')
@@ -117,7 +117,7 @@ describe('search tools over the real subprocess service + the packaged rg', () =
       const result = await call('glob', { pattern: '文档/工作流/**/*.md' }, agent())
       expect(result.isError).toBe(false)
       expect(text(result)).toBe(join('文档', '工作流', '子目录', 'note.md'))
-      expect(spawn.mock.calls[0]?.[0].argv.slice(3, 8)).toEqual([
+      expect(spawn.mock.calls[0]?.[0].argv.slice(4, 9)).toEqual([
         '--glob=!**',
         '--glob=文档/',
         '--glob=文档/工作流/',
@@ -154,7 +154,7 @@ describe('search tools over the real subprocess service + the packaged rg', () =
       expect(result.isError).toBe(false)
       expect(text(result)).toBe('No files found')
       const argv = spawn.mock.calls[0]?.[0].argv ?? []
-      const pruning = argv.slice(3, argv.indexOf(`--glob=${pattern}`))
+      const pruning = argv.slice(4, argv.indexOf(`--glob=${pattern}`))
       expect(pruning.reduce((bytes, arg) => bytes + Buffer.byteLength(arg) + 1, 0)).toBe(pruningBytes)
     })
 

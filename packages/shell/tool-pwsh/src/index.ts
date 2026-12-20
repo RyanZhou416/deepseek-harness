@@ -41,6 +41,20 @@ import { processJob, processOutcome, processSources, ringDelta } from './backgro
 import type { ProcessJobHooks } from './background.ts'
 import { renderPwshJobRead, renderPwshPromoted, renderPwshResult } from './render.ts'
 import type { RenderablePwshResult } from './render.ts'
+import {
+  BroadRecursiveSearchError,
+  DEFAULT_HEAVY_DIR_NAMES,
+  inspectRecursiveSearchCommand,
+} from './recursive-guard.ts'
+
+export {
+  BROAD_RECURSE_OVERRIDE_MARKER,
+  BroadRecursiveSearchError,
+  DEFAULT_HEAVY_DIR_NAMES,
+  inspectRecursiveSearchCommand,
+  isRecursiveSearchCommand,
+} from './recursive-guard.ts'
+export type { RecursiveSearchInspection } from './recursive-guard.ts'
 
 declare module '@deepseek-ai/dsh-jobs' {
   interface JobKindMap {
@@ -69,12 +83,29 @@ export interface Config {
    * controller) also runs under the deadline kill.
    */
   promoteOnTimeout?: boolean
+  /**
+   * Block unbounded recursive filesystem queries targeting drive roots or
+   * directories with heavy artifact/cache subtrees unless the command includes
+   * `# dsh-allow-broad-recurse` (default true).
+   */
+  guardBroadRecursiveSearch?: boolean
+  /** Directory names probed by the broad-recursive-search guard. */
+  heavyDirectoryNames?: string[]
+  /**
+   * Whether recursive search commands may auto-promote into background jobs on
+   * foreground timeout (default false: kill on timeout so runaway searches do
+   * not linger in the background).
+   */
+  promoteSearchOnTimeout?: boolean
 }
 
 /** Runtime configuration schema for the pwsh tool plugin. */
 export const Config: z<Config> = z.object({
   enableRunInBackground: z.boolean().default(true),
   promoteOnTimeout: z.boolean().default(true),
+  guardBroadRecursiveSearch: z.boolean().default(true),
+  heavyDirectoryNames: z.array(z.string()).default([...DEFAULT_HEAVY_DIR_NAMES]),
+  promoteSearchOnTimeout: z.boolean().default(false),
 })
 /* jscpd:ignore-end */
 
@@ -258,6 +289,9 @@ export function apply(ctx: Context, config: Config = {}): void {
   // Keeping a timed-out command needs the whole background surface: the job
   // tools to collect and stop it, and the registry itself at execution time.
   const promoteOnTimeout = (config.promoteOnTimeout ?? true) && backgroundEnabled
+  const guardBroadRecursiveSearch = config.guardBroadRecursiveSearch ?? true
+  const heavyDirectoryNames = config.heavyDirectoryNames ?? DEFAULT_HEAVY_DIR_NAMES
+  const promoteSearchOnTimeout = config.promoteSearchOnTimeout ?? false
   const defaultMode = ctx.shell.sandboxMode
   const escalationModes: readonly SandboxMode[] = defaultMode === undefined ? [] : ESCALATION_TARGETS
   const sandboxPolicy: SandboxPolicyService | undefined = defaultMode === undefined ? undefined : ctx.get('sandboxPolicy')
@@ -557,6 +591,13 @@ export function apply(ctx: Context, config: Config = {}): void {
           : { ...(standingPolicy as SandboxExecutionPolicy), mode: approvedMode }
         const cwd = exec.agent === undefined ? undefined : await ctx.workingDirectory.ensure(exec.agent, exec.signal)
         const workdir = resolveWorkdir(args.workdir, cwd)
+        const effectiveWorkdir = workdir ?? process.cwd()
+        const recursiveCheck = guardBroadRecursiveSearch
+          ? await inspectRecursiveSearchCommand(args.command, effectiveWorkdir, heavyDirectoryNames)
+          : { overridden: false, isSearch: false }
+        if (recursiveCheck.blockReason !== undefined) {
+          throw new BroadRecursiveSearchError(recursiveCheck.blockReason)
+        }
         const request: ShellExecRequest = {
           command: args.command,
           ...workdir !== undefined ? { workdir } : {},
@@ -578,7 +619,8 @@ export function apply(ctx: Context, config: Config = {}): void {
         // when the timeout passes. Admission refused at the start (the owner's
         // job limit, no controller) runs the command under the deadline kill
         // instead, exactly as a composition without a registry does.
-        if (jobs !== undefined && promote) {
+        const allowPromote = promote && (promoteSearchOnTimeout || !recursiveCheck.isSearch)
+        if (jobs !== undefined && allowPromote) {
           const spec = ctx.shell.resolve({ ...request, onExpiry: 'none' })
           let attached: StartedJob | undefined
           try {

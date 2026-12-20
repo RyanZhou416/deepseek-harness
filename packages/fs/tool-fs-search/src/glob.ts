@@ -53,7 +53,7 @@ export const GLOB_HEAVY_EXCLUDES: readonly string[] = [
 /** Max matched paths locally `stat`-sorted by mtime before keeping ripgrep order. */
 const GLOB_LOCAL_STAT_SORT_LIMIT = 4_000
 /** Concurrency cap for local parallel `stat` calls when sorting matched paths. */
-const GLOB_STAT_CONCURRENCY = 64
+const GLOB_STAT_CONCURRENCY = 16
 /** Max added argv bytes for prefix-directory pruning globs. */
 const GLOB_PRUNE_ARGV_BUDGET_BYTES = 8 * 1024
 
@@ -82,6 +82,8 @@ export interface GlobToolCaps {
   stderrMaxBytes: number
   /** Cooperative tool-call budget (ms) attached as `ToolDefinition.timeoutMs`. */
   timeoutMs: number
+  /** Optional ripgrep `--threads` cap for local searches. */
+  ripgrepThreads?: number
 }
 
 /** Validated `glob` arguments. */
@@ -485,7 +487,7 @@ export function applyGlobTool(ctx: Context, caps: GlobToolCaps): void {
       const isLocal = exec.host === undefined
       const argv = buildGlobCommand(input, { sortByModified: !isLocal })
       const run = isLocal
-        ? await runRipgrep(ctx, exec, 'glob', argv, caps.rawOutputMaxBytes, caps.graceMs, caps.stderrMaxBytes)
+        ? await runRipgrep(ctx, exec, 'glob', argv, caps.rawOutputMaxBytes, caps.graceMs, caps.stderrMaxBytes, caps.ripgrepThreads)
         : await searchExecHost(exec, exec.host, 'glob', argv, caps.rawOutputMaxBytes)
       const root = input.path === undefined ? '.' : toWorkdirRelative(input.path, run.workdir)
 
