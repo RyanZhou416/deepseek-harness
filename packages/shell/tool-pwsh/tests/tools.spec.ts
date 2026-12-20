@@ -1345,10 +1345,21 @@ describe('launch failures without a job registry', () => {
     const workspace = mkdtempSync(join(tmpdir(), 'dsh-pwsh-guard-'))
     onTestFinished(() => { rmSync(workspace, { recursive: true, force: true }) })
     const heavy = join(workspace, 'SimCore', '_work')
-    const { mkdirSync } = await import('node:fs')
+    const { mkdirSync, writeFileSync } = await import('node:fs')
     mkdirSync(heavy, { recursive: true })
+    for (let i = 0; i < 4; i += 1) writeFileSync(join(heavy, `f${i}.obj`), 'x')
 
-    const enabled = await setup()
+    // Default threshold (4000) allows small heavy-named dirs; lowered threshold blocks populated ones.
+    const smallAllowed = await setup()
+    const allowedSmall = await executeToolFixture(smallAllowed.ctx, {
+      signal: new AbortController().signal,
+      callId: brandString<ToolCallId>('broad-recurse-small-allowed'),
+      name: 'pwsh',
+      arguments: { command: 'Get-ChildItem -Path SimCore -Recurse -Include *.h', description: 'Search small SimCore', workdir: workspace },
+    })
+    expect(allowedSmall.isError).toBe(false)
+
+    const enabled = await setup({ heavyDirectoryEntryThreshold: 3 })
     const blocked = await executeToolFixture(enabled.ctx, {
       signal: new AbortController().signal,
       callId: brandString<ToolCallId>('broad-recurse-blocked'),
@@ -1360,7 +1371,7 @@ describe('launch failures without a job registry', () => {
       error: { info: { name: 'BroadRecursiveSearchError', code: 'BROAD_RECURSIVE_SEARCH_BLOCKED' } },
     })
 
-    const disabled = await setup({ guardBroadRecursiveSearch: false })
+    const disabled = await setup({ guardBroadRecursiveSearch: false, heavyDirectoryEntryThreshold: 3 })
     const allowed = await executeToolFixture(disabled.ctx, {
       signal: new AbortController().signal,
       callId: brandString<ToolCallId>('broad-recurse-disabled'),
@@ -1368,5 +1379,7 @@ describe('launch failures without a job registry', () => {
       arguments: { command: 'Get-ChildItem -Path SimCore -Recurse -Include *.h', description: 'Search SimCore', workdir: workspace },
     })
     expect(allowed.isError).toBe(false)
+
+    await expect(setup({ heavyDirectoryEntryThreshold: 1.5 })).rejects.toThrow(/heavyDirectoryEntryThreshold/)
   })
 })

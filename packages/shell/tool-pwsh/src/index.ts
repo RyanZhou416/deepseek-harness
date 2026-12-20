@@ -43,6 +43,7 @@ import { renderPwshJobRead, renderPwshPromoted, renderPwshResult } from './rende
 import type { RenderablePwshResult } from './render.ts'
 import {
   BroadRecursiveSearchError,
+  DEFAULT_HEAVY_DIR_ENTRY_THRESHOLD,
   DEFAULT_HEAVY_DIR_NAMES,
   inspectRecursiveSearchCommand,
 } from './recursive-guard.ts'
@@ -50,11 +51,12 @@ import {
 export {
   BROAD_RECURSE_OVERRIDE_MARKER,
   BroadRecursiveSearchError,
+  DEFAULT_HEAVY_DIR_ENTRY_THRESHOLD,
   DEFAULT_HEAVY_DIR_NAMES,
   inspectRecursiveSearchCommand,
   isRecursiveSearchCommand,
 } from './recursive-guard.ts'
-export type { RecursiveSearchInspection } from './recursive-guard.ts'
+export type { RecursiveGuardOptions, RecursiveSearchInspection } from './recursive-guard.ts'
 
 declare module '@deepseek-ai/dsh-jobs' {
   interface JobKindMap {
@@ -92,6 +94,11 @@ export interface Config {
   /** Directory names probed by the broad-recursive-search guard. */
   heavyDirectoryNames?: string[]
   /**
+   * Minimum probed entry count required before a matched heavy directory
+   * blocks an unbounded recursive query (default 4000).
+   */
+  heavyDirectoryEntryThreshold?: number
+  /**
    * Whether recursive search commands may auto-promote into background jobs on
    * foreground timeout (default false: kill on timeout so runaway searches do
    * not linger in the background).
@@ -105,6 +112,7 @@ export const Config: z<Config> = z.object({
   promoteOnTimeout: z.boolean().default(true),
   guardBroadRecursiveSearch: z.boolean().default(true),
   heavyDirectoryNames: z.array(z.string()).default([...DEFAULT_HEAVY_DIR_NAMES]),
+  heavyDirectoryEntryThreshold: z.number().min(1).default(DEFAULT_HEAVY_DIR_ENTRY_THRESHOLD),
   promoteSearchOnTimeout: z.boolean().default(false),
 })
 /* jscpd:ignore-end */
@@ -291,6 +299,10 @@ export function apply(ctx: Context, config: Config = {}): void {
   const promoteOnTimeout = (config.promoteOnTimeout ?? true) && backgroundEnabled
   const guardBroadRecursiveSearch = config.guardBroadRecursiveSearch ?? true
   const heavyDirectoryNames = config.heavyDirectoryNames ?? DEFAULT_HEAVY_DIR_NAMES
+  const heavyDirectoryEntryThreshold = config.heavyDirectoryEntryThreshold ?? DEFAULT_HEAVY_DIR_ENTRY_THRESHOLD
+  if (!Number.isInteger(heavyDirectoryEntryThreshold) || heavyDirectoryEntryThreshold < 1) {
+    throw new Error(`tool-pwsh: heavyDirectoryEntryThreshold (${heavyDirectoryEntryThreshold}) must be a positive integer`)
+  }
   const promoteSearchOnTimeout = config.promoteSearchOnTimeout ?? false
   const defaultMode = ctx.shell.sandboxMode
   const escalationModes: readonly SandboxMode[] = defaultMode === undefined ? [] : ESCALATION_TARGETS
@@ -593,7 +605,10 @@ export function apply(ctx: Context, config: Config = {}): void {
         const workdir = resolveWorkdir(args.workdir, cwd)
         const effectiveWorkdir = workdir ?? process.cwd()
         const recursiveCheck = guardBroadRecursiveSearch
-          ? await inspectRecursiveSearchCommand(args.command, effectiveWorkdir, heavyDirectoryNames)
+          ? await inspectRecursiveSearchCommand(args.command, effectiveWorkdir, {
+            heavyDirNames: heavyDirectoryNames,
+            entryThreshold: heavyDirectoryEntryThreshold,
+          })
           : { overridden: false, isSearch: false }
         if (recursiveCheck.blockReason !== undefined) {
           throw new BroadRecursiveSearchError(recursiveCheck.blockReason)
