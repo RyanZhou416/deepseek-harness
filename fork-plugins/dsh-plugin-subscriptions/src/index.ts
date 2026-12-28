@@ -1621,6 +1621,7 @@ export function apply(ctx: Context, config: Config): void {
     // Login, logout, and credential death all pass through here; a copilot
     // auth transition also drops the adapter's captured reasoning replay
     // state (isolation is already account-scoped — this is memory hygiene).
+    if (provider === 'codex') codexAdapter?.clearReplayState()
     if (provider === 'copilot') copilotAdapter?.clearReplayState()
     adapters.get(provider)?.clearAccountCatalog(account)
     poolHealth?.clear(provider, account)

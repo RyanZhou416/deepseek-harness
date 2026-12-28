@@ -25,12 +25,14 @@ import type { PoolAdapter } from './pool.js'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { resolveImages } from '../translate/resolved.js'
 import { streamResponses, toResponsesInput, toResponsesTools } from '../translate/responses.js'
+import { ReasoningCapture, ReasoningReplayStore, reasoningReplayScope } from './reasoning-replay.js'
 import type { ResponsesRequestInput } from '../translate/responses.js'
 import {
   deterministicSessionId,
   effortDisplayName,
   httpLlmError,
   idleWatchdog,
+  isEnforcementRefusal,
   mapFetchFailure,
   mergeReasoning,
   ModelCatalogCache,
@@ -60,6 +62,7 @@ import {
   DEFAULT_RETRY,
   jsonBody,
   resetFromFields,
+  retryAfterInstant,
   subscriptionRetryPolicy,
 } from './rate-limit.js'
 import type { RateLimitResetReader, RateLimitWait } from './rate-limit.js'
@@ -93,6 +96,16 @@ const CODEX_RESET_FIELDS = ['resets_in_seconds', 'reset_after_seconds', 'resets_
 export const codexRateLimitReset: RateLimitResetReader = (_response, body, now) =>
   resetFromFields(jsonBody(body), CODEX_RESET_FIELDS, now)
 
+/**
+ * Whether a 429 carries final-refusal signals (or no disclosed reset window),
+ * so automatic reset-credit recovery must NOT spend a credit on it.
+ */
+async function statesFinalRefusal(response: Response): Promise<boolean> {
+  const body = await response.clone().text().catch(() => '')
+  const now = Date.now()
+  const reset = codexRateLimitReset(response, body, now) ?? retryAfterInstant(response, now)
+  return isEnforcementRefusal(response, body, reset, now)
+}
 /** Default instruction when the request carries no system prompt. */
 const DEFAULT_CODEX_INSTRUCTIONS = 'You are Codex, a coding agent based on GPT-5. '
   + 'Help the user with their software engineering tasks.'
@@ -956,6 +969,13 @@ export class CodexAdapter extends LlmAdapter {
     return known === undefined ? undefined : this.listed(provider, known)
   }
 
+  private readonly replay = new ReasoningReplayStore()
+
+  /** Drop captured encrypted reasoning replay items (called on auth transitions). */
+  clearReplayState(): void {
+    this.replay.clear()
+  }
+
   override providerInfo(provider: string): LlmProviderInfo {
     return { id: provider, name: 'ChatGPT (Codex)' }
   }
@@ -1167,18 +1187,23 @@ export class CodexAdapter extends LlmAdapter {
     const watchdog = idleWatchdog(options.signal, this.options.streamIdleTimeoutMs)
     try {
       let session = await this.options.tokens.session(account)
-      let response = await this.request(options, session, watchdog.signal)
+      let scope = reasoningReplayScope(session.accountId, options)
+      let response = await this.request(options, session, watchdog.signal, scope)
       if (response.status === 401) {
         // One forced refresh + retry on an unexpired-but-rejected token.
         session = await this.options.tokens.session(account, true)
-        response = await this.request(options, session, watchdog.signal)
+        scope = reasoningReplayScope(session.accountId, options)
+        response = await this.request(options, session, watchdog.signal, scope)
       }
-      if (response.status === 429 && this.options.recoverQuota !== undefined) {
+      if (response.status === 429
+        && this.options.recoverQuota !== undefined
+        && !await statesFinalRefusal(response)) {
         const key = account ?? await this.options.tokens.defaultAccount()
         if (key !== undefined && await this.options.recoverQuota(key, watchdog.signal)) {
           await response.body?.cancel().catch(() => undefined)
           session = await this.options.tokens.session(key)
-          response = await this.request(options, session, watchdog.signal)
+          scope = reasoningReplayScope(session.accountId, options)
+          response = await this.request(options, session, watchdog.signal, scope)
         }
       }
       if (!response.ok) {
@@ -1190,7 +1215,11 @@ export class CodexAdapter extends LlmAdapter {
       if (response.body === null) {
         throw new LlmError('codex API returned no response body', EMPTY_RESPONSE_CODE)
       }
-      yield* streamResponses(response.body, () => { watchdog.pulse() })
+      const capture = new ReasoningCapture((callIds, items) => { this.replay.capture(scope, callIds, items) })
+      yield* streamResponses(response.body, () => { watchdog.pulse() }, (event) => {
+        capture.push(event)
+        return event
+      })
     } catch (error: unknown) {
       throw mapFetchFailure('codex API', error, watchdog, options.signal)
     } finally {
@@ -1198,11 +1227,20 @@ export class CodexAdapter extends LlmAdapter {
     }
   }
 
-  private async request(options: GenerateOptions, session: CodexSession, signal: AbortSignal): Promise<Response> {
+  private async request(
+    options: GenerateOptions,
+    session: CodexSession,
+    signal: AbortSignal,
+    replayScopeKey: string,
+  ): Promise<Response> {
     const messages = await resolveImages(projectCodexMessages(options.messages), this.options.resolveAttachments?.(), signal)
     const fast = this.options.speedFor !== undefined
       && await this.options.speedFor(options.sessionId, options.model)
-    const body = codexRequestBody(options, toResponsesInput(messages, options.system), fast)
+    const body = codexRequestBody(options, toResponsesInput(
+      messages,
+      options.system,
+      callId => this.replay.replayFor(replayScopeKey, callId),
+    ), fast)
     return (this.options.fetchFn ?? proxiedFetch)(CODEX_API_URL, {
       method: 'POST',
       headers: {
