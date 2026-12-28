@@ -81,6 +81,24 @@ export function isModelScopedQuotaProvider(provider: ProviderId): boolean {
  * every other code (auth, plan availability, transport) says something about
  * the account or the login that a usage lookup cannot contradict.
  */
+/** Whether a health record reason names an authentication / credential cooldown. */
+export function isAuthCooldownReason(reason: string): boolean {
+  return reason === 'AUTH' || reason === 'INVALID_CREDENTIAL' || reason === 'MISSING_CREDENTIAL' || reason === 'ACCOUNT_SUSPENDED'
+}
+
+/** Whether a failure code represents an explicit provider refusal (never retried blindly). */
+export function isRefusalCode(code: string): boolean {
+  return code === 'ENFORCEMENT' || code === 'MODEL_DENIED' || code === 'PERMISSION_DENIED' || code === 'ACCOUNT_SUSPENDED'
+}
+
+/** Pick the representative exhaustion error code from the distinct failure codes observed. */
+export function exhaustionCode(codes: ReadonlySet<string>): string {
+  if (codes.size === 1) return [...codes][0]!
+  if (codes.has('QUOTA_EXCEEDED')) return 'QUOTA_EXCEEDED'
+  if (codes.has('RATE_LIMIT')) return 'RATE_LIMIT'
+  if (codes.has('AUTH')) return 'AUTH'
+  return 'QUOTA_EXCEEDED'
+}
 export function isQuotaCooldownReason(reason: string): boolean {
   return reason === QUOTA_EXCEEDED_CODE || reason === 'RATE_LIMIT'
 }
@@ -357,6 +375,16 @@ export class PoolHealthRegistry {
    * pool's retry hint. Feeds the pool-exhausted error's
    * `providerRetryAfterMs`.
    */
+  /** Live account-level cooling record, if any (used by PoolGate & usage views). */
+  accountCooling(provider: ProviderId, account: string, now = Date.now()): CoolingRecord | undefined {
+    if (!this.enabled) return undefined
+    const key = accountKey(provider, account)
+    const record = this.records.get(key)
+    if (record === undefined) return undefined
+    if (record.unavailableUntil <= now) { this.records.delete(key); return undefined }
+    return { key, ...record }
+  }
+
   earliestRecovery(keys: ReadonlySet<string>, now = Date.now()): number | undefined {
     const record = this.earliestRecoveryRecord(keys, now)
     return record === undefined ? undefined : recoveryHintUntil(record)

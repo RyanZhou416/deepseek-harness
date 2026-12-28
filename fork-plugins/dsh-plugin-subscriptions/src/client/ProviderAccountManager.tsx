@@ -65,6 +65,7 @@ export function ProviderAccountManager({ provider, name, accountsVersion, rpc, t
   const [outputReserve, setOutputReserve] = useState('')
   const [contextDirty, setContextDirty] = useState(false)
   const [reserveDirty, setReserveDirty] = useState(false)
+  const [autoResetCredits, setAutoResetCredits] = useState<boolean>()
   const [budgetSubmitted, setBudgetSubmitted] = useState(false)
   const alive = useRef(true)
   const saveLock = useRef(false)
@@ -158,7 +159,8 @@ export function ProviderAccountManager({ provider, name, accountsVersion, rpc, t
       const latest = await callSubscriptionsAuth<Catalog>(rpc, 'providerSettings', { provider })
       if (!alive.current) return
       const base = models.settings === undefined ? latest.settings : mergeLatestAccounts(models.settings, latest.settings)
-      const { displayName: _staleName, promptCacheTtl: _staleTtl, contextWindow: _staleContext, defaultMaxTokens: _staleReserve, ...rest } = mergeAccountChanges(base, changes)
+      const { displayName: _staleName, promptCacheTtl: _staleTtl, contextWindow: _staleContext, defaultMaxTokens: _staleReserve, autoResetCredits: _staleAutoReset, ...rest } = mergeAccountChanges(base, changes)
+      const savedAutoReset = autoResetCredits !== undefined ? autoResetCredits : latest.settings.autoResetCredits
       const savedName = nameDirty ? displayName.trim() : latest.settings.displayName
       const savedTtl = cacheTtlDirty ? cacheTtl : latest.settings.promptCacheTtl
       const savedContext = contextDirty ? parseBudget(contextWindow) : latest.settings.contextWindow
@@ -169,6 +171,7 @@ export function ProviderAccountManager({ provider, name, accountsVersion, rpc, t
         ...(savedTtl ? { promptCacheTtl: savedTtl } : {}),
         ...(savedContext === undefined ? {} : { contextWindow: savedContext }),
         ...(savedReserve === undefined ? {} : { defaultMaxTokens: savedReserve }),
+        ...(savedAutoReset === undefined ? {} : { autoResetCredits: savedAutoReset }),
       }
       await callSubscriptionsAuth(rpc, 'setProviderSettings', { provider, settings })
       notifyDisplayNameChange(provider, settings.displayName)
@@ -253,6 +256,11 @@ export function ProviderAccountManager({ provider, name, accountsVersion, rpc, t
             </label>
             <label><input type="checkbox" checked={preferences.poolEnabled !== false}
               onChange={event => edit(account.key, { ...preferences, poolEnabled: event.target.checked })} /> {t('accountsPoolEnabled')}</label>
+            {provider === 'claude' && <>
+              <label><input type="checkbox" checked={preferences.ignoreUsageFloor === true}
+                onChange={event => edit(account.key, { ...preferences, ignoreUsageFloor: event.target.checked })} /> {t('accountsIgnoreUsageFloor')}</label>
+              <p className="dsh-subscription-hint">{t('accountsIgnoreUsageFloorHint')}</p>
+            </>}
             <label><input type="checkbox" checked={preferences.independentEntry === true}
               onChange={event => edit(account.key, { ...preferences, independentEntry: event.target.checked })} /> {t('accountsIndependent')}</label>
             <p className="dsh-subscription-hint">{t('accountsIndependentHint')}</p>
@@ -286,6 +294,14 @@ export function ProviderAccountManager({ provider, name, accountsVersion, rpc, t
           </fieldset>
           </div>
         })}
+        {provider === 'codex' && <section style={{ ...stack, gap: 6, border, borderRadius: 'var(--dsw-radius-lg, 12px)', padding: 14 }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 500 }}>
+            <input type="checkbox" checked={autoResetCredits ?? catalog.settings.autoResetCredits ?? false}
+              onChange={event => setAutoResetCredits(event.target.checked)} />
+            {t('accountsAutoResetCredits')}
+          </label>
+          <p className="dsh-subscription-hint">{t('accountsAutoResetCreditsHint')}</p>
+        </section>}
         {provider === 'codex' && <section style={{ ...stack, gap: 10, paddingBottom: 8 }}>
           <h3 style={{ margin: 0 }}>{t('codexModelDefaults')}</h3>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 240px), 1fr))', gap: 12, alignItems: 'start' }}>
@@ -320,7 +336,7 @@ export function ProviderAccountManager({ provider, name, accountsVersion, rpc, t
         {saveError && <p role="alert">{saveError}</p>}
         <div style={{ ...actions, justifyContent: 'flex-end' }}>
           <button type="button" disabled={saving} onClick={onClose}>{t('cancel')}</button>
-          <button type="button" className="dsh-subscription-primary" disabled={loading || saving || (!Object.keys(changes).length && !modelsDirty && !nameDirty && !cacheTtlDirty && !contextDirty && !reserveDirty)}
+          <button type="button" className="dsh-subscription-primary" disabled={loading || saving || (!Object.keys(changes).length && !modelsDirty && !nameDirty && !cacheTtlDirty && !contextDirty && !reserveDirty && autoResetCredits === undefined)}
             onClick={() => { void save() }}>{saving ? t('modelDefaultsSaving') : t('modelsSave')}</button>
         </div>
       </footer>

@@ -59,10 +59,24 @@ export interface PoolAdapterOptions {
   /** User-configured extra picker entries (heterogeneous fallbacks), by pool id. */
   tiers: Record<string, PoolMemberRef[]>
   onWarn: (message: string) => void
+  /** Optional quota recovery for a depleted account (e.g. CodexAutoReset) before failing over or exhausting. */
+  recoverQuota?: (member: ConcretePoolMember, signal?: AbortSignal) => Promise<boolean>
+  /** Whether an account's owner waived Claude's reserve usage floors (50% session, 89% weekly). */
+  floorExempt?: (provider: ProviderId, account: string) => boolean
   /** Usage tracking: told about every member attempt that reported usage, failed ones included. */
   onRequestEnd?: RequestEndObserver
 }
 
+const CLAUDE_SESSION_FLOOR_PERCENT = 50
+const CLAUDE_WEEKLY_FLOOR_PERCENT = 89
+
+function pastClaudeFloor(quota: MemberQuota | undefined): boolean {
+  const windows = quota?.windows
+  if (windows === undefined || windows.length === 0) return false
+  return windows.some(w =>
+    (w.kind === 'session' && w.usedPercent >= CLAUDE_SESSION_FLOOR_PERCENT)
+    || (w.kind === 'weekly' && w.usedPercent >= CLAUDE_WEEKLY_FLOOR_PERCENT))
+}
 /** Bound on sticky-session memory; oldest entries evict past it. */
 const STICKY_SESSION_LIMIT = 1000
 
@@ -270,7 +284,18 @@ export class PoolAdapter extends LlmAdapter {
   }
 
   private async *streamMembers(options: GenerateOptions, members: ConcretePoolMember[]): AsyncIterable<StreamChunk> {
-    const candidates = await withAbortSignal(() => this.select(options.model, members, options.sessionId), options.signal)
+    let candidates = await withAbortSignal(() => this.select(options.model, members, options.sessionId), options.signal)
+    if (candidates.length === 0 && this.options.recoverQuota !== undefined) {
+      for (const member of members) {
+        if (member.provider !== 'codex') continue
+        if (await this.options.recoverQuota(member, options.signal)) {
+          this.options.health.clear(member.provider, member.account)
+          this.options.usage.expire(member.provider, member.account)
+          candidates = await withAbortSignal(() => this.select(options.model, members, options.sessionId), options.signal)
+          if (candidates.length > 0) break
+        }
+      }
+    }
     if (candidates.length === 0) throw this.exhausted(options.model, members)
     let lastFailure: MemberFailure | undefined
     let tried = 0
@@ -453,8 +478,14 @@ export class PoolAdapter extends LlmAdapter {
         ? ordered
         : [stickyMember, ...ordered.filter(member => member !== stickyMember)]
     }
-    const scored = included.filter(member => quotas.get(member)?.available === true)
-    const nearFull = included.filter(member => quotas.get(member)?.available === false)
+    const clearMember = (member: ConcretePoolMember): boolean => {
+      const q = quotas.get(member)
+      if (q?.available !== true) return false
+      if (member.provider === 'claude' && this.options.floorExempt?.(member.provider, member.account) !== true && pastClaudeFloor(q)) return false
+      return true
+    }
+    const scored = included.filter(clearMember)
+    const nearFull = included.filter(member => !clearMember(member))
     const byUrgency = (a: ConcretePoolMember, b: ConcretePoolMember): number =>
       (quotas.get(b)?.urgency ?? 0) - (quotas.get(a)?.urgency ?? 0)
     scored.sort(byUrgency)

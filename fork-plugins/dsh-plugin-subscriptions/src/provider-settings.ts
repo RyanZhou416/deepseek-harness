@@ -14,6 +14,7 @@ export const PROVIDER_TOOLS = {
   kimi: [],
   glm: [],
   qwen: [],
+  cursor: [],
 } as const
 export type SubscriptionTool = 'image_generate' | 'video_generate' | 'x_search' | 'web_search'
 /** Mirrors `PromptCacheTtl` in translate/anthropic.ts; kept here so the client bundle needs no translate import. */
@@ -26,10 +27,14 @@ export interface AccountPreferences {
   poolEnabled?: boolean
   /** Absent means no separate picker entries. */
   independentEntry?: boolean
+  /** Claude only: waives the route's usage floors (50% session, 89% weekly) while keeping the 100% full band. */
+  ignoreUsageFloor?: boolean
   /** Absent allows every model; [] allows none. */
   poolModels?: string[]
 }
 export interface ProviderPreferences {
+  /** ChatGPT only; absent disables automatic spending of the globally earliest-expiring credit. */
+  autoResetCredits?: boolean
   /** Presentation only; never used as a provider or model routing key. */
   displayName?: string
   modelDisplayNames?: Record<string, string>
@@ -63,6 +68,12 @@ export function validatePreferences(provider: ProviderId, input: unknown): Provi
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('settings must be an object')
   const raw = input as Record<string, unknown>
   const result: ProviderPreferences = {}
+  if (raw.autoResetCredits !== undefined) {
+    if (provider !== 'codex' || typeof raw.autoResetCredits !== 'boolean') {
+      throw new Error('autoResetCredits must be a boolean and is supported only for ChatGPT')
+    }
+    result.autoResetCredits = raw.autoResetCredits
+  }
   const nameOf = (value: unknown): string => {
     if (typeof value !== 'string' || value.trim().length > 80 || /[\u0000-\u001f\u007f]/.test(value)) {
       throw new Error('display name must be a single line of at most 80 characters')
@@ -102,6 +113,12 @@ export function validatePreferences(provider: ProviderId, input: unknown): Provi
           parsed[field] = account[field]
         }
       }
+      if (account.ignoreUsageFloor !== undefined) {
+        if (provider !== 'claude' || typeof account.ignoreUsageFloor !== 'boolean') {
+          throw new Error('ignoreUsageFloor must be a boolean and is supported only for Claude')
+        }
+        parsed.ignoreUsageFloor = account.ignoreUsageFloor
+      }
       if (account.poolModels !== undefined) {
         if (!Array.isArray(account.poolModels) || account.poolModels.some(id => typeof id !== 'string' || !id.trim())) throw new Error('poolModels must be an array of model ids')
         parsed.poolModels = [...new Set(account.poolModels as string[])]
@@ -125,7 +142,7 @@ export function validatePreferences(provider: ProviderId, input: unknown): Provi
     result[field] = value
   }
   if (raw.contextWindows !== undefined) {
-    if (provider !== 'codex' && provider !== 'grok') throw new Error('context window overrides are currently supported only for Codex and Grok')
+    if (provider !== 'codex' && provider !== 'grok' && provider !== 'cursor') throw new Error('context window overrides are currently supported only for Codex, Grok and Cursor')
     if (!raw.contextWindows || typeof raw.contextWindows !== 'object' || Array.isArray(raw.contextWindows)) {
       throw new Error('contextWindows must be a model-to-token map')
     }
@@ -298,4 +315,9 @@ export class ProviderSettingsStore {
     this.writes = run.catch(() => undefined)
     return run
   }
+}
+
+/** Whether the owner waived Claude's reserve usage floors for one account. */
+export function waivesUsageFloor(store: ProviderSettingsStore, provider: ProviderId, account: string): boolean {
+  return provider === 'claude' && store.get(provider).accounts?.[account]?.ignoreUsageFloor === true
 }

@@ -5,8 +5,8 @@ This subtree carries the private `dsh-plugin-subscriptions` build shipped with t
 ## Upstream and build identity
 
 - Upstream repository: `https://github.com/V1ki/dsh-plugin-subscriptions.git`
-- Upstream tag: `v0.9.4`
-- Fork source candidate: `0.9.4-dsh030rc1.1` — the real Web profile links the staged build at `.build/fork-plugins/subscriptions`, not this checkout, so the running Host keeps executing its previous build until the Host is stopped, `build.cmd` is run, and the Host is restarted. The historical install state is recorded in [docs/claude-implementation-status.md](docs/claude-implementation-status.md).
+- Upstream base: `main` @ `6032ca28` (35 commits past `v0.11.1`)
+- Fork source candidate: `0.11.1-dsh030rc1.1` — the real Web profile links the staged build at `.build/fork-plugins/subscriptions`, not this checkout, so the running Host keeps executing its previous build until the Host is stopped, `build.cmd` is run, and the Host is restarted. The historical install state is recorded in [docs/claude-implementation-status.md](docs/claude-implementation-status.md).
 - Subtree path: `fork-plugins/dsh-plugin-subscriptions`
 - Distribution artifact: none — the profile installs the staged build through a `link:` dependency; the previous-generation tarballs live under `fork-plugins/releases/archive/` and must not be installed.
 
@@ -707,3 +707,23 @@ Import an exact reviewed tag through the subtree, reapply the current cohort and
 ## Rollback
 
 Rollback changes only the pinned package and profile configuration after DSH stops. Preserve the plugin credential store and do not rewrite Session, attachment, or provider-account data. Older code reading JSON is not a reason to roll back: the new `llm/request-record` reader and every log written with it are kept, and a rotated token is never replaced by a restored auth snapshot. When no compatible rollback source is available, the permitted exit is disabling the Claude route or the plugin after the privately rehearsed safe exit, which has passed against the real packed candidate and keeps the new logs and the rotated credentials instead of restoring a credential snapshot. Rollback does not restore an old tarball: stop the Host, check out the previous commit that produced the last good source, run `build.cmd` (or `scripts/fork-plugins-build.ts`) to stage and link that source, and restart. Archived tarballs stay in `fork-plugins/releases/` as history; never repack or delete a released tarball to make room.
+
+## Upstream rebase record (2026-12-28 — `6032ca28` on DSH 0.3.0-rc.1)
+
+Rebuilt on upstream `main` (`6032ca28`) locked back to the `DSH 0.3.0-rc.1` / `Cordis 4.2.0` cohort while preserving all fork-specific capabilities:
+
+- **Upstream capabilities adopted**:
+  - New providers: `google-ai-ultra` (replaces legacy `antigravity`), `kimi`, `glm`, `qwen`.
+  - Complete usage tracking and dashboard (`src/usage/*`, `UsageDashboard`, `UsageCharts`, `UsageHeatmap`, `ActiveWindowsPanel`, `SubagentSubscriptionUsageBadge`).
+  - System proxy auto-detection (`src/system-proxy.ts`, `off`/`manual`/`auto` modes) merged with fork `host-egress.ts` host-published Claude route and `proxyAppliesTo`.
+  - Updated Web UI (tabbed settings, compact quota bar, lightning Speed toggle, `/fast`, manual reset-credit flow `prepareReset`/`consumeReset`).
+  - Upstream fixes folded into fork modules: Anthropic tool-call ID normalization (#242), whitespace-only system block filtering (#270), image stripping on `is_error` tool results (#271), `requestIdHeader` / `ProviderRequestId` propagation on HTTP errors, OpenAI `{ error: { code, message } }` OAuth error parsing (`refresh_token_reused`), Copilot 413 image offload retry, and `UsageWindow.durationMs` on Claude windows.
+- **Fork capabilities preserved**:
+  - **Codex automatic reset credits & manual reset drawer**: `CodexAutoReset` (`src/providers/codex-auto-reset.ts`), wired into both `CodexAdapter` (429 recovery) and `PoolAdapter` (`recoverQuota`), notifying `WindowStore.redeem('codex', account, at, ['5h', 'weekly'])` on confirmed redemption; `listResetCredits` / `consumeResetCredit` RPC endpoints; `autoResetCredits` toggle in `ProviderAccountManager.tsx` alongside upstream's manual reset UI.
+  - **Full Claude anti-detection, recording, and policy stack**: `src/claude-core/`, `src/claude-engine/`, `src/claude-account-client/`, Bun transport bridge (`src/transport/`), `@tormentalabs/claude-code-wire-compat`, `ClaudeContinuationState`, `ClaudeMaintenanceController`, `ClaudePolicyLimitsOwner`, `ClaudeOrgPinChecker`, `ClaudeProtocolBlockStore`, `ClaudeRequestRecordPort` (`ctx.inject(['llmRequestRecord'])`), `ClaudeSessionRecovery` (`/claude-recover` slash command), credential ownership (`setCredentialOwnership`, `read-only-import` / `legacy-writeback` / `independent-oauth`), `tools.guard` policy enforcement, and Claude `ignoreUsageFloor` (50% session / 89% weekly waiver) in `ProviderAccountManager.tsx` and `PoolAdapter`.
+  - **Cursor provider**: `CursorAdapter`, browser login flow (`beginCursorLogin`), usage fetching, and Settings UI card.
+  - **Credential durability & safety**: `store-lock.ts` cross-process locking, refresh rotation journal (`recoverPendingRefreshRotations`), CAS revisions, parking permanent refresh failures instead of deleting credentials, preserving unreadable store entries, `maxDelayMs` vs `providerWaitMaxMs` split, and reset-less 429 → `ENFORCEMENT` classification.
+- **Verification**:
+  - `pnpm build` (`ensure-wire-compat` + `tsc` + `tsdown`): pass.
+  - `pnpm test` (plugin suite): 1238/1238 passed (`codex-auto-reset.spec.ts` 25/25, `cursor.spec.ts` 10/10, `pool.spec.ts` 108/108, `claude-core-*` / `claude-engine-*` / `claude-session-recovery` / `claude-upstream-regressions` all green).
+  - `pnpm exec vitest run scripts/fork-plugins-build.spec.ts`: 39/39 passed.

@@ -20,6 +20,7 @@ import { dirname } from 'node:path'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { parseJsonText } from './json-text.js'
 import { detectSystemProxy, mergeBypass, type SystemProxyAuth, type SystemProxyInfo } from './system-proxy.js'
+import { hostClaudeRoute, hostProxyForScheme, isClaudeEgressDestination, describeHostClaudeRoute } from './transport/host-egress.js'
 
 /**
  * undici's own fetch, typed to the DOM fetch signature: its bundled types are
@@ -648,23 +649,42 @@ export async function proxySetConfig(input: ProxyInput): Promise<ProxyConfigView
  * is issued with — a mismatched dispatcher can be silently ignored by the
  * host's global fetch.
  */
+function requestUrl(input: RequestInfo | URL): URL | undefined {
+  try {
+    return typeof input === 'string' ? new URL(input) : input instanceof URL ? input : new URL(input.url)
+  } catch {
+    return undefined
+  }
+}
+
 export async function proxiedFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
   await ensureReady()
   await refreshAutoRoute()
+  const destination = requestUrl(input)
+  if (hostClaudeRoute() !== undefined
+    && destination !== undefined
+    && isClaudeEgressDestination(destination.hostname)) {
+    return fetch(input, init)
+  }
   let dispatcher: ProxyAgent | undefined
   if (current.enabled && agent !== undefined) {
-    let hostname = ''
-    try {
-      const url = typeof input === 'string' ? new URL(input) : input instanceof URL ? input : new URL(input.url)
-      hostname = url.hostname
-    } catch {
-      hostname = ''
-    }
+    const hostname = destination?.hostname ?? ''
     if (!matchesBypass(hostname, route.bypass)) dispatcher = agent
   }
   if (dispatcher === undefined) return fetch(input, init)
   const proxied = { ...init, dispatcher } as RequestInit
   return dispatchFetch(input, proxied)
+}
+
+/**
+ * Reports whether the configured plugin proxy applies to a host.
+ * Used by transports outside this module (e.g. Bun Claude transport).
+ */
+export async function proxyAppliesTo(hostname: string): Promise<boolean> {
+  await ensureReady()
+  await refreshAutoRoute()
+  if (!current.enabled || agent === undefined) return false
+  return !matchesBypass(hostname, route.bypass)
 }
 
 /**
@@ -705,6 +725,26 @@ export async function proxyTestConnection(target = DEFAULT_PROXY_TEST_URL, draft
   } else {
     viaProxy = current.enabled && agent !== undefined && !matchesBypass(parsed.hostname, route.bypass)
     probeAgent = viaProxy ? agent : undefined
+  }
+  if (probeAgent !== undefined) {
+    const hostRoute = hostClaudeRoute()
+    if (hostRoute !== undefined && isClaudeEgressDestination(parsed.hostname)) {
+      if (closeProbe) await probeAgent.close().catch(() => undefined)
+      return {
+        ok: false,
+        viaProxy: false,
+        error: `the host requires Claude traffic to use ${describeHostClaudeRoute(hostRoute)}, and this probe cannot carry that route`,
+      }
+    }
+    if (hostProxyForScheme(parsed) !== undefined) {
+      const variable = parsed.protocol === 'https:' ? 'HTTPS_PROXY' : 'HTTP_PROXY'
+      if (closeProbe) await probeAgent.close().catch(() => undefined)
+      return {
+        ok: false,
+        viaProxy: false,
+        error: `the host published ${variable} for ${parsed.protocol} destinations, and this probe cannot carry that route`,
+      }
+    }
   }
   const started = Date.now()
   try {

@@ -53,7 +53,7 @@ const POLL_INTERVAL_MS = 2000
 const MODEL_FILTER_THRESHOLD = 8
 
 /** Subscription provider ids, fixed by the node half's OAuth adapters. */
-export type SubscriptionProvider = 'codex' | 'claude' | 'grok' | 'copilot' | 'google-ai-ultra' | 'kimi' | 'glm' | 'qwen'
+export type SubscriptionProvider = 'codex' | 'claude' | 'grok' | 'copilot' | 'google-ai-ultra' | 'kimi' | 'glm' | 'qwen' | 'cursor'
 export type UsageProvider = Exclude<SubscriptionProvider, 'copilot'>
 
 /** One logged-in account as answered by the `status` endpoint. */
@@ -215,6 +215,7 @@ const PROVIDERS: readonly { id: SubscriptionProvider; name: string }[] = [
   { id: 'kimi', name: 'Kimi Code' },
   { id: 'glm', name: 'GLM Coding Plan' },
   { id: 'qwen', name: 'Qwen 千问AI平台' },
+  { id: 'cursor', name: 'Cursor' },
 ]
 
 /**
@@ -719,7 +720,7 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
   const activeProvider = selectedProvider ?? sortedProviders[0].id
   const [errors, setErrors] = useState<Partial<Record<SubscriptionProvider, string>>>({})
   const [manualDrafts, setManualDrafts] = useState<Record<SubscriptionProvider, string>>({
-    codex: '', claude: '', grok: '', copilot: '', 'google-ai-ultra': '', kimi: '', glm: '', qwen: '',
+    codex: '', claude: '', grok: '', copilot: '', 'google-ai-ultra': '', kimi: '', glm: '', qwen: '', cursor: '',
   })
   /** Qwen 千问AI平台 inference key draft; saved through the saveKey endpoint. */
   const [qwenKeyDraft, setQwenKeyDraft] = useState('')

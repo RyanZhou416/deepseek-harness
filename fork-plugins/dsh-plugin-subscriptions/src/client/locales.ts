@@ -3,6 +3,13 @@
 /** English strings (the key-set source of truth for this pair). */
 export const en = {
   accountsManage: 'Manage',
+  accountsAutoResetCredits: 'Automatically use reset credits when quota is exhausted',
+  accountsAutoResetCreditsHint: 'Off by default. Spends this account’s earliest-expiring credit only if no available credit on any connected ChatGPT account expires sooner, even if other accounts still have quota. Equal expiry times qualify. If expiry checks fail, keeps the credit. Save changes to apply.',
+  accountsIgnoreUsageFloor: 'Ignore the Claude usage floor (50% session / 89% weekly)',
+  accountsIgnoreUsageFloorHint: 'The account stays eligible past those windows, up to a window that is actually full. A turn already in flight can still fail once a window is exhausted.',
+  commandRecover: 'Recover this Claude session',
+  commandRecoverDetail: 'One request asks Claude to drop thinking blocks bound to the previous tool set; later requests omit them. The model, tools, and conversation history stay as they are.',
+  commandRecoverUnavailable: 'The current model is not a Claude subscription model; /claude-recover only applies to the claude provider',
   accountsTitle: 'Manage {provider}',
   subscriptionDisplayName: 'Subscription display name',
   subscriptionDisplayNameHint: 'Used in the quota bar and subscription headings. Leave blank for the default.',
@@ -454,6 +461,13 @@ export const en = {
 /** zh strings, one per {@link en} key. */
 export const zh = {
   accountsManage: '管理',
+  accountsAutoResetCredits: '额度耗尽时自动使用重置卡',
+  accountsAutoResetCreditsHint: '默认关闭。仅当当前账号的卡在所有已登录 ChatGPT 账号中最早到期时使用，即使其他账号还有额度；并列最早也可使用。无法确认到期顺序时保留卡，保存更改后生效。',
+  accountsIgnoreUsageFloor: '忽略 Claude 用量闸门（会话窗 50% / 周窗 89%）',
+  accountsIgnoreUsageFloorHint: '开启后该账号在窗口中段仍可被选号，直到窗口真正用满；窗口耗尽时，已开始的轮次仍可能失败。',
+  commandRecover: '恢复本 Claude 会话',
+  commandRecoverDetail: '用一次请求让 Claude 丢弃绑定到旧工具集的 thinking 块；之后的请求自动省略它们。模型、工具和对话历史都不变。',
+  commandRecoverUnavailable: '当前模型不是 Claude 订阅模型；/claude-recover 仅适用于 claude provider',
   accountsTitle: '管理 {provider}',
   subscriptionDisplayName: '订阅显示名',
   subscriptionDisplayNameHint: '用于底部额度栏与订阅标题，留空使用默认名称。',

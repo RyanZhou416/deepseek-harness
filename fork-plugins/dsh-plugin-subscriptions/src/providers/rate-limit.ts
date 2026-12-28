@@ -363,20 +363,40 @@ export function resolveRateLimitWait(config: RateLimitConfig | undefined, path: 
  * @param path - diagnostic path naming the provider route.
  * @returns the policy to report from `providerRetryPolicy`.
  */
+/**
+ * Failure codes every subscription route retries: the harness's transient
+ * defaults plus `MALFORMED_RESPONSE` and `CONFLICT`.
+ *
+ * `ENFORCEMENT`, `MODEL_DENIED`, and Claude terminal codes are deliberately
+ * absent so refusals are never automatically retried.
+ */
+const SUBSCRIPTION_RETRYABLE_CODES: readonly string[] = Object.freeze([
+  'EMPTY_RESPONSE',
+  'RATE_LIMIT',
+  'SERVER',
+  'TIMEOUT',
+  'TRANSPORT',
+  'CONFLICT',
+  'MALFORMED_RESPONSE',
+])
+
 export function subscriptionRetryPolicy(
   defaults: RetryDefaults,
   rateLimit: RateLimitWait,
   path: string,
 ): ResolvedRetryPolicy {
-  const maxDelayMs = rateLimit.wait
-    ? Math.max(defaults.maxDelayMs, rateLimit.maxWaitMs)
-    : defaults.maxDelayMs
+  // Keep exponential backoff bounded by defaults.maxDelayMs while allowing
+  // provider-disclosed resets up to rateLimit.maxWaitMs.
+  const maxDelayMs = defaults.maxDelayMs
+  const providerWaitMaxMs = rateLimit.wait ? rateLimit.maxWaitMs : defaults.maxDelayMs
   return resolveRetryPolicy({
     mode: 'normal',
     maxRetries: defaults.maxRetries,
+    retryableCodes: [...SUBSCRIPTION_RETRYABLE_CODES],
     backoff: {
       initialDelayMs: defaults.initialDelayMs,
       maxDelayMs,
+      providerWaitMaxMs,
       jitterRatio: defaults.jitterRatio,
     },
   }, path)

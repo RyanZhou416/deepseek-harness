@@ -10,11 +10,11 @@ import { WINDOW_LENGTH_MS } from './window-length.js'
 export { WINDOW_LENGTH_MS } from './window-length.js'
 
 /** Subscription routes with usage statistics. */
-export type TrackedProvider = Exclude<ProviderId, 'copilot' | 'google-ai-ultra'>
+export type TrackedProvider = Exclude<ProviderId, 'copilot' | 'google-ai-ultra' | 'cursor'>
 
 /** Providers whose usage is tracked; the one list every provider check uses. */
 export const USAGE_TRACKED_PROVIDERS: readonly TrackedProvider[] = PROVIDER_IDS.filter(
-  (provider): provider is TrackedProvider => provider !== 'copilot' && provider !== 'google-ai-ultra',
+  (provider): provider is TrackedProvider => provider !== 'copilot' && provider !== 'google-ai-ultra' && provider !== 'cursor',
 )
 
 /** Window kinds the view can show; `unclassified` stays hidden until its observed length classifies it. */

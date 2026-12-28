@@ -50,6 +50,8 @@ import type {
   ModelEntry,
   CreditBalance,
   ProviderUsage,
+  BankedResetCredit,
+  ResetCreditList,
   UsageWindow,
 } from './common.js'
 import { proxiedFetch } from '../http.js'
@@ -337,6 +339,52 @@ export async function fetchCodexResetCredits(
   })
 }
 
+
+function resetCreditStatus(value: unknown): BankedResetCredit['status'] {
+  if (value === 'available' || value === 'redeemed' || value === 'expired') return value
+  return 'other'
+}
+
+/** Read the detailed banked reset-credit list for CodexAutoReset and the ResetCredits drawer. */
+export async function fetchCodexResetCreditList(
+  session: CodexSession,
+  fetchFn: FetchFn = proxiedFetch,
+  signal?: AbortSignal,
+): Promise<ResetCreditList> {
+  const response = await fetchFn(CODEX_RESET_CREDITS_URL, {
+    headers: {
+      authorization: `Bearer ${session.accessToken}`,
+      'chatgpt-account-id': session.accountId,
+      originator: 'Codex Desktop',
+      'openai-beta': 'codex-1',
+      accept: 'application/json',
+      ...attributionHeaders(),
+    },
+    ...signal === undefined ? {} : { signal },
+  })
+  if (!response.ok) throw await oauthEndpointError(response, 'codex reset credits')
+  const payload = await response.json() as { credits?: unknown; available_count?: unknown }
+  if (!Array.isArray(payload?.credits)) throw new Error('codex reset credits: unexpected response (missing credits array)')
+  const credits: BankedResetCredit[] = []
+  for (const raw of payload.credits) {
+    if (typeof raw !== 'object' || raw === null) continue
+    const row = raw as Record<string, unknown>
+    if (typeof row.id !== 'string' || row.id.length === 0) continue
+    credits.push({
+      id: row.id,
+      status: resetCreditStatus(row.status),
+      ...(typeof row.title === 'string' && row.title.length > 0 ? { title: row.title } : {}),
+      ...(typeof row.description === 'string' && row.description.length > 0 ? { description: row.description } : {}),
+      ...(typeof row.granted_at === 'string' && row.granted_at.length > 0 ? { grantedAt: row.granted_at } : {}),
+      ...(typeof row.expires_at === 'string' && row.expires_at.length > 0 ? { expiresAt: row.expires_at } : {}),
+      ...(typeof row.reset_type === 'string' && row.reset_type.length > 0 ? { resetType: row.reset_type } : {}),
+    })
+  }
+  const availableCount = typeof payload.available_count === 'number' && Number.isFinite(payload.available_count)
+    ? payload.available_count
+    : credits.filter(c => c.status === 'available').length
+  return { supported: true, availableCount, credits }
+}
 /** Definite outcome returned by the Codex reset-credit consume endpoint. */
 export type CodexResetConsumeOutcome = 'reset' | 'nothing_to_reset'
 
@@ -640,6 +688,8 @@ export interface CodexAdapterOptions {
   /** Whether to fetch the live catalog when logged in (false when config `models` overrides). */
   discovery: boolean
   /** Warning sink for discovery failures that fall back to the static catalog. */
+  /** Opt-in automatic reset-credit recovery when a Codex account hits HTTP 429. */
+  recoverQuota?: (account: string, signal: AbortSignal) => Promise<boolean>
   onWarn?: (message: string) => void
   /** Fetch implementation for discovery (defaults to global fetch). */
   fetchFn?: FetchFn
@@ -1123,6 +1173,14 @@ export class CodexAdapter extends LlmAdapter {
         session = await this.options.tokens.session(account, true)
         response = await this.request(options, session, watchdog.signal)
       }
+      if (response.status === 429 && this.options.recoverQuota !== undefined) {
+        const key = account ?? await this.options.tokens.defaultAccount()
+        if (key !== undefined && await this.options.recoverQuota(key, watchdog.signal)) {
+          await response.body?.cancel().catch(() => undefined)
+          session = await this.options.tokens.session(key)
+          response = await this.request(options, session, watchdog.signal)
+        }
+      }
       if (!response.ok) {
         throw await httpLlmError(response, 'codex API', {
           rateLimitReset: codexRateLimitReset,
@@ -1145,7 +1203,7 @@ export class CodexAdapter extends LlmAdapter {
     const fast = this.options.speedFor !== undefined
       && await this.options.speedFor(options.sessionId, options.model)
     const body = codexRequestBody(options, toResponsesInput(messages, options.system), fast)
-    return proxiedFetch(CODEX_API_URL, {
+    return (this.options.fetchFn ?? proxiedFetch)(CODEX_API_URL, {
       method: 'POST',
       headers: {
         'authorization': `Bearer ${session.accessToken}`,

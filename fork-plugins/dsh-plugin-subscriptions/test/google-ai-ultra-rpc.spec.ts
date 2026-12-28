@@ -41,7 +41,7 @@ test('legacy auth, provider settings, and tool history are ignored, including ma
   const session = { ...codex, dpopKey, sub: 'subject', account: 'name@example.invalid' }
   assert.equal(accountKeyOf(provider, session), 'name@example.invalid')
   assert.equal(accountKeyOf(provider, { ...codex, dpopKey, sub: 'subject' }), 'subject')
-  await assert.rejects(saveAccountSession(provider, 'bad', { ...session, dpopKey: { ...dpopKey, d: '' } }, auth), /Invalid Google AI Ultra session/)
+  await assert.rejects(saveAccountSession(provider, 'bad', { ...session, dpopKey: { ...dpopKey, d: '' } }, auth), /missing valid DPoP\/sub fields|Invalid Google AI Ultra session/)
   await saveAccountSession(provider, session.account, session, auth)
   await deleteAccountSession(provider, session.account, auth)
   await assert.rejects(saveAccountSession(provider, session.account, { ...session, accessToken: 'refreshed' }, auth, session), /sign-in changed/)
@@ -143,7 +143,7 @@ test('the mounted Google AI Ultra route supports write-only settings, login, loc
   for (let i = 0; i < 100 && !fake.registered(); i++) await wait(5)
   if (!fake.registered()) await runtime
   assert.ok(fake.registered())
-  assert.deepEqual(PROVIDER_IDS, ['codex', 'claude', 'grok', 'copilot', provider, 'kimi', 'glm', 'qwen'])
+  assert.deepEqual(PROVIDER_IDS, ['codex', 'claude', 'grok', 'copilot', provider, 'kimi', 'glm', 'qwen', 'cursor'])
   assert.deepEqual(llm.listProviders(), [{ id: provider, name: 'Google AI Ultra' }])
   const rpc = (endpoint: string, payload = {}) => fake.handler(endpoint, payload, new AbortController().signal)
   const value = async <T = Record<string, unknown>>(endpoint: string, payload = {}) => {

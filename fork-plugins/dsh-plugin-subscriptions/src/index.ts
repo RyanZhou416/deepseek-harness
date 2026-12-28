@@ -22,6 +22,8 @@ import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-agent'
 // Type-only: activates the `ctx.web` Context merge for optional registration.
 import type {} from '@deepseek-ai/dsh-web'
+// Type-only: activates the `ctx.llmRequestRecord` Context merge for the Claude route's injection.
+import type {} from '@deepseek-ai/dsh-llm-request-record'
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { OAuthFlowManager, type OAuthAttempt } from './auth/oauth-flow.js'
 import { DeviceFlowManager, type DeviceAttempt } from './auth/device-flow.js'
@@ -55,7 +57,85 @@ import { ChatSubscriptionAdapter } from './providers/chat-subscription.js'
 import type { ChatSubscriptionReasoning, ChatSubscriptionSession } from './providers/chat-subscription.js'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { readClaudeCodeCredentials, refreshClaudeSynced } from './auth/claude-code-creds.js'
+import {
+  readClaudeCodeCredentialSource,
+  readClaudeCodeCredentials,
+  claudeReadOnlyUse,
+  type ClaudeSourceCredential,
+} from './auth/claude-code-creds.js'
+import {
+  CLAUDE_CREDENTIAL_IS_FIRST_PARTY_OAUTH,
+  planClaudeCredentialConversion,
+  resolveClaudeCredentialMode,
+  type ClaudeCredentialMode,
+} from './auth/claude-credential-ownership.js'
+import { configureClaudeTransport, stopBridge } from './transport/claude-fetch.js'
+import { DEFAULT_MAX_QUEUED_BYTES } from './transport/bridge.js'
+import { pluginLlmError } from './llm-error.js'
+import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
+import { ClaudeRequestRecordPort } from './providers/claude-wire-record.js'
+import { ClaudeMaintenanceController } from './providers/claude-maintenance.js'
+import { ClaudeContinuationState } from './providers/claude-continuation-state.js'
+import { ClaudeSessionRecovery } from './providers/claude-session-recovery.js'
+import { LOCAL_CONTINUATION_STATE_UNAVAILABLE } from './providers/claude-continuation-io.js'
+import type { ClaudeContinuationReadiness } from './providers/claude.js'
+import { ClaudeProtocolBlockStore } from './providers/claude-protocol-state.js'
+import { CLAUDE_PROTOCOL_PROFILE, claudeProtocolFingerprint } from './providers/claude-protocol.js'
+import {
+  CLAUDE_DEFAULT_POLICY_ORIGIN,
+  ClaudeOrgPinChecker,
+  ClaudePolicyLimitsOwner,
+  policyKeyMapping,
+  policyLimitsEligibilityFor,
+  policyLimitsTransport,
+  type ClaudePolicyLimitsScheduler,
+  type PolicyLimitsReadFailure,
+} from './providers/claude-policy-limits.js'
+import { FileClaudePolicyLimitsState } from './providers/claude-policy-limits-state.js'
+import { claudeScopesFor } from './providers/claude-managed-settings.js'
+import { CLIENT_VERSION_UNSUPPORTED_CODE } from './providers/claude-failure.js'
+import { POLICY_KEYS } from './claude-core/policy-registry.js'
+import { resolveClaudeMaintenanceConfig, type ClaudeMaintenanceConfig } from './providers/claude-account-state.js'
+import { FileClaudeMaintenancePersistence } from './providers/claude-maintenance-state.js'
+import {
+  CLAUDE_POLICY_CONSUMERS,
+  CLAUDE_POLICY_USER_AGENT,
+  DEFAULT_CONTINUATION_STATE_DEADLINE_MS,
+  DEFAULT_CONTINUATION_STATE_LOCK_TIMEOUT_MS,
+  REQUIRED_FAILURE_RECOVERY_VERSION,
+  claudePolicyLimitsFailureClassifier,
+  claudeProtocolBlockedError,
+  claudeProtocolFence,
+  claudeRequestPolicyFor,
+  claudeSettingsFailureClassifier,
+  claudeToolOperation,
+  claudeToolPolicyDenial,
+  ownedReleases,
+  policyLimitsOperationDenial,
+  policyLimitsReadError,
+  policyLimitsRefusalError,
+  refreshForClaudeOwnership,
+  resolveContinuationStateDeadlineMs,
+  resolveContinuationStateLockTimeoutMs,
+  sessionAttribution,
+  type ClaudeAuthIdentityPort,
+} from './providers/claude-route-runtime.js'
+export {
+  DEFAULT_CONTINUATION_STATE_DEADLINE_MS,
+  DEFAULT_CONTINUATION_STATE_LOCK_TIMEOUT_MS,
+  claudePolicyLimitsFailureClassifier,
+  claudeRequestPolicyFor,
+  claudeSettingsFailureClassifier,
+  claudeToolOperation,
+  claudeToolPolicyDenial,
+  ownedReleases,
+  policyLimitsOperationDenial,
+  refreshForClaudeOwnership,
+  resolveContinuationStateDeadlineMs,
+  resolveContinuationStateLockTimeoutMs,
+  sessionAttribution,
+  type ClaudeAuthIdentityPort,
+}
 import { ResetRedemption, type ResetConsumeOutcome } from './providers/reset-redemption.js'
 import { BadRequest, registerAuthRpc } from './auth/rpc.js'
 import type {
@@ -79,7 +159,9 @@ import {
 import {
   accountKeyOf,
   deleteAccountSession,
+  getAccountCredential,
   getAccountSession,
+  recoverPendingRefreshRotations,
   listAccounts,
   resolveAccountKey,
   saveAccountSession,
@@ -91,6 +173,7 @@ import type {
   ClaudeSession,
   CodexSession,
   CopilotSession,
+  CursorSession,
   GoogleAiUltraSession,
   GlmSession,
   GrokSession,
@@ -101,18 +184,18 @@ import type {
 } from './auth/store.js'
 import { DISCOVERY_TIMEOUT_MS, validateModels, withTimeout } from './providers/common.js'
 import { startCatalogRefresh } from './providers/catalog-refresh.js'
-import type { ModelEntry, ProviderUsage } from './providers/common.js'
-import { AccountTokenManager } from './providers/accounts.js'
+import type { ModelEntry, ProviderUsage, ResetCreditConsumeResult, ResetCreditList } from './providers/common.js'
+import { AccountTokenManager, durableStoreRefreshOwnership } from './providers/accounts.js'
 import type { AccountAwareAdapter } from './providers/accounts.js'
 import { DEFAULT_RATE_LIMIT_MAX_WAIT_MS, resolveRateLimitWait } from './providers/rate-limit.js'
 import type { RateLimitConfig } from './providers/rate-limit.js'
 import { DEFAULT_PROMPT_CACHE_TTL } from './translate/anthropic.js'
 import type { PromptCacheTtl } from './translate/anthropic.js'
 import type { HostPathMapper } from './translate/resolved.js'
-import { accountCatalogStore, catalogStore } from './providers/catalog-store.js'
-import { ClaudeCliVersionCache } from './providers/claude-cli-version.js'
+import { accountCatalogStore, catalogStore, catalogStoreFactory } from './providers/catalog-store.js'
 import type { CliVersion, NpmCliVersionCache } from './providers/npm-cli-version.js'
 import { CodexClientVersionCache } from './providers/codex-client-version.js'
+import { CodexAutoReset } from './providers/codex-auto-reset.js'
 import { CodexWebSearchProvider } from './providers/codex-search.js'
 import { PoolAdapter } from './providers/pool.js'
 import { AccountPreferencesAdapter, accountAllowsPool, accountModelId, parseAccountModelId } from './providers/account-preferences.js'
@@ -140,6 +223,7 @@ import {
   exchangeCodexCode,
   fetchCodexUsage,
   fetchCodexResetCredits,
+  fetchCodexResetCreditList,
   consumeCodexResetCredit,
   isCodexPermanentRefreshError,
   refreshCodex,
@@ -149,10 +233,21 @@ import {
   claudeFlow,
   CLAUDE_PREEMPT_MS,
   exchangeClaudeCode,
+  claudeProfileReader,
+  claudeSettingsFetch,
   fetchClaudeUsage,
   isClaudePermanentRefreshError,
   refreshClaude,
 } from './providers/claude.js'
+import {
+  CursorAdapter,
+  CURSOR_PREEMPT_MS,
+  beginCursorLogin,
+  isCursorPermanentRefreshError,
+  loadCursorAccountUsage,
+  refreshCursor,
+  type CursorLoginHandle,
+} from './providers/cursor.js'
 import {
   GrokAdapter,
   grokFlow,
@@ -189,7 +284,7 @@ import { createXSearchTool } from './tools/x-search.js'
 import { createImageGenerateTool } from './tools/image-generate.js'
 import { createVideoGenerateTool, videosDirectory } from './tools/video-generate.js'
 import { ensureConnectAttemptTimeout, proxiedFetch, proxyGetConfig, proxySetConfig, proxyTestConnection, restoreConnectAttemptTimeout } from './http.js'
-import { ProviderSettingsStore, PROVIDER_TOOLS, validatePreferences } from './provider-settings.js'
+import { ProviderSettingsStore, PROVIDER_TOOLS, validatePreferences, waivesUsageFloor } from './provider-settings.js'
 import { ModelSpeeds } from './model-speeds.js'
 
 export type { ModelEntry, ProviderUsage, UsageWindow } from './providers/common.js'
@@ -215,6 +310,12 @@ export interface Config {
   providers?: ProviderId[]
   /** Maximum provider idle time while one stream read is outstanding (default five minutes). */
   streamIdleTimeoutMs?: number
+  claudeTransportMaxQueuedBytes?: number
+  claudeIdentityLine?: string
+  syncClaudeCodeCredentials?: boolean
+  continuationStateDeadlineMs?: number
+  continuationStateLockTimeoutMs?: number
+  claudeMaintenance?: Partial<ClaudeMaintenanceConfig>
   /**
    * How long Anthropic keeps the Claude conversation cache after its last use:
    * `'5m'` (default, the API's own default) or `'1h'`. One hour writes cache
@@ -243,6 +344,7 @@ export interface Config {
     kimi?: ModelEntry[]
     glm?: ModelEntry[]
     qwen?: ModelEntry[]
+    cursor?: ModelEntry[]
   }
   /**
    * GLM Coding Plan station. `bigmodel` (mainland, bigmodel.cn) is the
@@ -277,13 +379,13 @@ export interface Config {
   }
 }
 
-const providerIdSchema = z.union(['codex', 'claude', 'grok', 'copilot', 'google-ai-ultra', 'kimi', 'glm', 'qwen'])
+const providerIdSchema = z.union(['codex', 'claude', 'grok', 'copilot', 'google-ai-ultra', 'kimi', 'glm', 'qwen', 'cursor'])
 const modelEntrySchema: z<ModelEntry> = z.object({
   id: z.string().required(),
   name: z.string(),
   contextWindow: z.number().step(1).min(1),
   maxTokens: z.number().step(1).min(1),
-  inputModalities: z.union([z.array(z.union(['text', 'image'])).min(1)]),
+  inputModalities: z.union([z.array(z.union(['text', 'image'])).min(1), z.const(undefined)]),
   wire: z.union(['chat-completions', 'responses']),
 })
 
@@ -295,8 +397,13 @@ const poolMemberSchema: z<PoolMemberRef> = z.object({
 
 export const Config: z<Config> = z.object({
   providers: z.array(providerIdSchema).default([
-    'codex', 'claude', 'grok', 'copilot', 'google-ai-ultra', 'kimi', 'glm', 'qwen',
+    'codex', 'claude', 'grok', 'copilot', 'google-ai-ultra', 'kimi', 'glm', 'qwen', 'cursor',
   ]),
+  claudeTransportMaxQueuedBytes: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(DEFAULT_MAX_QUEUED_BYTES),
+  claudeIdentityLine: z.string(),
+  syncClaudeCodeCredentials: z.boolean().default(false),
+  continuationStateDeadlineMs: z.number().step(1).min(1).default(DEFAULT_CONTINUATION_STATE_DEADLINE_MS),
+  continuationStateLockTimeoutMs: z.number().step(1).min(1).default(DEFAULT_CONTINUATION_STATE_LOCK_TIMEOUT_MS),
   codexClientVersion: z.string(),
   streamIdleTimeoutMs: z.number().min(1).default(DEFAULT_STREAM_IDLE_TIMEOUT_MS),
   claudePromptCacheTtl: z.union(['5m', '1h']).default(DEFAULT_PROMPT_CACHE_TTL),
@@ -314,6 +421,7 @@ export const Config: z<Config> = z.object({
     kimi: z.array(modelEntrySchema),
     glm: z.array(modelEntrySchema),
     qwen: z.array(modelEntrySchema),
+    cursor: z.array(modelEntrySchema),
   }),
   glm: z.object({
     station: z.union(['bigmodel', 'zai']).default('bigmodel'),
@@ -383,6 +491,9 @@ const DEFAULT_MODELS: Record<ProviderId, ModelEntry[]> = {
   // 千问AI平台 has no GET /models; this is the documented fallback catalog.
   // The console catalog (ListModelSeries) replaces it after the quota login,
   // which is how preview models such as qwen4-max-preview appear.
+  cursor: [
+    { id: 'composer-2.5', name: 'Composer 2.5' },
+  ],
   qwen: [
     { id: 'qwen4-max-preview', name: 'Qwen4 Max Preview', contextWindow: 1_000_000, maxTokens: 131_072 },
     { id: 'qwen4-max', name: 'Qwen4 Max', contextWindow: 1_000_000, maxTokens: 131_072 },
@@ -470,6 +581,7 @@ function resolveCatalog(models: Config['models']): Record<ProviderId, ModelEntry
     kimi: resolve('kimi'),
     glm: resolve('glm'),
     qwen: resolve('qwen'),
+    cursor: resolve('cursor'),
   }
 }
 
@@ -490,6 +602,7 @@ function accountOf(provider: ProviderId, session: StoredSession | undefined): st
     case 'kimi': return (session as KimiSession).account
     case 'glm': return (session as GlmSession).account
     case 'qwen': return (session as QwenSession).account
+    case 'cursor': return (session as CursorSession).email
   }
 }
 
@@ -503,6 +616,7 @@ function planOf(provider: ProviderId, session: StoredSession): string | undefine
     case 'kimi': return undefined
     case 'glm': return (session as GlmSession).station
     case 'qwen': return (session as QwenSession).plan
+    case 'cursor': return undefined
   }
 }
 
@@ -531,6 +645,10 @@ async function persistQwenCliToken(account: string, session: QwenSession, cliAcc
  * @internal Exported for tests only; not part of the plugin's public surface.
  */
 export class SubscriptionsAuthController implements AuthController {
+  private cursorLogins = new Map<number, CursorLoginHandle>()
+  private creditCache = new Map<string, { at: number; value?: ResetCreditList; error?: unknown; cooldownMs?: number }>()
+  private creditEpoch = new Map<string, number>()
+  private creditInflight = new Map<string, { epoch: number; promise: Promise<ResetCreditList> }>()
   /** Last login failure per provider, surfaced as `detail` until the next success. */
   private lastError = new Map<ProviderId, string>()
   /**
@@ -623,7 +741,145 @@ export class SubscriptionsAuthController implements AuthController {
     private readonly googleCooldowns?: GoogleAllowanceCooldowns,
     /** Which ZCode station the GLM login and inference use. */
     private readonly glmStation: () => 'bigmodel' | 'zai' = () => 'bigmodel',
+    /** Detailed banked reset credit ops (CodexAutoReset + manual ResetCredits drawer). */
+    private readonly resetCreditOps?: {
+      list: (account: string, signal: AbortSignal) => Promise<ResetCreditList>
+      consume: (account: string, creditId: string, redeemRequestId: string, signal: AbortSignal) => Promise<ResetCreditConsumeResult>
+    },
+    /** Claude continuation identity gate for credential mutations. */
+    private readonly claudeIdentity?: ClaudeAuthIdentityPort,
   ) {}
+
+  listResetCredits(provider: ProviderId, account: string, signal: AbortSignal, force = false): Promise<ResetCreditList> {
+    const ops = this.resetCreditOps
+    if (provider !== 'codex' || ops === undefined) return Promise.resolve({ supported: false })
+    const key = `${provider}/${account}`
+    const cached = this.creditCache.get(key)
+    if (cached !== undefined && Date.now() - cached.at < (cached.cooldownMs ?? 60_000)) {
+      if (cached.value === undefined) return Promise.reject(cached.error)
+      if (!force) return Promise.resolve(cached.value)
+    }
+    const epoch = this.creditEpoch.get(key) ?? 0
+    const pending = this.creditInflight.get(key)
+    if (pending !== undefined && pending.epoch === epoch) return pending.promise
+    const promise = ops.list(account, signal).then(
+      (value) => {
+        if ((this.creditEpoch.get(key) ?? 0) === epoch) {
+          this.creditCache.set(key, { at: Date.now(), value })
+        }
+        return value
+      },
+      (error: unknown) => {
+        if ((this.creditEpoch.get(key) ?? 0) === epoch && !signal.aborted) {
+          this.creditCache.set(key, { at: Date.now(), error, cooldownMs: 15_000 })
+        }
+        throw error
+      },
+    ).finally(() => {
+      if (this.creditInflight.get(key)?.promise === promise) this.creditInflight.delete(key)
+    })
+    this.creditInflight.set(key, { epoch, promise })
+    return promise
+  }
+
+  async consumeResetCredit(
+    provider: ProviderId,
+    account: string,
+    creditId: string,
+    redeemRequestId: string,
+    signal: AbortSignal,
+  ): Promise<ResetCreditConsumeResult> {
+    const ops = this.resetCreditOps
+    if (provider !== 'codex' || ops === undefined) throw new Error('ChatGPT reset credits are unavailable')
+    const result = await ops.consume(account, creditId, redeemRequestId, signal)
+    this.forgetResetCredits(provider, account)
+    this.poolUsage?.invalidate(provider, account)
+    return result
+  }
+
+  forgetResetCredits(provider: ProviderId, account?: string): void {
+    const bump = (key: string): void => {
+      this.creditEpoch.set(key, (this.creditEpoch.get(key) ?? 0) + 1)
+      this.creditCache.delete(key)
+    }
+    if (account !== undefined) {
+      bump(`${provider}/${account}`)
+      return
+    }
+    const prefix = `${provider}/`
+    for (const key of new Set([...this.creditCache.keys(), ...this.creditEpoch.keys(), ...this.creditInflight.keys()])) {
+      if (key.startsWith(prefix)) bump(key)
+    }
+  }
+
+  async setCredentialOwnership(
+    provider: ProviderId,
+    account: string,
+    mode: ClaudeCredentialMode,
+    riskAcknowledged = true,
+  ): Promise<void> {
+    if (provider !== 'claude') {
+      throw new BadRequest('credential ownership applies to the claude provider only')
+    }
+    const key = await resolveAccountKey('claude', account)
+    const credential = await getAccountCredential('claude', key)
+    if (credential === undefined) throw new BadRequest(`no claude account "${account}" is logged in`)
+    const from = resolveClaudeCredentialMode(credential.session)
+    if (from === mode) return
+    if (mode === 'legacy-writeback' && riskAcknowledged !== true) {
+      throw new BadRequest(
+        'moving this account onto legacy-writeback spends the shared refresh grant and writes the '
+        + 'rotation back to Claude Code\'s store; the request must state riskAcknowledged: true',
+      )
+    }
+    const conversion = planClaudeCredentialConversion({
+      from,
+      to: mode,
+      externallySourced: credential.session.keychainBound === true,
+    })
+    if (conversion.kind === 'refused') throw new BadRequest(conversion.message)
+    const save = async (): Promise<void> => {
+      const written = await saveAccountSession(
+        'claude',
+        credential.key,
+        { ...credential.session, credentialOwnershipMode: mode },
+        undefined,
+        { expectedRevision: credential.revision },
+      )
+      if (!written) {
+        throw new BadRequest('this account changed while the ownership mode was being saved; try again')
+      }
+    }
+    if (this.claudeIdentity !== undefined) {
+      await this.claudeIdentity.establish(credential.key)
+      await this.claudeIdentity.changed(credential.key, 'ownership', save)
+    } else {
+      await save()
+    }
+    this.onAuthChanged('claude', credential.key)
+  }
+
+  private cancelCursorLogins(): void {
+    for (const handle of this.cursorLogins.values()) handle.cancel()
+    this.cursorLogins.clear()
+  }
+
+  private async finishCursorLogin(claim: number, done: Promise<CursorSession>): Promise<void> {
+    try {
+      const session = await done
+      if (this.claims.get('cursor') !== claim) return
+      const account = await this.persist('cursor', session)
+      this.lastError.delete('cursor')
+      this.onAuthChanged('cursor', account)
+    } catch (error) {
+      if (this.claims.get('cursor') !== claim) return
+      if (!(error instanceof Error && error.message === 'login cancelled')) {
+        this.lastError.set('cursor', errorChain(error))
+      }
+    } finally {
+      this.cursorLogins.delete(claim)
+    }
+  }
 
   prepareReset(account: string, signal: AbortSignal) {
     if (!this.resetRedemption) throw new BadRequest('Reset redemption unavailable')
@@ -682,7 +938,8 @@ export class SubscriptionsAuthController implements AuthController {
       busy: this.flows.isBusy(provider) || this.deviceFlows.isBusy(provider)
         || this.zcodeLogins.has(provider) || this.qwenConsoleLogins.has(provider)
         || this.finalizing.has(provider)
-        || this.loginStarts.has(provider),
+        || this.loginStarts.has(provider)
+        || (provider === 'cursor' && this.cursorLogins.size > 0),
       accounts: entries.map(({ key, session }, index) => {
         const account = accountOf(provider, session)
         const plan = planOf(provider, session)
@@ -732,6 +989,14 @@ export class SubscriptionsAuthController implements AuthController {
       const attempt = await this.flows.start('claude', claudeFlow)
       this.completions.set('claude', this.complete('claude', attempt, this.claim('claude')))
       return { authorizeUrl: attempt.authorizeUrl }
+    }
+    if (provider === 'cursor') {
+      const claim = this.claim('cursor')
+      this.cancelCursorLogins()
+      const handle = beginCursorLogin()
+      this.cursorLogins.set(claim, handle)
+      this.completions.set('cursor', this.finishCursorLogin(claim, handle.done))
+      return { authorizeUrl: await handle.authorizeUrl }
     }
     if (provider === 'claude') {
       // Explicit browser flow: skip the credential import entirely.
@@ -1026,6 +1291,8 @@ export class SubscriptionsAuthController implements AuthController {
         return Promise.reject(new Error(`${provider} uses the device flow; no authorization code to exchange`))
       case 'glm':
         return Promise.reject(new Error('glm uses the ZCode flow; no authorization code to exchange'))
+      case 'cursor':
+        return Promise.reject(new Error('Cursor login finishes in the browser; there is no authorization code to exchange'))
     }
   }
 
@@ -1090,6 +1357,7 @@ export class SubscriptionsAuthController implements AuthController {
     this.zcodeLogins.delete(provider)
     this.qwenConsoleLogins.get(provider)?.cancel()
     this.qwenConsoleLogins.delete(provider)
+    if (provider === 'cursor') this.cancelCursorLogins()
     return Promise.resolve()
   }
 
@@ -1162,8 +1430,16 @@ export function apply(ctx: Context, config: Config): void {
   // means "follow the config", so a YAML-only profile stays single-sourced.
   const poolCooldownStore = new PoolCooldown()
   const poolCooldownEnabled = (): boolean => poolCooldownStore.get() ?? (config.pool?.cooldown !== false)
+  configureClaudeTransport(config.claudeTransportMaxQueuedBytes ?? DEFAULT_MAX_QUEUED_BYTES)
+  ctx.effect(() => () => { void stopBridge() }, 'dsh-plugin-subscriptions: bun transport child')
   const codexVersion = new CodexClientVersionCache()
-  const claudeVersion = new ClaudeCliVersionCache()
+  const syncClaudeCodeCredentials = config.syncClaudeCodeCredentials === true
+  const readClaudeCredentialSource: () => ClaudeSourceCredential | undefined = readClaudeCodeCredentialSource
+  const claudeRecordPort = new ClaudeRequestRecordPort()
+  const claudeMaintenanceConfig = resolveClaudeMaintenanceConfig({
+    refreshLeadMs: CLAUDE_PREEMPT_MS,
+    ...config.claudeMaintenance ?? {},
+  })
   const providers = [...new Set(config.providers ?? [...PROVIDER_IDS])]
   const streamIdleTimeoutMs = config.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS
   if (!Number.isFinite(streamIdleTimeoutMs) || streamIdleTimeoutMs <= 0) {
@@ -1194,6 +1470,108 @@ export function apply(ctx: Context, config: Config): void {
   const onWarn = (message: string): void => {
     ctx.logger.warn(`dsh-plugin-subscriptions: ${message}`)
   }
+  void recoverPendingRefreshRotations({ onWarn }).then((report) => {
+    for (const { provider, account } of report.unresolved) {
+      onWarn(`refresh journal for ${provider}/${account} needs inspection`)
+    }
+  }, (error: unknown) => {
+    onWarn(`the pending-refresh journal could not be recovered (${errorChain(error)})`)
+  })
+  const attribution = sessionAttribution()
+  const claudeReleases = ownedReleases(onWarn)
+  const claudeContinuation = new ClaudeContinuationState({
+    deadlineMs: resolveContinuationStateDeadlineMs(config),
+    lockTimeoutMs: resolveContinuationStateLockTimeoutMs(config),
+    root: dshHomePath('plugins', 'subscriptions', 'claude-continuation'),
+    onWarn,
+  })
+  const claudeContinuationReady: Promise<ClaudeContinuationReadiness> = (async () => {
+    try {
+      for (const { key } of await listAccounts('claude')) {
+        const established = await claudeContinuation.initialize(key)
+        if (established.kind !== 'advanced') {
+          onWarn(`claude continuation state for ${key} could not be established: ${established.reason}`)
+        }
+      }
+      return { kind: 'ready' } as const
+    } catch (error: unknown) {
+      const reason = `claude continuation state could not be hydrated (${errorChain(error)})`
+      onWarn(reason)
+      return { kind: 'failed', reason } as const
+    }
+  })()
+  let claudeMaintenance: ClaudeMaintenanceController | undefined
+  let claudePolicyLimits: ClaudePolicyLimitsOwner | undefined
+  let claudeOrgPins: ClaudeOrgPinChecker | undefined
+  let claudeMaintenanceReady: Promise<void> | undefined
+  let claudePolicyLimitsReady: Promise<void> | undefined
+  let claudeProtocolBlocks: ClaudeProtocolBlockStore | undefined
+  const limitsKeysFor = (account: string): readonly string[] => {
+    const stated = claudePolicyLimits?.restrictionKeys(account) ?? []
+    return [...new Set<string>([...POLICY_KEYS, ...stated])]
+  }
+  let transientRequestScope = 0
+  const releaseClaudeAccountSettled = async (account: string): Promise<void> => {
+    attribution.forgetAccount(account)
+    claudeOrgPins?.forget(account)
+    if (claudePolicyLimits !== undefined) await claudePolicyLimits.releaseAccount(account)
+    if (claudeMaintenance !== undefined) await claudeMaintenance.releaseAccount(account)
+  }
+  const releaseClaudeSession = (sessionId: string): Promise<void> => {
+    const accounts = attribution.accountsFor(sessionId)
+    attribution.forgetSession(sessionId)
+    const cleanups: Promise<void>[] = []
+    if (claudePolicyLimits !== undefined && accounts !== undefined) {
+      for (const account of accounts) {
+        cleanups.push(claudeReleases.track(
+          Promise.resolve().then(() => claudePolicyLimits!.releaseSession(account, sessionId)),
+          'claude policy_limits session release failed',
+        ))
+      }
+    }
+    if (claudeMaintenance !== undefined) {
+      cleanups.push(claudeReleases.track(
+        Promise.resolve().then(() => claudeMaintenance!.releaseSession(sessionId)),
+        'claude maintenance session release failed',
+      ))
+    }
+    return Promise.all(cleanups).then(() => undefined)
+  }
+  const claudeAuthIdentity: ClaudeAuthIdentityPort = {
+    establish: async account => {
+      const owner = await claudeContinuation.establishForChange(account)
+      if ('kind' in owner) {
+        throw new Error(`the claude identity owner for this account could not be established (${owner.reason})`)
+      }
+    },
+    changed: async (account, change, commit) => {
+      const owner = claudeContinuation.owner(account)
+      if ('kind' in owner) {
+        throw new Error(`the claude identity change was refused (${owner.reason})`)
+      }
+      let failure: unknown
+      const transition = owner.changed(change, async () => {
+        try {
+          await commit()
+        } catch (error: unknown) {
+          failure = error
+          throw error
+        }
+        await releaseClaudeAccountSettled(account)
+      })
+      const outcome = await transition.result
+      if (outcome.kind === 'advanced') return
+      if (failure !== undefined) throw failure
+      throw new Error(`the claude identity change did not complete (${outcome.reason})`)
+    },
+  }
+  const claudeRecovery = new ClaudeSessionRecovery()
+  let subscriptionsAuth: SubscriptionsAuthController | undefined
+  let codexResetCredits: {
+    list: (account: string, signal: AbortSignal) => Promise<ResetCreditList>
+    consume: (account: string, creditId: string, redeemRequestId: string, signal: AbortSignal) => Promise<ResetCreditConsumeResult>
+  } | undefined
+  let codexAutoReset: CodexAutoReset | undefined
   // Optional: resolves ImageBlock references to bytes for vision-capable
   // models. Resolved per request — the attachments service may start after
   // this plugin's apply, so a one-time capture would stay undefined forever.
@@ -1363,17 +1741,69 @@ export function apply(ctx: Context, config: Config): void {
         })
         codexTokens = tokens
         accountTokens.set('codex', tokens as AccountTokenManager<StoredSession>)
-        usageFetchers.codex = async (account, signal) => {
+        const fetchCodexLiveUsage = async (account: string, signal: AbortSignal): Promise<ProviderUsage> => {
           const session = await tokens.session(account)
           const usage = await fetchCodexUsage(session, proxiedFetch, signal)
           try {
             const resetCredits = await fetchCodexResetCredits(session, proxiedFetch, signal)
             return { ...usage, resetCredits }
           } catch (error) {
-            // Reset credits are an optional private endpoint; preserve ordinary usage.
             const message = error instanceof Error ? error.message : String(error)
             return { ...usage, resetCreditsError: message }
           }
+        }
+        const creditOps = {
+          list: async (account: string, signal: AbortSignal): Promise<ResetCreditList> =>
+            fetchCodexResetCreditList(await tokens.session(account), proxiedFetch, signal),
+          consume: async (account: string, creditId: string, redeemRequestId: string, signal: AbortSignal): Promise<ResetCreditConsumeResult> => {
+            const outcome = await consumeCodexResetCredit(
+              await tokens.session(account),
+              creditId,
+              redeemRequestId,
+              proxiedFetch,
+              signal,
+            )
+            return { code: outcome }
+          },
+        }
+        codexAutoReset = new CodexAutoReset({
+          confirmationTimeoutMs: streamIdleTimeoutMs,
+          enabled: () => preferences.get('codex').autoResetCredits === true,
+          accounts: async () => (await tokens.list()).map(account => account.key),
+          usage: fetchCodexLiveUsage,
+          ...creditOps,
+          changed: account => {
+            subscriptionsAuth?.forgetResetCredits('codex', account)
+            poolUsage?.invalidate('codex', account)
+            poolHealth?.clear('codex', account)
+          },
+          onRedeemed: (account, at) => {
+            usageStore.redeem('codex', account, at, ['5h', 'weekly'])
+          },
+          onWarn,
+        })
+        codexResetCredits = {
+          list: creditOps.list,
+          consume: async (account, credit, requestId, signal) => {
+            const key = await tokens.resolveAccount(account)
+            const result = await codexAutoReset!.manual(key, credit, requestId, signal)
+            if (result.code === 'reset') {
+              usageStore.redeem('codex', key, Date.now(), ['5h', 'weekly'])
+            }
+            return result
+          },
+        }
+        usageFetchers.codex = async (account, signal) => {
+          const startedAt = Date.now()
+          const snapshot = await fetchCodexLiveUsage(account, signal)
+          await codexAutoReset?.observeUsage(await tokens.resolveAccount(account), snapshot, startedAt)
+          return snapshot
+        }
+        const recoverCodexQuota = async (account: string, signal?: AbortSignal): Promise<boolean> => {
+          if (codexAutoReset === undefined || preferences.get('codex').autoResetCredits !== true) return false
+          const key = await tokens.resolveAccount(account)
+          return await withTimeout(deadline => codexAutoReset!.recover(key,
+            signal === undefined ? deadline : AbortSignal.any([signal, deadline])), streamIdleTimeoutMs) ?? false
         }
         let adapter!: CodexAdapter
         adapter = new CodexAdapter({
@@ -1383,6 +1813,7 @@ export function apply(ctx: Context, config: Config): void {
           streamIdleTimeoutMs,
           rateLimit,
           tokens,
+          recoverQuota: recoverCodexQuota,
           discovery: !overridden.has('codex'),
           onWarn,
           resolveAttachments,
@@ -1407,48 +1838,245 @@ export function apply(ctx: Context, config: Config): void {
         break
       }
       case 'claude': {
+        const failureRecoveryVersion: number | undefined = ctx.llm.failureRecoveryVersion
+        if (failureRecoveryVersion !== REQUIRED_FAILURE_RECOVERY_VERSION) {
+          ctx.logger.error(
+            `${name}: CLAUDE_HOST_INCOMPATIBLE: this Host declares failureRecoveryVersion `
+            + `${String(failureRecoveryVersion ?? 'none')}, requiring ${String(REQUIRED_FAILURE_RECOVERY_VERSION)}; `
+            + 'the Claude route is not registered',
+          )
+          break
+        }
         const tokens = new AccountTokenManager<ClaudeSession>({
           provider: 'claude',
           displayName: 'Claude (Subscription)',
           makeOptions: () => ({
             preemptMs: CLAUDE_PREEMPT_MS,
-            // Only keychain-imported accounts sync with Claude Code's own
-            // credential store; OAuth accounts refresh standalone so several
-            // accounts never fight over the Keychain entry.
-            refresh: session =>
-              session.keychainBound === true ? refreshClaudeSynced(session, refreshClaude) : refreshClaude(session),
+            refresh: session => refreshForClaudeOwnership(session, {
+              syncClaudeCodeCredentials,
+              readSource: readClaudeCredentialSource,
+              onWarn,
+            }),
             isPermanent: isClaudePermanentRefreshError,
           }),
+          prepareSession: account => claudeReadOnlyUse(account, readClaudeCredentialSource),
+          refreshOwnership: durableStoreRefreshOwnership(),
           onAccountRemoved: account => { authChanged('claude', account) },
         })
         claudeTokens = tokens
         accountTokens.set('claude', tokens as AccountTokenManager<StoredSession>)
+        claudeProtocolBlocks = new ClaudeProtocolBlockStore({ onWarn })
+        const limitsFence = claudeProtocolFence()
+        const refusedConfigurations = new Set<string>()
+        const refusedConfigurationKey = `${limitsFence.provider}\n${limitsFence.origin}\n${limitsFence.fingerprint}`
+        const recordProtocolRefusal = async (event: PolicyLimitsReadFailure): Promise<void> => {
+          const failure = event.failure
+          if (failure.code !== 'unsupported' || failure.reason !== CLIENT_VERSION_UNSUPPORTED_CODE) return
+          refusedConfigurations.add(refusedConfigurationKey)
+          if (claudePolicyLimits !== undefined) {
+            for (const account of claudePolicyLimits.accounts()) claudePolicyLimits.stopCadence(account)
+          }
+          if (claudeProtocolBlocks === undefined) return
+          const written = await claudeProtocolBlocks.block({
+            ...limitsFence,
+            reason: failure.code,
+            serverCode: failure.reason,
+          })
+          if (!written.persisted) {
+            onWarn('dsh-plugin-subscriptions: claude protocol refusal could not be persisted; it holds for this process only')
+          }
+        }
+        const claudeLimitsScheduler: ClaudePolicyLimitsScheduler = {
+          after: (delayMs, run) => {
+            if (refusedConfigurations.has(refusedConfigurationKey)) return () => {}
+            const timer = setTimeout(() => {
+              if (claudeProtocolBlocks === undefined) { run(); return }
+              void claudeProtocolBlocks.isBlocked(limitsFence).then(
+                (blocked) => { if (!blocked) run() },
+                (error: unknown) => {
+                  onWarn(`dsh-plugin-subscriptions: claude protocol block check failed (${errorChain(error)}); the refused configuration is not polled`)
+                },
+              )
+            }, delayMs)
+            timer.unref()
+            return () => clearTimeout(timer)
+          },
+        }
+        claudeMaintenance = new ClaudeMaintenanceController({
+          tokens,
+          config: claudeMaintenanceConfig,
+          persistence: new FileClaudeMaintenancePersistence({ onWarn }),
+          readProfile: claudeProfileReader({ fetchFn: proxiedFetch }),
+          fetchSettings: claudeSettingsFetch({ fetchFn: proxiedFetch }),
+          classifyHttpFailure: claudeSettingsFailureClassifier(),
+          policyConsumers: CLAUDE_POLICY_CONSUMERS,
+          protocolBlocks: claudeProtocolBlocks,
+          protocolFingerprint: () => claudeProtocolFingerprint(CLAUDE_PROTOCOL_PROFILE),
+          onWarn,
+        })
+        claudeMaintenanceReady = claudeMaintenance.hydrate()
+        claudePolicyLimits = new ClaudePolicyLimitsOwner({
+          baseUrl: CLAUDE_DEFAULT_POLICY_ORIGIN,
+          userAgent: CLAUDE_POLICY_USER_AGENT,
+          transport: request => policyLimitsTransport(request, proxiedFetch),
+          accessToken: async account => (await tokens.session(account)).accessToken,
+          classifyFailure: claudePolicyLimitsFailureClassifier(),
+          refreshOnUnauthorized: async account => (await tokens.session(account, true)).accessToken,
+          persistence: new FileClaudePolicyLimitsState({ onWarn }),
+          readFailure: recordProtocolRefusal,
+          scheduler: claudeLimitsScheduler,
+          onWarn,
+        })
+        claudePolicyLimitsReady = claudePolicyLimits.hydrate()
+        claudeOrgPins = new ClaudeOrgPinChecker({
+          url: `${CLAUDE_DEFAULT_POLICY_ORIGIN}/api/oauth/validate`,
+          userAgent: CLAUDE_POLICY_USER_AGENT,
+          transport: request => policyLimitsTransport(request, proxiedFetch),
+          onWarn,
+        })
         usageFetchers.claude = async (account, signal) =>
-          fetchClaudeUsage(await tokens.session(account), proxiedFetch, signal, () => claudeVersion.resolve())
+          fetchClaudeUsage(await tokens.session(account), proxiedFetch, signal,
+            async () => (await tokens.session(account, true)).accessToken)
         const adapter = new ClaudeAdapter({
           models: catalog.claude,
+          requestRecord: claudeRecordPort,
+          continuation: claudeContinuation,
+          continuationReady: claudeContinuationReady,
+          ...config.claudeIdentityLine === undefined ? {} : { identityLine: config.claudeIdentityLine },
           streamIdleTimeoutMs,
           rateLimit,
           tokens,
           discovery: !overridden.has('claude'),
           onWarn,
+          onRawError: (message: string): void => {
+            ctx.logger.error(`dsh-plugin-subscriptions: ${message}`)
+          },
           resolveAttachments,
-          resolveHostPathMapper,
-          catalogStore: catalogStore('claude'),
+          catalogStore: catalogStoreFactory('claude', { onWarn }),
           onCatalogChanged: catalogChanged,
-          accountCatalogStore: account => accountCatalogStore('claude', account),
           defaultEffortOf: (model: string) => defaultEffortOf('claude', model),
-          resolveCliVersion: () => claudeVersion.resolve(),
-          promptCacheTtl: claudePromptCacheTtl,
-          promptCacheTtlOverride: () => preferences.promptCacheTtl(),
-          deferToolPatterns: () => claudeDeferTools,
           pool: () => poolAdapter,
-          speedFor: (sessionId: string | undefined, model: string): boolean =>
-            sessionId !== undefined && selectedSpeed(sessionId, model) === 'fast',
+          speedFor: (model: string): boolean => modelSpeeds.get(model) === 'fast',
+          protocolBlocks: claudeProtocolBlocks,
+          requestPolicy: ({ account }) => claudeRequestPolicyFor(claudePolicyLimits?.status(account)),
+          recovery: claudeRecovery,
+          maintenance: {
+            beforeAccountRequest: async (attempt) => {
+              const controller = claudeMaintenance
+              if (controller === undefined) return undefined
+              await claudeMaintenanceReady
+              await claudePolicyLimitsReady
+              if (attempt.sessionId !== undefined) attribution.attributeAccount(attempt.sessionId, attempt.account)
+              const decision = await controller.ensureReady({
+                account: attempt.account,
+                ...attempt.sessionId === undefined ? {} : { sessionId: attempt.sessionId },
+                signal: attempt.signal,
+              })
+              if (!decision.ok) throw decision.error
+              const view = controller.view().find(entry => entry.account === decision.account)
+              const limits = claudePolicyLimits
+              if (limits !== undefined) {
+                const subscriptionType = view?.profile.subscriptionType !== undefined
+                  ? view.profile.subscriptionType
+                  : decision.session.subscriptionType
+                const eligibility = policyLimitsEligibilityFor({
+                  firstPartyOAuth: CLAUDE_CREDENTIAL_IS_FIRST_PARTY_OAUTH,
+                  defaultBaseUrl: true,
+                  scopes: decision.session.scopes ?? '',
+                  accessToken: decision.session.accessToken,
+                  subscriptionType,
+                })
+                if (eligibility.kind === 'eligible') {
+                  transientRequestScope += 1
+                  const scopeId = attempt.sessionId ?? `claude-request:${String(transientRequestScope)}`
+                  const epoch = await claudeContinuation.currentEpoch(decision.account)
+                  if (epoch === undefined) {
+                    throw pluginLlmError(
+                      'claude request refused: the continuation state is unavailable (the identity generation could not be read)',
+                      LOCAL_CONTINUATION_STATE_UNAVAILABLE,
+                      { retryDisposition: 'forbid' },
+                    )
+                  }
+                  const first = limits.bind(decision.account, scopeId, {
+                    account: decision.account,
+                    ...decision.session.accountUuid === undefined ? {} : { accountUuid: decision.session.accountUuid },
+                    ...view?.organization === undefined ? {} : { organization: view.organization },
+                    origin: CLAUDE_DEFAULT_POLICY_ORIGIN,
+                    profileFingerprint: claudeProtocolFingerprint(CLAUDE_PROTOCOL_PROFILE),
+                    ...epoch === 0 ? {} : { epoch: String(epoch) },
+                  })
+                  try {
+                    const read = await limits.ensure(decision.account, {
+                      force: first,
+                      sessionId: scopeId,
+                      ...attempt.signal === undefined ? {} : { signal: attempt.signal },
+                    })
+                    if (read.failure !== undefined) {
+                      if (read.failure.code === 'unsupported'
+                        && read.failure.reason === CLIENT_VERSION_UNSUPPORTED_CODE) {
+                        throw claudeProtocolBlockedError()
+                      }
+                      throw policyLimitsReadError(read.failure)
+                    }
+                    const modelRefusal = policyLimitsOperationDenial({
+                      status: limits.status(decision.account),
+                      operation: 'provider.messages',
+                      keys: limitsKeysFor(decision.account),
+                      verdict: key => limits.verdict(decision.account, key),
+                      mapping: policyKeyMapping,
+                    })
+                    if (modelRefusal.decision === 'deny') throw policyLimitsRefusalError(modelRefusal)
+                    if (attempt.sessionId !== undefined) limits.arm(decision.account)
+                  } finally {
+                    if (attempt.sessionId === undefined) await limits.releaseSession(decision.account, scopeId)
+                  }
+                } else {
+                  await limits.suspend(decision.account)
+                }
+              }
+              const pins = claudeOrgPins
+              if (pins !== undefined) {
+                const projected = controller.adoptedOrganizationPin(decision.account)
+                const outcome = await pins.check({
+                  account: decision.account,
+                  projected,
+                  identity: {
+                    ...decision.session.accountUuid === undefined ? {} : { accountUuid: decision.session.accountUuid },
+                    ...view?.organization === undefined ? {} : { organization: view.organization },
+                    origin: CLAUDE_DEFAULT_POLICY_ORIGIN,
+                    profileFingerprint: claudeProtocolFingerprint(CLAUDE_PROTOCOL_PROFILE),
+                  },
+                  accessToken: async () => (await tokens.session(decision.account)).accessToken,
+                  signal: attempt.signal,
+                })
+                if (outcome.kind === 'denied') {
+                  const unverified = outcome.code === 'pin_unverified'
+                  const pinCheckReason = unverified && projected?.kind === 'unknown' ? ` (${projected.reason})` : ''
+                  throw pluginLlmError(
+                    unverified
+                      ? `claude organization policy not reverified locally; Messages request not sent; retry after policy check${pinCheckReason}`
+                      : `claude organization validation refused this account (${outcome.code})`,
+                    'POLICY_ORG_PIN_REFUSED',
+                    { retryDisposition: 'forbid' },
+                  )
+                }
+              }
+              return decision.session
+            },
+          },
         })
         claudeAdapter = adapter
         adapters.set('claude', adapter)
-        handles.set('claude', register('claude', adapter))
+        ctx.inject(['llmRequestRecord'], claudeCtx => {
+          claudeRecordPort.bind(claudeCtx.llmRequestRecord)
+          const handle = register('claude', adapter)
+          handles.set('claude', handle)
+          return () => {
+            claudeRecordPort.unbind()
+            handles.delete('claude')
+            handle()
+          }
+        })
         break
       }
       case 'grok': {
@@ -1722,6 +2350,43 @@ export function apply(ctx: Context, config: Config): void {
         handles.set('qwen', register('qwen', adapter))
         break
       }
+      case 'cursor': {
+        const tokens = new AccountTokenManager<CursorSession>({
+          provider: 'cursor',
+          displayName: 'Cursor',
+          makeOptions: () => ({
+            preemptMs: CURSOR_PREEMPT_MS,
+            refresh: refreshCursor,
+            isPermanent: isCursorPermanentRefreshError,
+          }),
+          onAccountRemoved: account => { authChanged('cursor', account) },
+        })
+        accountTokens.set('cursor', tokens as AccountTokenManager<StoredSession>)
+        const adapter = new CursorAdapter({
+          models: catalog.cursor,
+          streamIdleTimeoutMs,
+          rateLimit,
+          tokens,
+          discovery: !overridden.has('cursor'),
+          onWarn,
+          resolveAttachments,
+          catalogStore: catalogStoreFactory('cursor', { onWarn }),
+          onCatalogChanged: catalogChanged,
+          defaultEffortOf: model => defaultEffortOf('cursor', model),
+          pool: () => poolAdapter,
+          speedFor: (model: string): boolean => modelSpeeds.get(model) === 'fast',
+          contextWindowOf: model => preferences.contextWindow('cursor', model),
+        })
+        usageFetchers.cursor = async (account, signal) => loadCursorAccountUsage(
+          await tokens.session(account),
+          proxiedFetch,
+          signal,
+          async next => { await saveAccountSession('cursor', account, next) },
+        )
+        adapters.set('cursor', adapter)
+        handles.set('cursor', register('cursor', adapter))
+        break
+      }
     }
   }
 
@@ -1798,6 +2463,13 @@ export function apply(ctx: Context, config: Config): void {
       resolveAccount: (provider, account) => accountTokens.get(provider)?.resolveAccount(account) ?? Promise.resolve(account),
       families,
       tiers: poolConfig?.tiers ?? {},
+      recoverQuota: async (member, signal) => {
+        if (member.provider !== 'codex' || codexAutoReset === undefined || preferences.get('codex').autoResetCredits !== true) return false
+        const key = await codexTokens!.resolveAccount(member.account)
+        return await withTimeout(deadline => codexAutoReset!.recover(key,
+          signal === undefined ? deadline : AbortSignal.any([signal, deadline])), streamIdleTimeoutMs) ?? false
+      },
+      floorExempt: (provider, account) => waivesUsageFloor(preferences, provider, account),
       onWarn,
       onRequestEnd,
     })
@@ -1859,7 +2531,6 @@ export function apply(ctx: Context, config: Config): void {
     async catalog(force = false): Promise<ModelDefaultsCatalog[]> {
       if (force) {
         codexVersion.invalidate()
-        claudeVersion.invalidate()
         // This is not an auth transition: retain health, usage and Copilot
         // reasoning replay, but bypass every account's discovery cache.
         for (const adapter of adapters.values()) adapter.clearAccountCatalog()
@@ -1949,7 +2620,7 @@ export function apply(ctx: Context, config: Config): void {
     account => poolUsage?.invalidate('codex', account),
     (account, at, kinds) => { usageStore.redeem('codex', account, at, kinds) },
   )
-  registerAuthRpc(ctx, new SubscriptionsAuthController(
+  subscriptionsAuth = new SubscriptionsAuthController(
     flows, deviceFlows, authChanged, resolveAttachments, usageFetchers, undefined, poolUsage, googleCredentials,
     {
       ...providers.includes('codex') ? {
@@ -1957,13 +2628,15 @@ export function apply(ctx: Context, config: Config): void {
           ? presentedVersion(codexVersion)
           : async () => ({ version: config.codexClientVersion!, source: 'config' as const }),
       } : {},
-      ...providers.includes('claude') ? { claude: presentedVersion(claudeVersion) } : {},
     },
     resetRedemption,
     (provider, account) => poolHealth?.clear(provider, account),
     googleCooldowns,
     () => config.glm?.station === 'zai' ? 'zai' : 'bigmodel',
-  ), speed, {
+    codexResetCredits,
+    claudeAuthIdentity,
+  )
+  registerAuthRpc(ctx, subscriptionsAuth, speed, {
     get: () => proxyGetConfig(),
     set: input => proxySetConfig(input),
     test: payload => proxyTestConnection(payload.url, payload.proxy),
@@ -1984,7 +2657,6 @@ export function apply(ctx: Context, config: Config): void {
       if (!adapter) throw new BadRequest(`provider ${provider} is not configured`)
       if (force) {
         if (provider === 'codex') codexVersion.invalidate()
-        if (provider === 'claude') claudeVersion.invalidate()
         adapter.clearAccountCatalog()
         poolAdapter?.invalidate()
       }
@@ -2088,7 +2760,7 @@ export function apply(ctx: Context, config: Config): void {
   ), {
     get: () => poolCooldownEnabled(),
     set: enabled => applyPoolCooldown(enabled),
-  } satisfies PoolCooldownController)
+  } satisfies PoolCooldownController, claudeRecovery)
 
   // OpenCode-style cadence: a startup check (five-minute cache freshness),
   // then one hour between completed runs. Picker reads never schedule refreshes.
@@ -2145,6 +2817,35 @@ export function apply(ctx: Context, config: Config): void {
   // registration waits for the service instead of injecting it at load.
   // x_search and video_generate follow the grok provider; image_generate
   // prefers the codex provider and falls back to grok.
+  if (claudeMaintenance !== undefined) {
+    ctx.on('llm/stream', async function* (options, next) {
+      const sessionId = options.sessionId === undefined ? undefined : String(options.sessionId)
+      attribution.noteRequestOwner(options.provider, sessionId)
+      if (options.provider !== 'claude' && sessionId !== undefined) {
+        await releaseClaudeSession(sessionId)
+      }
+      yield* next()
+    })
+    const released = (sessionId: string): void => { void releaseClaudeSession(sessionId) }
+    ctx.on('session/disposed', (session) => { released(String(session.id)) })
+    ctx.on('agent/disposed', ({ agent }) => { released(String(agent.session.id)) })
+    ctx.on('session/event', (session, event) => {
+      if (event.type === 'request/header') {
+        claudeContinuation.observeRequestHeader(String(session.id), event.data.reason)
+        return
+      }
+      if (event.type !== 'turn/end') return
+      const reason = event.data.reason
+      if (reason.kind !== 'aborted' || reason.reason.kind !== 'user') return
+      released(String(session.id))
+    }, { global: true })
+    ctx.effect(() => () => (async () => {
+      await claudeContinuation.close()
+      await claudeMaintenance?.dispose()
+      await claudePolicyLimits?.dispose()
+      await claudeReleases.drain()
+    })(), 'dsh-plugin-subscriptions: claude maintenance & continuation lifecycle')
+  }
   ctx.inject(['tools'], (toolsCtx) => {
     const registeredNames = new Map<string, string>()
     if (grokTokens !== undefined) {
@@ -2166,6 +2867,33 @@ export function apply(ctx: Context, config: Config): void {
         providerEnabled: (provider, createdAt) => preferences.toolEnabled(provider, 'image_generate', createdAt),
       }))
       if (result !== undefined) registeredNames.set('image_generate', result.name)
+    }
+    if (claudeMaintenance !== undefined) {
+      const controller = claudeMaintenance
+      const decide = (account: string, tool: string) => {
+        const definition = toolsCtx.tools.get(tool)
+        const operation = claudeToolOperation(definition)
+        const policy = controller.assertAllowed({
+          account,
+          capabilities: claudeScopesFor('unknown'),
+          tool,
+        })
+        if (policy.decision === 'deny') return { decision: 'deny' as const, code: policy.code }
+        const limits = claudePolicyLimits
+        if (limits === undefined) return { decision: 'allow' as const }
+        return policyLimitsOperationDenial({
+          status: limits.status(account),
+          operation,
+          keys: limitsKeysFor(account),
+          verdict: key => limits.verdict(account, key),
+          mapping: policyKeyMapping,
+        })
+      }
+      toolsCtx.tools.guard(execution => claudeToolPolicyDenial({
+        execution,
+        accountsFor: sessionId => attribution.accountsFor(sessionId),
+        decide,
+      }))
     }
     // Restrictions are scoped to each agent. Keep global definitions registered
     // so already-open sessions retain both their schemas and execution path.

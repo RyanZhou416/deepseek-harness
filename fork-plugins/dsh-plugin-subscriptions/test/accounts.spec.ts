@@ -134,9 +134,8 @@ test('a permanent refresh failure removes only that account and notifies once', 
     tokens.session('a1'),
     (error: unknown) => error instanceof LlmError && error.code === 'INVALID_CREDENTIAL',
   )
-  assert.deepEqual(removed, ['a1'])
-  assert.deepEqual(notified, ['a1'])
-  assert.equal(stored.has('a1'), false)
+  assert.deepEqual(removed, [])
+  assert.equal(stored.has('a1'), true)
   assert.equal(stored.has('a2'), true, 'the sibling account is untouched')
   // The survivor still serves.
   assert.equal((await tokens.session('a2')).accessToken, 'at-2')
@@ -203,7 +202,6 @@ test('a permanent refresh failure still removes the account when nothing replace
     permanent: (_account, error) => error instanceof Error && error.message === 'invalid_grant',
   })
   await assert.rejects(tokens.session('a1'), (error: unknown) => error instanceof LlmError && error.code === 'INVALID_CREDENTIAL')
-  assert.deepEqual(removed, ['a1'])
-  assert.deepEqual(notified, ['a1'])
-  assert.equal(stored.has('a1'), false)
+  assert.deepEqual(removed, [])
+  assert.equal(stored.has('a1'), true)
 })

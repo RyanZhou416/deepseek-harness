@@ -17,7 +17,7 @@ import { dirname } from 'node:path'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { ProviderId } from '../auth/store.js'
-import type { CatalogPersistence, CatalogSnapshot, DiscoveredModel } from './common.js'
+import type { CatalogFailure, CatalogPersistence, CatalogRecord, CatalogSnapshot, CatalogStoreFactory, DiscoveredModel } from './common.js'
 import { parseJsonText } from '../json-text.js'
 
 /**
@@ -123,6 +123,9 @@ function sanitizeModel(value: unknown): DiscoveredModel | undefined {
     ...fastTier === undefined ? {} : { fastTier },
     ...copilotWire === undefined ? {} : { copilotWire: copilotWire as 'chat-completions' | 'responses' },
     ...copilotResponses === undefined ? {} : { copilotResponses },
+    ...typeof raw.disabledReason === 'string' && raw.disabledReason.length > 0 ? { disabledReason: raw.disabledReason } : {},
+    ...Array.isArray(raw.cursorParameters) ? { cursorParameters: raw.cursorParameters as NonNullable<DiscoveredModel['cursorParameters']> } : {},
+    ...Array.isArray(raw.cursorDefaults) ? { cursorDefaults: raw.cursorDefaults as NonNullable<DiscoveredModel['cursorDefaults']> } : {},
     ...inputModalities === undefined ? {} : { inputModalities: [...inputModalities] as ('text' | 'image')[] },
   }
 }
@@ -231,7 +234,12 @@ function updateCatalogFile(path: string, update: (store: CatalogFile) => boolean
  * @param path - store file path; defaults to {@link modelsFilePath}.
  * @returns the persistence hooks for {@link ModelCatalogCache}.
  */
-export function catalogStore(provider: ProviderId, path = modelsFilePath()): CatalogPersistence {
+/** Upstream-shaped persistence whose load returns a plain CatalogSnapshot. */
+export interface SnapshotCatalogPersistence extends CatalogPersistence {
+  load(): Promise<CatalogSnapshot | undefined>
+}
+
+export function catalogStore(provider: ProviderId, path = modelsFilePath()): SnapshotCatalogPersistence {
   return {
     async load() {
       return sanitizeSnapshot((await readCatalogFile(path))[provider])
@@ -259,7 +267,7 @@ export function catalogStore(provider: ProviderId, path = modelsFilePath()): Cat
  * @param path - store file path; defaults to {@link modelsFilePath}.
  * @returns the persistence hooks for {@link ModelCatalogCache}.
  */
-export function accountCatalogStore(provider: ProviderId, account: string, path = modelsFilePath()): CatalogPersistence {
+export function accountCatalogStore(provider: ProviderId, account: string, path = modelsFilePath()): SnapshotCatalogPersistence {
   return {
     async load() {
       const section = accountSection(await readCatalogFile(path), provider)
@@ -286,4 +294,65 @@ export function accountCatalogStore(provider: ProviderId, account: string, path 
       })
     },
   }
+}
+
+/** Options for {@link catalogStoreFactory}. */
+export interface CatalogStoreOptions {
+  path?: string
+  onWarn?: (message: string) => void
+}
+
+/** Validate a persisted CatalogRecord (snapshot + optional failure cooldown). */
+export function sanitizeRecord(value: unknown): CatalogRecord | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const raw = value as Record<string, unknown>
+  const snap = sanitizeSnapshot(raw.snapshot ?? (raw.models !== undefined ? raw : undefined))
+  const failRaw = raw.failure as Record<string, unknown> | undefined
+  const failure: CatalogFailure | undefined =
+    failRaw !== undefined && typeof failRaw === 'object' && failRaw !== null
+    && typeof failRaw.notBefore === 'number' && Number.isFinite(failRaw.notBefore)
+      ? { notBefore: failRaw.notBefore }
+      : undefined
+  if (snap === undefined && failure === undefined) return undefined
+  return {
+    ...(snap === undefined ? {} : { snapshot: snap }),
+    ...(failure === undefined ? {} : { failure }),
+  }
+}
+
+/**
+ * Per-account CatalogStoreFactory used by fork adapters (`ClaudeAdapter`, `CursorAdapter`).
+ * Stores per-account entries alongside upstream's `accountCatalogStore` layout in `models.json`.
+ */
+export function catalogStoreFactory(provider: ProviderId, options: CatalogStoreOptions = {}): CatalogStoreFactory {
+  const path = options.path ?? modelsFilePath()
+  const factory: CatalogStoreFactory = (account: string): CatalogPersistence => {
+    const inner = accountCatalogStore(provider, account, path)
+    return {
+      load: () => inner.load(),
+      save: (snapshot) => inner.save(snapshot),
+      clear: () => inner.clear(),
+    }
+  }
+  factory.accounts = async () => {
+    const section = accountSection(await readCatalogFile(path), provider)
+    return section === undefined ? [] : Object.keys(section)
+  }
+  factory.clearAll = async () => {
+    await updateCatalogFile(path, store => {
+      const accounts = typeof store.accounts === 'object' && store.accounts !== null && !Array.isArray(store.accounts)
+        ? store.accounts as Record<string, unknown>
+        : undefined
+      let changed = false
+      if (store[provider] !== undefined) { delete store[provider]; changed = true }
+      if (accounts !== undefined && accounts[provider] !== undefined) {
+        const nextAccounts = { ...accounts }
+        delete nextAccounts[provider]
+        store.accounts = nextAccounts
+        changed = true
+      }
+      return changed
+    })
+  }
+  return factory
 }

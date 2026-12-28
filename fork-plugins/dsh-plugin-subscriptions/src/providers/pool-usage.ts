@@ -49,6 +49,10 @@ export interface MemberQuota {
   urgency: number
   /** Epoch ms of the snapshot this was computed from; 0 when none. */
   fetchedAt: number
+  /** Applicable usage windows from the snapshot, when known (used by pool scheduling & Claude floor checks). */
+  windows?: readonly UsageWindow[]
+  /** True when the account holds a reset credit expiring soon (prefer spending before expiry). */
+  preferFreshCredit?: boolean
   /**
    * True only when scored from a fresh, successful, supported snapshot that
    * contained at least one window applicable to this member. Absent for

@@ -124,7 +124,7 @@ test('provider settings reject invalid contexts and unsupported tools; ids are s
   for (const value of [0, -1, 1.2, Infinity, NaN, '500000']) {
     assert.throws(() => validatePreferences('grok', { contextWindows: { model: value } }))
   }
-  assert.throws(() => validatePreferences('claude', { contextWindows: { model: 500000 } }), /only for Codex and Grok/)
+  assert.throws(() => validatePreferences('claude', { contextWindows: { model: 500000 } }), /only for Codex, Grok and Cursor/)
   assert.throws(() => validatePreferences('claude', { tools: { image_generate: false } }))
   assert.throws(() => validatePreferences('codex', { tools: { video_generate: true } }))
   assert.throws(() => validatePreferences('codex', { visibleModels: [null] }))

@@ -178,7 +178,7 @@ test('x_search execute: success, error status, and logged-out', async () => {
   const failing = createXSearchTool({ tokens: memoryTokens(grokSession), fetchFn: jsonFetch('rate limited', 429).fetchFn })
   await assert.rejects(
     () => failing.execute({ query: 'x' }, fakeExec()),
-    (error: unknown) => error instanceof LlmError && error.code === 'RATE_LIMIT',
+    (error: unknown) => error instanceof LlmError && error.code === 'ENFORCEMENT',
   )
 
   const loggedOut = createXSearchTool({ tokens: memoryTokens<GrokSession>(undefined), fetchFn })
@@ -639,7 +639,7 @@ test('video_generate execute: failed status, poll timeout, error status, logged-
   })
   await assert.rejects(
     () => rateLimited.execute({ prompt: 'x' }, fakeExec()),
-    (error: unknown) => error instanceof LlmError && error.code === 'RATE_LIMIT',
+    (error: unknown) => error instanceof LlmError && error.code === 'ENFORCEMENT',
   )
 
   const loggedOut = createVideoGenerateTool({

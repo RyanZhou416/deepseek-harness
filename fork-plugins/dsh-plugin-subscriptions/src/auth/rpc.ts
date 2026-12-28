@@ -13,7 +13,9 @@ import type { RpcResult } from '../compat.js'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { PROVIDER_IDS, type ProviderId } from './store.js'
-import type { ProviderUsage } from '../providers/common.js'
+import type { ProviderUsage, ResetCreditConsumeResult, ResetCreditList } from '../providers/common.js'
+import type { ClaudeRecoveryController } from '../providers/claude-session-recovery.js'
+import type { ClaudeCredentialMode } from './claude-credential-ownership.js'
 import type { ResetConsumeOutcome } from '../providers/reset-redemption.js'
 import type { GoogleAiUltraCredentials } from '../providers/google-ai-ultra-oauth.js'
 import { isProxyMode, type ProxyConfigView, type ProxyDraft, type ProxyInput, type ProxyMode, type ProxyTestResult } from '../http.js'
@@ -52,7 +54,7 @@ export const SUBSCRIPTIONS_AUTH_PREFIX = 'subscriptions-auth.'
 export const SUBSCRIPTIONS_AUTH_ENDPOINTS = [
   'providerSettings', 'setProviderSettings', 'setGoogleOAuth',
   'status', 'login', 'saveKey', 'manual', 'cancel', 'logout', 'setDefault', 'usage',
-  'image', 'video', 'prepareReset', 'consumeReset',
+  'image', 'video', 'prepareReset', 'consumeReset', 'resetCredits', 'consumeResetCredit', 'setCredentialOwnership', 'claudeRecover',
   'speed', 'setSpeed',
   'setPoolCooldown',
   'proxyGet', 'proxySet', 'proxyTest',
@@ -216,6 +218,9 @@ export interface ModelDefaultsController {
 export interface AuthController {
   prepareReset?(account: string, signal: AbortSignal): Promise<unknown>
   consumeReset?(account: string, ticket: string, signal: AbortSignal): Promise<ResetConsumeOutcome>
+  listResetCredits?(provider: ProviderId, account: string, signal: AbortSignal, force?: boolean): Promise<ResetCreditList>
+  consumeResetCredit?(provider: ProviderId, account: string, creditId: string, redeemRequestId: string, signal: AbortSignal): Promise<ResetCreditConsumeResult>
+  setCredentialOwnership?(provider: ProviderId, account: string, mode: ClaudeCredentialMode): Promise<void>
   /** Current status of one provider. */
   status(provider: ProviderId): Promise<ProviderStatus>
   /**
@@ -682,6 +687,7 @@ async function dispatch(
   providerSettings?: ProviderSettingsController,
   usageHistory?: UsageHistoryController,
   poolCooldown?: PoolCooldownController,
+  recovery?: ClaudeRecoveryController,
 ): Promise<RpcResult<unknown>> {
   switch (endpoint) {
     case 'usageDashboard': {
@@ -791,6 +797,31 @@ async function dispatch(
       const outcome = await controller.consumeReset(readString(payload, 'account'), readString(payload, 'ticket'), signal)
       return ok({ ok: true, outcome })
     }
+    case 'resetCredits': {
+      if (!controller.listResetCredits) throw new BadRequest('Reset credits unavailable')
+      return ok(await controller.listResetCredits(readProvider(payload), readString(payload, 'account'), signal, readForce(payload)))
+    }
+    case 'consumeResetCredit': {
+      if (!controller.consumeResetCredit) throw new BadRequest('Reset credit redemption unavailable')
+      return ok(await controller.consumeResetCredit(
+        readProvider(payload),
+        readString(payload, 'account'),
+        readString(payload, 'creditId'),
+        readString(payload, 'redeemRequestId'),
+        signal,
+      ))
+    }
+    case 'setCredentialOwnership': {
+      if (!controller.setCredentialOwnership) throw new BadRequest('Credential ownership control unavailable')
+      const mode = readString(payload, 'mode') as ClaudeCredentialMode
+      await controller.setCredentialOwnership(readProvider(payload), readString(payload, 'account'), mode)
+      return ok({ ok: true })
+    }
+    case 'claudeRecover': {
+      if (recovery === undefined) throw new BadRequest('Claude session recovery is unavailable')
+      await recovery.arm(readString(payload, 'sessionId'))
+      return ok({ ok: true })
+    }
     case 'image':
       return ok(await controller.readImage(readImageRef(payload), signal))
     case 'video':
@@ -846,6 +877,7 @@ export function registerAuthRpc(
   providerSettings: ProviderSettingsController | undefined = undefined,
   usageHistory: UsageHistoryController | undefined = undefined,
   poolCooldown: PoolCooldownController | undefined = undefined,
+  recovery: ClaudeRecoveryController | undefined = undefined,
 ): void {
   // `connection` is not in this plugin's inject list (headless compositions
   // lack it), so its startup order is unconstrained: defer registration until
@@ -863,7 +895,7 @@ export function registerAuthRpc(
     const connection = ctx.get('connection') as HostConnectionHandle
     const handler: SubscriptionsRpcHandler = async (endpoint, payload, signal) => {
       try {
-        return await dispatch(controller, speed, proxy, modelDefaults, endpoint, payload, signal, providerSettings, usageHistory, poolCooldown)
+        return await dispatch(controller, speed, proxy, modelDefaults, endpoint, payload, signal, providerSettings, usageHistory, poolCooldown, recovery)
       } catch (error) {
         return failure(error)
       }

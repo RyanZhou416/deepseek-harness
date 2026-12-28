@@ -756,6 +756,7 @@ test('production path with pool.enabled=false: shares TTL, inflight, negative ca
 
   const ctx = new Context()
   const llm = new LlmRuntime(ctx)
+  ctx.provide('llmRequestRecord', { record: async () => undefined } as never)
   const fake = createFakeConnection()
   ctx.provide('connection', fake.connection)
   const runtime = ctx.plugin(plugin, {

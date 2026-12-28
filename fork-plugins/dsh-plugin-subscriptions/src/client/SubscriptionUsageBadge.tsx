@@ -178,6 +178,7 @@ const PROVIDER_NAMES: Record<SubscriptionProvider, string> = {
   kimi: 'Kimi',
   glm: 'GLM',
   qwen: 'Qwen',
+  cursor: 'Cursor',
 }
 
 /**

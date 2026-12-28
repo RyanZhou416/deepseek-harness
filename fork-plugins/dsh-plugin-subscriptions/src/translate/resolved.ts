@@ -8,16 +8,30 @@
 
 import { llmErrorFromFailure } from '../providers/common.js'
 import * as llm from '@deepseek-ai/dsh-llm'
+import { IMAGE_OFFLOAD_REQUIRED_CODE, LlmError, offloadedImageText, prepareRequestImages, projectOffloadedImages, requiredImageOffload } from '@deepseek-ai/dsh-llm'
+import type { LlmImageRequestBudget, RequestImageTargetResolver, RequestMessage } from '@deepseek-ai/dsh-llm'
+import type { RequestImageAttachment } from '@deepseek-ai/dsh-attachment'
+import { pluginLlmError } from '../llm-error.js'
 import type { CompatibleContentBlock as ContentBlock, CompatibleMessage as Message, LegacyToolResultBlock as ToolResultBlock } from '../compat.js'
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 
 /** An image block with its bytes resolved to inline base64 for the wire. */
+/** Request-local policy supplied by the resolved provider/model route. */
+export interface SubscriptionImagePolicy {
+  /** Dimensions, hard byte limit and preferred byte target for each immutable source at this request's image count. */
+  target: RequestImageTargetResolver
+  /** Aggregate represented bytes and occurrence limit, enforced through logged offload. */
+  budget?: LlmImageRequestBudget
+}
+
 export interface ResolvedImagePart {
   type: 'image'
   /** MIME type verified by the attachment service (e.g. `image/png`). */
   mediaType: string
   /** Base64-encoded image bytes. */
   dataBase64: string
+  /** Uploaded provider file id, when the route pre-uploaded the image (e.g. Claude Files API). */
+  fileId?: string
 }
 
 /** Translator input block: a harness block, with images pre-resolved. */
@@ -78,6 +92,8 @@ export interface TranslatableMessage {
   isError?: boolean
   /** Preserved for adapters whose provider-private replay metadata is required. */
   source?: NonNullable<Message['source']>
+  /** Stable message identity, used to bound which thinking blocks may be replayed (e.g. /claude-recover). */
+  id?: string
 }
 
 /** A route's cap on outgoing image size; stored attachments are never changed. */
@@ -264,13 +280,82 @@ export function offloadedImageAccess(
  *   present, offload placeholders name a read-only copy the model can reopen.
  * @returns the same messages with image blocks resolved for the translators.
  */
+function isSubscriptionImagePolicy(value: SubscriptionImagePolicy | ImageRequestLimit | undefined): value is SubscriptionImagePolicy {
+  return value !== undefined && 'target' in value
+}
+
+function toPolicyTranslatable(message: RequestMessage, content: readonly TranslatableBlock[]): TranslatableMessage {
+  if (message.role === 'developer') {
+    throw new LlmError('dsh-plugin-subscriptions: developer messages are not supported by this provider', 'UNSUPPORTED_CONTENT')
+  }
+  if (message.role === 'tool') {
+    return {
+      role: 'user',
+      ...(message.source === undefined ? {} : { source: message.source }),
+      ...(message.id === undefined ? {} : { id: String(message.id) }),
+      content: [{
+        type: 'tool-result',
+        toolCallId: message.toolCallId,
+        ...(message.isError === undefined ? {} : { isError: message.isError }),
+        content,
+      }],
+    }
+  }
+  return {
+    role: message.role,
+    content,
+    ...(message.id === undefined ? {} : { id: String(message.id) }),
+    ...(message.source === undefined ? {} : { source: message.source }),
+  }
+}
+
 export async function resolveImages(
   messages: readonly Message[],
   attachments: AttachmentStore | undefined,
   signal?: AbortSignal,
-  limit?: ImageRequestLimit,
+  limitOrPolicy?: ImageRequestLimit | SubscriptionImagePolicy,
   mapHostPath?: HostPathMapper,
 ): Promise<readonly TranslatableMessage[]> {
+  if (isSubscriptionImagePolicy(limitOrPolicy)) {
+    const projected = projectOffloadedImages(messages as readonly RequestMessage[], ref => offloadedImageText(ref))
+    const hasPolicyImage = projected.some(message => message.content.some(block => block.type === 'image'))
+    if (!hasPolicyImage) return projected.map(message => toPolicyTranslatable(message, message.content))
+    if (attachments === undefined) {
+      throw pluginLlmError(
+        'dsh-plugin-subscriptions: the request carries an image but no attachments service is mounted; '
+        + 'image input requires the harness attachment store',
+        'UNSUPPORTED',
+      )
+    }
+    const versions = await prepareRequestImages(projected, attachments, limitOrPolicy.target, signal)
+    if (limitOrPolicy.budget !== undefined) {
+      const offloadImages = requiredImageOffload(
+        projected,
+        limitOrPolicy.budget,
+        block => (versions.get(block.attachment.attachmentId) as RequestImageAttachment).bytes,
+      )
+      if (offloadImages > 0) {
+        throw new LlmError('Subscription request images exceed the route image budget.', IMAGE_OFFLOAD_REQUIRED_CODE, { offloadImages })
+      }
+    }
+    const resolvePolicyBlock = (block: ContentBlock): TranslatableBlock[] => {
+      if (block.type !== 'image') return [block]
+      const version = versions.get(block.attachment.attachmentId) as RequestImageAttachment
+      const { attachmentId, mediaType, bytes, width, height, name } = block.attachment
+      return [{
+        type: 'image',
+        mediaType: version.mediaType,
+        dataBase64: Buffer.from(version.data).toString('base64'),
+      }, {
+        type: 'text',
+        text: `Image reference (for image_generate.referenceImages): ${JSON.stringify({
+          attachmentId, mediaType, bytes, width, height, ...name === undefined ? {} : { name },
+        })}; request preview ${version.width}x${version.height}px.`,
+      }]
+    }
+    return projected.map(message => toPolicyTranslatable(message, message.content.flatMap(resolvePolicyBlock)))
+  }
+  const limit = limitOrPolicy
   const hasImage = (block: ContentBlock): boolean => block.type === 'image'
     || (block.type === 'tool-result' && block.content.some(hasImage))
   if (!messages.some(message => message.content.some(hasImage))) {

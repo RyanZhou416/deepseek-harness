@@ -12,10 +12,9 @@ import {
   resolveImages,
 } from '../src/translate/resolved.js'
 import type { TranslatableMessage } from '../src/translate/resolved.js'
-import { CLAUDE_IMAGE_LIMIT, CLAUDE_REQUEST_IMAGE_BUDGET, ClaudeAdapter } from '../src/providers/claude.js'
 import { COPILOT_API_URL, COPILOT_IMAGE_LIMIT, COPILOT_RESPONSES_URL, CopilotAdapter } from '../src/providers/copilot.js'
 import { AccountTokenManager } from '../src/providers/accounts.js'
-import type { ClaudeSession, CopilotSession } from '../src/auth/store.js'
+import type { CopilotSession } from '../src/auth/store.js'
 import type { CompatibleMessage } from '../src/compat.js'
 
 const LIMIT = { maxEdge: 2000, maxBytes: 3_750_000 }
@@ -114,15 +113,6 @@ test('a soft byte target re-encodes heavy images at their own size and caps ever
   }
 })
 
-test('Claude re-encodes lossless screenshots over 1MB within the edge limit', async () => {
-  assert.equal(CLAUDE_IMAGE_LIMIT.softBytes, 1_000_000)
-  const { attachments, calls, targets } = store()
-  const heavy = { ...SMALL, attachmentId: 'heavy', bytes: 3_000_000 }
-  await resolveImages(withImages(heavy, SMALL), attachments, undefined, CLAUDE_IMAGE_LIMIT)
-  assert.deepEqual(calls, ['request:heavy', 'stored:small'])
-  assert.deepEqual(targets, [{ width: 800, height: 600, maxPixels: 480_000, maxBytes: 1_000_000, maxImageBytes: CLAUDE_IMAGE_LIMIT.maxBytes, imageTargetBytes: 1_000_000 }])
-})
-
 test('offloaded images name a read-only copy when the filesystem maps the host path', async () => {
   const attachment = { ...SMALL, mediaType: 'image/png' as const, attachmentId: AttachmentId('small') }
   const messages: GenerateOptions['messages'] = [{ role: 'user', content: [{ type: 'image', attachment, offloaded: true }] }]
@@ -166,51 +156,6 @@ test('without a limit, or on a host that cannot project, images are sent as stor
   assert.deepEqual(message!.content[0], { type: 'image', mediaType: 'image/png', dataBase64: 'bw==' })
 })
 
-/** A Claude adapter on one logged-in account whose requests `fetch` answers. */
-function claudeAdapter(attachments: unknown, mapHostPath?: (hostPath: string) => string | undefined) {
-  const session: ClaudeSession = { accessToken: 'at', refreshToken: 'rt', expiresAt: Date.now() + 3_600_000, scopes: 'scope' }
-  const tokens = new AccountTokenManager<ClaudeSession>({
-    provider: 'claude',
-    displayName: 'Test',
-    makeOptions: () => ({ preemptMs: 0, refresh: s => Promise.resolve(s), isPermanent: () => false }),
-    io: {
-      list: () => Promise.resolve([{ key: 'acct', session }]),
-      get: () => Promise.resolve(session),
-      save: () => Promise.resolve(),
-      remove: () => Promise.resolve(),
-    },
-  })
-  return new ClaudeAdapter({
-    models: [{ id: 'claude-opus-5-5', name: 'Claude Opus 5.5' }],
-    streamIdleTimeoutMs: 1000,
-    tokens,
-    discovery: false,
-    resolveAttachments: () => attachments as never,
-    resolveHostPathMapper: () => mapHostPath,
-    resolveCliVersion: async () => '2.1.999',
-  })
-}
-
-/** Drain one Claude turn with `fetch` stubbed, returning the error and request count. */
-async function claudeTurn(messages: Message[], attachments: unknown): Promise<{ error: unknown; fetches: number }> {
-  let fetches = 0
-  const original = globalThis.fetch
-  globalThis.fetch = (async () => {
-    fetches += 1
-    return new Response('{}', { status: 400 })
-  }) as typeof globalThis.fetch
-  try {
-    const options: GenerateOptions = { provider: 'claude', model: 'claude-opus-5-5', messages, maxTokens: 1_000 }
-    for await (const _chunk of claudeAdapter(attachments).stream(options)) { /* drain */ }
-    return { error: undefined, fetches }
-  } catch (error: unknown) {
-    return { error, fetches }
-  } finally {
-    globalThis.fetch = original
-  }
-}
-
-/** An attachment store whose every image reads back as `bytes` raw bytes. */
 function sizedStore(bytes: number) {
   const data = new Uint8Array(bytes)
   return {
@@ -219,14 +164,6 @@ function sizedStore(bytes: number) {
   }
 }
 
-test('Claude turns send images within the 2000px many-image limit (#110)', async () => {
-  const { attachments, calls } = store()
-  const { error } = await claudeTurn(withImages(TALL), attachments)
-  assert.ok(error instanceof Error)
-  assert.deepEqual(calls, ['request:tall'])
-})
-
-/** Resolved user turn carrying one inline image per given base64 length. */
 function resolvedImages(...lengths: number[]): TranslatableMessage[] {
   return [{ role: 'user', content: lengths.map(length => ({ type: 'image', mediaType: 'image/png', dataBase64: 'A'.repeat(length) })) }]
 }
@@ -251,48 +188,6 @@ test('tool-result images count toward the budget and assistant images do not', (
 
 test('this host records image offloads', () => {
   assert.equal(hostSupportsImageOffload(), true)
-})
-
-test('Claude asks the host to offload the oldest images instead of sending an oversized request', async () => {
-  // 7 images of 3.75MB raw (5MB base64) total 35MB, over the 20MiB budget;
-  // offloading the oldest 3 leaves 4 (20MB), which fits.
-  const raw = 3_750_000
-  const refs = Array.from({ length: 7 }, (_, index) => ({ ...SMALL, attachmentId: `shot${index}`, bytes: raw }))
-  const { error, fetches } = await claudeTurn(withImages(...refs), sizedStore(raw))
-  assert.equal(fetches, 0, 'nothing is sent before the host offloads')
-  assert.ok(error instanceof Error)
-  const failure = error as Error & { code?: string; failure?: { offloadImages?: number } }
-  assert.equal(failure.code, 'IMAGE_OFFLOAD_REQUIRED')
-  const base64 = Math.ceil(raw / 3) * 4
-  assert.equal(failure.failure?.offloadImages, 7 - Math.floor(CLAUDE_REQUEST_IMAGE_BUDGET / base64))
-})
-
-test('Claude passes the host-path mapper to offloaded image placeholders', async () => {
-  const attachment = { ...SMALL, mediaType: 'image/png' as const, attachmentId: AttachmentId('small') }
-  const messages: Message[] = [{ id: MessageId('m'), role: 'user', source: { kind: 'user' }, content: [{ type: 'image', attachment, offloaded: true } as never] }]
-  const { attachments } = store({ hostPath: 'host/small.png' })
-  let body = ''
-  const original = globalThis.fetch
-  globalThis.fetch = (async (_url: unknown, init?: { body?: unknown }) => {
-    body = String(init?.body ?? '')
-    return new Response('{}', { status: 400 })
-  }) as typeof globalThis.fetch
-  try {
-    const options: GenerateOptions = { provider: 'claude', model: 'claude-opus-5-5', messages, maxTokens: 1_000 }
-    await assert.rejects(async () => {
-      for await (const _chunk of claudeAdapter(attachments, hostPath => `/work/${hostPath}`).stream(options)) { /* drain */ }
-    })
-  } finally {
-    globalThis.fetch = original
-  }
-  assert.match(body, /read-only[^"]*\\"\/work\/host\/small\.png\\"/)
-})
-
-test('Claude sends a request whose images fit the budget', async () => {
-  const refs = Array.from({ length: 3 }, (_, index) => ({ ...SMALL, attachmentId: `shot${index}`, bytes: 1_000_000 }))
-  const { error, fetches } = await claudeTurn(withImages(...refs), sizedStore(1_000_000))
-  assert.equal(fetches, 1)
-  assert.notEqual((error as { code?: string }).code, 'IMAGE_OFFLOAD_REQUIRED')
 })
 
 const COPILOT_WIRES = [

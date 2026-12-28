@@ -14,7 +14,7 @@
  * edit, a fresh clone and a restored artifact all defeat it.
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { cpSync, existsSync, lstatSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -37,5 +37,11 @@ const result = spawnSync(process.execPath, [tsc, '-p', join(compatRoot, 'tsconfi
 if (result.error !== undefined) {
   process.stderr.write(`failed to start the compat TypeScript build: ${String(result.error)}\n`)
   process.exit(1)
+}
+if ((result.status ?? 1) === 0) {
+  const installed = join(pluginRoot, 'node_modules', '@tormentalabs', 'claude-code-wire-compat')
+  if (existsSync(installed) && !lstatSync(installed).isSymbolicLink()) {
+    cpSync(join(compatRoot, 'dist'), join(installed, 'dist'), { recursive: true, force: true })
+  }
 }
 process.exit(result.status ?? 1)

@@ -34,6 +34,8 @@ export interface AuthorizeInput {
 export interface FlowSpec {
   /** Path the provider redirects to on the loopback server. */
   callbackPath: string
+  /** Provider code-displaying page for cross-device manual login. */
+  manualRedirectUri?: string
   listen: ListenSpec
   timeoutMs?: number
   /** Require a pasted callback with matching state for this flow. */
@@ -184,7 +186,7 @@ export class OAuthFlowManager {
    * @returns the live attempt; its `waitCode()` settles the login.
    * @throws when an attempt is already running or no callback port is free.
    */
-  async start(provider: string, spec: FlowSpec): Promise<OAuthAttempt> {
+  async start(provider: string, spec: FlowSpec, options: { manual?: boolean } = {}): Promise<OAuthAttempt> {
     if (this.attempts.has(provider)) {
       throw new Error(`a ${provider} login attempt is already in progress`)
     }
@@ -213,8 +215,8 @@ export class OAuthFlowManager {
         response.end('not found')
         return
       }
-      const matchingState = url.searchParams.get('state') === input.state
-      if (!matchingState && spec.requireCallbackState) {
+      if (url.searchParams.get('state') !== input.state) {
+        // Validate state before error/error_description so a stray or replayed redirect cannot cancel this login.
         response.writeHead(400, { 'content-type': 'text/plain' })
         response.end('state mismatch')
         return
@@ -225,12 +227,6 @@ export class OAuthFlowManager {
         response.writeHead(200, { 'content-type': 'text/html' })
         response.end(failurePage(detail))
         settle(new Error(`authorization failed: ${detail}`))
-        return
-      }
-      if (!matchingState) {
-        // A stray or replayed redirect must not kill the real attempt.
-        response.writeHead(400, { 'content-type': 'text/plain' })
-        response.end('state mismatch')
         return
       }
       const code = url.searchParams.get('code')
@@ -257,9 +253,17 @@ export class OAuthFlowManager {
       else if (code !== undefined) resolveCode(code)
     }
 
-    const bound = await listen(handler, spec.listen)
-    servers = bound.servers
-    input.redirectUri = `http://${spec.listen.host}:${bound.port}${spec.callbackPath}`
+    if (options.manual === true) {
+      const manualRedirectUri = spec.manualRedirectUri
+      if (manualRedirectUri === undefined || manualRedirectUri.length === 0) {
+        throw new Error(`the ${provider} login has no cross-device mode; use the browser flow`)
+      }
+      input.redirectUri = manualRedirectUri
+    } else {
+      const bound = await listen(handler, spec.listen)
+      servers = bound.servers
+      input.redirectUri = `http://${spec.listen.host}:${bound.port}${spec.callbackPath}`
+    }
 
     timer = setTimeout(() => {
       settle(new Error(`login timed out after ${Math.round(timeoutMs / 1000)}s`))
@@ -289,6 +293,15 @@ export class OAuthFlowManager {
           const params = new URLSearchParams(trimmed)
           code = params.get('code') ?? undefined
           pastedState = params.get('state') ?? undefined
+        } else if (!spec.requireCallbackState && trimmed.includes('#')) {
+          const separator = trimmed.indexOf('#')
+          const codeHalf = trimmed.slice(0, separator)
+          const stateHalf = trimmed.slice(separator + 1)
+          if (codeHalf.length === 0 || stateHalf.length === 0) {
+            throw new Error('the pasted value is missing its code or its state half')
+          }
+          code = codeHalf
+          pastedState = stateHalf
         } else if (trimmed.length > 0 && !/\s/.test(trimmed)) {
           code = trimmed
         }

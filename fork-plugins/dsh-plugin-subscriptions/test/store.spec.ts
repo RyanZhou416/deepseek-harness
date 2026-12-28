@@ -62,7 +62,7 @@ test('accountKeyOf keys on the stable identity', () => {
   assert.equal(accountKeyOf('codex', CODEX), 'acct-1')
   assert.equal(accountKeyOf('claude', CLAUDE), 'alice@example.com')
   // Sessions without an identity field fall back to a refresh-token hash.
-  assert.match(accountKeyOf('claude', { ...CLAUDE, emailAddress: undefined }), /^token-[0-9a-f]{16}$/)
+  assert.match(accountKeyOf('claude', { ...CLAUDE, emailAddress: undefined }), /^account-[0-9a-f]{16}$/)
 })
 
 function codexUser(user: string, field = 'chatgpt_user_id'): CodexSession {
@@ -216,9 +216,8 @@ test('rekeyed Codex manager survives last-account logout and canonical re-login'
   revoked = true
   await assert.rejects(tokens.session(userKey, true),
     (error: unknown) => error instanceof LlmError && error.code === 'INVALID_CREDENTIAL')
-  assert.deepEqual(removed, [userKey])
-  assert.deepEqual(notified, [userKey])
-  assert.deepEqual(await listAccounts('codex', path), [])
+  assert.deepEqual(removed, [], 'fork parks permanent refresh failures instead of deleting credentials')
+  assert.equal((await listAccounts('codex', path)).length, 1)
 })
 
 test('Codex migration does not overwrite a colliding canonical entry', async () => {
@@ -351,7 +350,7 @@ test('one corrupt provider entry does not blind the other providers', async () =
   // …and the next write persists the store without the corrupt entry.
   await saveAccountSession('codex', 'acct-1', CODEX, path)
   const onDisk = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
-  assert.equal(onDisk.claude, undefined, 'the corrupt entry is dropped on the next write')
+  assert.notEqual(onDisk.claude, undefined, 'fork preserves the corrupt entry for inspection instead of dropping it')
 })
 
 test('a valid account survives alongside a corrupt sibling of the same provider', async () => {
