@@ -17,7 +17,7 @@
 import { claudeAccountFailure, classifyClaudeRefusal } from './failure.js'
 import type { ClaudeAccountFailure } from './failure.js'
 import { claudeFirstString, claudeOwnField, claudeRecord } from './json.js'
-import { claudeAccountProfileFailure } from './protocol.js'
+import { CLAUDE_CONTROL_ACCEPT, claudeAccountProfileFailure } from './protocol.js'
 import type { ClaudeAccountClientProfile } from './protocol.js'
 import { CLAUDE_SYSTEM_TIMERS, exchangeClaudeRequest } from './wire.js'
 import type {
@@ -330,6 +330,7 @@ export async function readClaudeStrictProfile(input: ClaudeStrictProfileRead): P
       headers: {
         authorization: `Bearer ${accessToken}`,
         'user-agent': input.profile.userAgent,
+        'accept': CLAUDE_CONTROL_ACCEPT,
         'content-type': 'application/json',
         'cache-control': 'no-cache',
       },

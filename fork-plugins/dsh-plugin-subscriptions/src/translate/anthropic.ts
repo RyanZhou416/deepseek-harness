@@ -736,6 +736,7 @@ export interface AnthropicStreamEvent {
   type: string
   index?: number
   message?: {
+    id?: string
     usage?: AnthropicUsage
   }
   content_block?: {
@@ -939,6 +940,7 @@ export class AnthropicStreamTranslator {
     private readonly isRefusal?: ClaudeRefusalProbe,
     private readonly profile: ClaudeProtocolProfile = CLAUDE_PROTOCOL_PROFILE,
     private readonly continuation?: ClaudeContinuationMetadata,
+    private readonly onMessageId?: (messageId: string) => void,
   ) {}
 
   private open(wireIndex: number, kind: OpenBlock['kind'], chunks: StreamChunk[], callId = '', name?: string): OpenBlock {
@@ -1141,6 +1143,9 @@ export class AnthropicStreamTranslator {
     const chunks: StreamChunk[] = []
     switch (event.type) {
       case 'message_start': {
+        if (typeof event.message?.id === 'string' && /^msg_[A-Za-z0-9_]{1,64}$/.test(event.message.id)) {
+          this.onMessageId?.(event.message.id)
+        }
         this.mergeUsage(event.message?.usage)
         return chunks
       }
@@ -1386,8 +1391,9 @@ export async function* streamAnthropic(
   isRefusal?: ClaudeRefusalProbe,
   profile?: ClaudeProtocolProfile,
   continuation?: ClaudeContinuationMetadata,
+  onMessageId?: (messageId: string) => void,
 ): AsyncGenerator<StreamChunk> {
-  const translator = new AnthropicStreamTranslator(requestId, isRefusal, profile ?? CLAUDE_PROTOCOL_PROFILE, continuation)
+  const translator = new AnthropicStreamTranslator(requestId, isRefusal, profile ?? CLAUDE_PROTOCOL_PROFILE, continuation, onMessageId)
   for await (const sseEvent of parseSse(stream, onActivity)) {
     let event: AnthropicStreamEvent
     try {

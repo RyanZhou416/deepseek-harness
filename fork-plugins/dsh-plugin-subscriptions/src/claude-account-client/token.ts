@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto'
 import { claudeAccountFailure, classifyClaudeRefusal } from './failure.js'
 import type { ClaudeAccountFailure } from './failure.js'
 import { claudeFirstString, claudeRecord } from './json.js'
-import { claudeAccountProfileFailure, refreshScopeString } from './protocol.js'
+import { CLAUDE_CONTROL_ACCEPT, CLAUDE_TOKEN_USER_AGENT, claudeAccountProfileFailure, refreshScopeString } from './protocol.js'
 import type { ClaudeAccountClientProfile } from './protocol.js'
 import { CLAUDE_SYSTEM_TIMERS, exchangeClaudeRequest } from './wire.js'
 import type {
@@ -392,7 +392,11 @@ async function requestClaudeGrant(
     url: input.profile.tokenUrl,
     method: 'POST',
     // The grant body is the client's own JSON document; the endpoint chooses no other encoding.
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      'content-type': 'application/json',
+      'accept': CLAUDE_CONTROL_ACCEPT,
+      'user-agent': CLAUDE_TOKEN_USER_AGENT,
+    },
     body: JSON.stringify(grant),
     timeoutMs,
     transport: input.transport,

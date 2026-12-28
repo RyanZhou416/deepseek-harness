@@ -175,6 +175,106 @@ export function boundedTwoLevelMap<V>(limit: number): BoundedTwoLevelMap<V> {
  * looked up or defaulted here, because a second source for any of them would disagree with the
  * durable one after a restart.
  */
+/** Side-query beta emitted on auxiliary (non-main) Messages calls in Claude Code 2.1.358. */
+export const CLAUDE_SIDE_QUERY_BETA = 'claude-code-side-query-2026-09-29'
+
+/** One measured tool execution duration carried on `x-claude-code-prev-tool-durations`. */
+export interface ClaudeToolDurationSample {
+  /** Tool name as declared in the previous assistant `tool_use` block. */
+  readonly toolName: string
+  /** Wall-clock execution duration in milliseconds. */
+  readonly durationMs: number
+}
+
+/** Pre-compaction response anchor carried by the first post-compaction main turn. */
+export interface ClaudeResponseBeforeCompaction {
+  /** Anthropic `msg_*` id of the last main response before compaction. */
+  readonly messageId: string
+  /** Prompt ordinal at that pre-compaction response. */
+  readonly promptIndex: number
+  /** Turn ordinal at that pre-compaction response. */
+  readonly turnIndex: number
+}
+
+/** Compaction and post-compaction wire markers for one Messages request. */
+export interface ClaudeCompactionWireState {
+  /** Kind of compaction request when this request itself performs compaction. */
+  readonly compactionRequestKind?: 'auto' | 'manual'
+  /** Kind of compaction that preceded this main request (one-shot on the next main turn). */
+  readonly contextCompactedKind?: 'auto' | 'manual'
+  /** Pre-compaction response anchor emitted in `cc_prev_msg` / `cc_prev_*_index`. */
+  readonly responseBeforeCompaction?: ClaudeResponseBeforeCompaction
+}
+
+/** Maximum entries encoded in `x-claude-code-prev-tool-durations` (upstream `Mb = 32`). */
+const MAX_PREV_TOOL_DURATION_ENTRIES = 32
+
+/** Maximum byte/character length of `x-claude-code-prev-tool-durations` (upstream `Lb = 4096`). */
+const MAX_PREV_TOOL_DURATION_CHARS = 4096
+
+/**
+ * Encode one tool name for `x-claude-code-prev-tool-durations` (1:1 port of upstream `Ub`).
+ * @param name - raw tool name.
+ * @returns encoded token safe inside a semicolon-delimited key=value list.
+ */
+function encodeToolDurationName(name: string): string {
+  return name.replace(/%|[;=, ]|[^\x20-\x7e]/gu, ch => encodeURIComponent(ch))
+}
+
+/**
+ * Format previous-turn tool execution durations for `x-claude-code-prev-tool-durations`
+ * (1:1 port of upstream `SUd`: max 32 entries, max 4096 chars, rounded non-negative ms).
+ * @param samples - ordered tool duration samples from the previous turn.
+ * @returns header value, or undefined when no valid sample fits.
+ */
+export function formatPrevToolDurations(
+  samples: readonly ClaudeToolDurationSample[] | undefined,
+): string | undefined {
+  if (samples === undefined || samples.length === 0) return undefined
+  const parts: string[] = []
+  let totalLength = 0
+  for (const { toolName, durationMs } of samples) {
+    if (parts.length >= MAX_PREV_TOOL_DURATION_ENTRIES) break
+    if (toolName.length === 0 || !Number.isFinite(durationMs)) continue
+    const rounded = Math.max(0, Math.round(durationMs))
+    const entry = `${encodeToolDurationName(toolName)}=${String(rounded)}`
+    const sep = parts.length > 0 ? 1 : 0
+    if (totalLength + sep + entry.length > MAX_PREV_TOOL_DURATION_CHARS) break
+    totalLength += sep + entry.length
+    parts.push(entry)
+  }
+  return parts.length > 0 ? parts.join(';') : undefined
+}
+
+/**
+ * Encode an agent id value for `x-claude-code-agent-id` / `x-claude-code-parent-agent-id`
+ * (1:1 port of upstream `Npi`).
+ * @param value - raw agent identifier.
+ * @returns header-safe string.
+ */
+export function encodeClaudeAgentHeaderValue(value: string): string {
+  return value.replace(/%|[^\x20-\x7e]/gu, ch => encodeURIComponent(ch))
+}
+
+/**
+ * Map a request class to the `x-claude-1p-request-class` value emitted by Claude Code 2.1.358
+ * on direct first-party requests (upstream `g7d` / `qEo`).
+ * @param requestClass - the resolved request class.
+ * @returns the 1P request class token.
+ */
+export function claude1pRequestClass(
+  requestClass: NonNullable<ClaudeCodeRequestInput['requestClass']>,
+): string {
+  switch (requestClass) {
+    case 'main': return 'main'
+    case 'subagent': return 'blocking-subagent'
+    case 'workflow': return 'background-task'
+    case 'auxiliary':
+    case 'compaction':
+      return 'summary-extraction'
+  }
+}
+
 export interface ClaudeWireContinuation {
   /** The wire session identity this request declares. */
   readonly sessionId: string
@@ -182,6 +282,14 @@ export interface ClaudeWireContinuation {
   readonly atisPin: string | undefined
   /** The earlier turn's `request-id` this request chains, or undefined when it chains none. */
   readonly previousRequestId: string | undefined
+  /** Compaction and post-compaction markers for this request, when applicable. */
+  readonly compaction?: ClaudeCompactionWireState
+  /** Measured tool durations from the immediately preceding turn, when applicable. */
+  readonly prevToolDurations?: readonly ClaudeToolDurationSample[]
+  /** Subagent identifier for `x-claude-code-agent-id`, when this is a subagent call. */
+  readonly agentId?: string
+  /** Parent agent identifier for `x-claude-code-parent-agent-id`, when known. */
+  readonly parentAgentId?: string
 }
 
 /**
@@ -199,7 +307,7 @@ const WIRE_SESSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4
  * history rather than from process state, so rebuilding a request renders the same
  * id it rendered the first time.
  */
-function promptTurn(messages: readonly TranslatableMessage[]): number {
+export function promptTurn(messages: readonly TranslatableMessage[]): number {
   let turn = 0
   for (const message of messages) {
     if (message.role !== 'user') continue
@@ -705,6 +813,18 @@ export async function buildClaudeWireRequest(
         message.id === undefined ? undefined : String(message.id),
         dropThinkingBefore,
       )
+  const resolvedRequestClass = claudeRequestClass(options.purpose, options.requestClass)
+  const isSubagentCall = resolvedRequestClass === 'subagent'
+  const compactionRequestKind = resolvedRequestClass === 'compaction'
+    ? (continuation.compaction?.compactionRequestKind ?? 'auto')
+    : undefined
+  const contextCompactedKind = resolvedRequestClass === 'main'
+    ? continuation.compaction?.contextCompactedKind
+    : undefined
+  const preCompact = resolvedRequestClass === 'main'
+    ? continuation.compaction?.responseBeforeCompaction
+    : undefined
+  const prevToolDurationsHeader = formatPrevToolDurations(continuation.prevToolDurations)
   const built = await buildClaudeCodeRequest({
     accessToken: session.accessToken,
     model: options.model,
@@ -777,12 +897,34 @@ export async function buildClaudeWireRequest(
     clientRequestId: randomUUID(),
     // An explicit class wins; otherwise the purpose maps compaction and session-title to
     // their client classes, and everything else is the conversation's own Messages request.
-    requestClass: claudeRequestClass(options.purpose, options.requestClass),
+    requestClass: resolvedRequestClass,
+    ...resolvedRequestClass === 'auxiliary' ? { additionalBetas: [CLAUDE_SIDE_QUERY_BETA] } : {},
+    ...isSubagentCall ? { isSubagent: true } : {},
     ...continuation.previousRequestId === undefined ? {} : { previousRequestId: continuation.previousRequestId },
+    ...preCompact === undefined ? {} : {
+      previousMessageId: preCompact.messageId,
+      previousTurnPosition: { promptIndex: preCompact.promptIndex, turnIndex: preCompact.turnIndex },
+    },
     promptId: claudePromptId(sessionId, turn),
-    // Messages carry the desktop platform/version pair, not the application-only
-    // memory profile. These extra headers do not alter the body construction.
     extraHeaders: [
+      ['x-claude-1p-request-class', claude1pRequestClass(resolvedRequestClass)] as [string, string],
+      ...isSubagentCall && continuation.agentId !== undefined && continuation.agentId.length > 0
+        ? [['x-claude-code-agent-id', encodeClaudeAgentHeaderValue(continuation.agentId)] as [string, string]]
+        : [],
+      ...isSubagentCall && continuation.parentAgentId !== undefined && continuation.parentAgentId.length > 0
+        ? [['x-claude-code-parent-agent-id', encodeClaudeAgentHeaderValue(continuation.parentAgentId)] as [string, string]]
+        : [],
+      ...compactionRequestKind === undefined ? [] : [
+        ['x-cc-compaction-request', compactionRequestKind] as [string, string],
+        ['x-claude-code-compaction', compactionRequestKind] as [string, string],
+      ],
+      ...contextCompactedKind === undefined ? [] : [
+        ['x-cc-context-compacted', contextCompactedKind] as [string, string],
+        ['x-claude-code-context-compacted', contextCompactedKind] as [string, string],
+      ],
+      ...prevToolDurationsHeader === undefined
+        ? []
+        : [['x-claude-code-prev-tool-durations', prevToolDurationsHeader] as [string, string]],
       // The client attaches the ATIS token to the requests of the conversation that was
       // handed it. Here that is the account span this request belongs to, frozen at its
       // first request, so nothing sent later in the span can change the value.

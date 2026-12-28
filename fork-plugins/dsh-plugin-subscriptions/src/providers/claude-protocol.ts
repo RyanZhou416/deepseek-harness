@@ -65,6 +65,7 @@ export type ClaudeRequestRole =
   | 'bootstrap'
   | 'files'
   | 'settings'
+  | 'grove'
 
 /** Absolute endpoint per request role. */
 export type ClaudeEndpoints = Readonly<Record<ClaudeRequestRole, string>>
@@ -130,6 +131,7 @@ const CLAUDE_ENDPOINTS: ClaudeEndpoints = Object.freeze({
   files: 'https://api.anthropic.com/v1/files',
   // The first-party managed-settings endpoint the client's own settings request uses.
   settings: 'https://api.anthropic.com/api/claude_code/settings',
+  grove: 'https://api.anthropic.com/api/claude_code_grove',
 })
 
 /**
@@ -137,6 +139,12 @@ const CLAUDE_ENDPOINTS: ClaudeEndpoints = Object.freeze({
  * endpoints. It is the beta the usage, bootstrap and profile reads carry.
  */
 const OAUTH_BETA = 'oauth-2025-04-20'
+
+/** Axios user-agent carried by Claude Code 2.1.358 OAuth token POSTs (macpool-auth4). */
+export const CLAUDE_TOKEN_USER_AGENT = 'axios/1.15.2'
+
+/** Default Accept header emitted by Claude Code 2.1.358 Axios control-plane requests. */
+export const CLAUDE_CONTROL_ACCEPT = 'application/json, text/plain, */*'
 
 /** Request roles and the header policy each one owns. */
 const CLAUDE_HEADER_ROLES: Readonly<Record<ClaudeRequestRole, ClaudeHeaderRole>> = Object.freeze({
@@ -146,34 +154,44 @@ const CLAUDE_HEADER_ROLES: Readonly<Record<ClaudeRequestRole, ClaudeHeaderRole>>
   countTokens: Object.freeze({ authorization: 'bearer', userAgent: 'transport', headers: Object.freeze({}) }),
   profile: Object.freeze({
     authorization: 'bearer',
-    userAgent: 'plain',
-    headers: Object.freeze({ 'content-type': 'application/json', 'cache-control': 'no-cache' }),
+    userAgent: 'transport',
+    headers: Object.freeze({
+      'accept': CLAUDE_CONTROL_ACCEPT,
+      'content-type': 'application/json',
+      'cache-control': 'no-cache',
+    }),
   }),
   usage: Object.freeze({
     authorization: 'bearer',
     userAgent: 'transport',
     anthropicBeta: OAUTH_BETA,
-    headers: Object.freeze({ 'accept': 'application/json', 'content-type': 'application/json' }),
+    headers: Object.freeze({ 'accept': CLAUDE_CONTROL_ACCEPT, 'content-type': 'application/json' }),
   }),
   bootstrap: Object.freeze({
     authorization: 'bearer',
     userAgent: 'plain',
     anthropicBeta: OAUTH_BETA,
-    headers: Object.freeze({ 'content-type': 'application/json', 'accept': 'application/json' }),
+    headers: Object.freeze({ 'content-type': 'application/json', 'accept': CLAUDE_CONTROL_ACCEPT }),
   }),
-  files: Object.freeze({ authorization: 'bearer', userAgent: 'plain', headers: Object.freeze({}) }),
+  files: Object.freeze({ authorization: 'bearer', userAgent: 'transport', headers: Object.freeze({}) }),
   settings: Object.freeze({
     authorization: 'bearer',
-    userAgent: 'plain',
+    userAgent: 'transport',
     anthropicBeta: OAUTH_BETA,
     // The client's own managed-settings read sends both cache directives unconditionally, so a
     // proxy or gateway in front of the endpoint cannot answer this read from a cached copy of a
     // policy document that may have changed.
     headers: Object.freeze({
-      'accept': 'application/json',
+      'accept': CLAUDE_CONTROL_ACCEPT,
       'cache-control': 'no-cache',
       'pragma': 'no-cache',
     }),
+  }),
+  grove: Object.freeze({
+    authorization: 'bearer',
+    userAgent: 'transport',
+    anthropicBeta: OAUTH_BETA,
+    headers: Object.freeze({ 'accept': CLAUDE_CONTROL_ACCEPT }),
   }),
 })
 

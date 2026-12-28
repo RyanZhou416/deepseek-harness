@@ -315,6 +315,7 @@ export async function readPolicyLimits(operation: PolicyLimitsReadOperation): Pr
     if (cancelled()) return { kind: 'cancelled', attempts }
     const headers: Record<string, string> = {
       'user-agent': operation.userAgent,
+      accept: 'application/json, text/plain, */*',
       'cache-control': 'no-cache',
       pragma: 'no-cache',
       authorization: `Bearer ${accessToken}`,

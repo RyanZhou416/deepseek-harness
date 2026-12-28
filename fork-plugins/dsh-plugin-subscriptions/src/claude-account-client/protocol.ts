@@ -20,8 +20,17 @@ import type { ClaudeAccountFailure } from './failure.js'
 /** The OAuth client id the analyzed CC child uses; the parent keeper's id is not this one. */
 export const CLAUDE_ACCOUNT_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e'
 
-/** The plain user agent the profile and settings roles carry. */
+/** The plain user agent carried by bootstrap reads. */
 export const CLAUDE_PLAIN_USER_AGENT = 'claude-code/2.1.358'
+
+/** The CLI transport user agent carried by profile and settings reads in 2.1.358. */
+export const CLAUDE_CLI_USER_AGENT = 'claude-cli/2.1.358 (external, cli)'
+
+/** The Axios user agent carried by OAuth token exchange/refresh POSTs in 2.1.358. */
+export const CLAUDE_TOKEN_USER_AGENT = 'axios/1.15.2'
+
+/** Default Accept header emitted by Axios control-plane requests in 2.1.358. */
+export const CLAUDE_CONTROL_ACCEPT = 'application/json, text/plain, */*'
 
 /** The OAuth beta the account's own endpoints are read under. */
 export const CLAUDE_OAUTH_BETA = 'oauth-2025-04-20'
@@ -74,7 +83,7 @@ export const CLAUDE_ACCOUNT_CLIENT_PROFILE: ClaudeAccountClientProfile = Object.
   tokenUrl: CLAUDE_TOKEN_URL,
   profileUrl: CLAUDE_PROFILE_URL,
   settingsUrl: CLAUDE_SETTINGS_URL,
-  userAgent: CLAUDE_PLAIN_USER_AGENT,
+  userAgent: CLAUDE_CLI_USER_AGENT,
   scopes: CLAUDE_ACCOUNT_SCOPES,
 })
 

@@ -113,6 +113,13 @@ const INPUT_KEYS = new Set([
   "promptId",
   "turnOrigin",
   "turnPosition",
+  "isSubagent",
+  "previousMessageId",
+  "previousTurnPosition",
+  "scheduledRun",
+  "exactInput",
+  "sidecar",
+  "expectCached",
   "requestClass",
   "crypto",
 ]);
@@ -834,6 +841,13 @@ function validateInput(input: ClaudeCodeRequestInput): {
   readonly promptId: string | undefined;
   readonly turnOrigin: string | undefined;
   readonly turnPosition: ClaudeCodeTurnPosition | undefined;
+  readonly isSubagent: boolean | undefined;
+  readonly previousMessageId: string | undefined;
+  readonly previousTurnPosition: ClaudeCodeTurnPosition | undefined;
+  readonly scheduledRun: boolean | undefined;
+  readonly exactInput: boolean | undefined;
+  readonly sidecar: string | undefined;
+  readonly expectCached: number | undefined;
 } {
   if (!isRecord(input)) fail();
   assertExactKeys(input, INPUT_KEYS);
@@ -906,6 +920,27 @@ function validateInput(input: ClaudeCodeRequestInput): {
   const turnPosition = Object.hasOwn(input, "turnPosition")
     ? validateTurnPosition(ownValue(input, "turnPosition"))
     : undefined;
+  const isSubagent = Object.hasOwn(input, "isSubagent")
+    ? validateBillingBoolean(ownValue(input, "isSubagent"))
+    : undefined;
+  const previousMessageId = Object.hasOwn(input, "previousMessageId")
+    ? validateBillingChainId(ownValue(input, "previousMessageId"))
+    : undefined;
+  const previousTurnPosition = Object.hasOwn(input, "previousTurnPosition")
+    ? validateTurnPosition(ownValue(input, "previousTurnPosition"))
+    : undefined;
+  const scheduledRun = Object.hasOwn(input, "scheduledRun")
+    ? validateBillingBoolean(ownValue(input, "scheduledRun"))
+    : undefined;
+  const exactInput = Object.hasOwn(input, "exactInput")
+    ? validateBillingBoolean(ownValue(input, "exactInput"))
+    : undefined;
+  const sidecar = Object.hasOwn(input, "sidecar")
+    ? validateBillingChainId(ownValue(input, "sidecar"))
+    : undefined;
+  const expectCached = Object.hasOwn(input, "expectCached")
+    ? validateBillingNumber(ownValue(input, "expectCached"))
+    : undefined;
   return {
     source: input,
     clientRequestId,
@@ -920,6 +955,13 @@ function validateInput(input: ClaudeCodeRequestInput): {
     promptId,
     turnOrigin,
     turnPosition,
+    isSubagent,
+    previousMessageId,
+    previousTurnPosition,
+    scheduledRun,
+    exactInput,
+    sidecar,
+    expectCached,
   };
 }
 
@@ -940,6 +982,16 @@ function validateInput(input: ClaudeCodeRequestInput): {
  */
 function validateBillingChainId(value: unknown): string {
   if (typeof value !== "string") fail();
+  return value;
+}
+
+function validateBillingBoolean(value: unknown): boolean {
+  if (typeof value !== "boolean") fail();
+  return value;
+}
+
+function validateBillingNumber(value: unknown): number {
+  if (typeof value !== "number") fail();
   return value;
 }
 
@@ -1718,6 +1770,27 @@ export async function buildClaudeCodeRequest(
         }),
         ...(validated.turnPosition !== undefined && {
           turnPosition: validated.turnPosition,
+        }),
+        ...(validated.isSubagent !== undefined && {
+          isSubagent: validated.isSubagent,
+        }),
+        ...(validated.previousMessageId !== undefined && {
+          previousMessageId: validated.previousMessageId,
+        }),
+        ...(validated.previousTurnPosition !== undefined && {
+          previousTurnPosition: validated.previousTurnPosition,
+        }),
+        ...(validated.scheduledRun !== undefined && {
+          scheduledRun: validated.scheduledRun,
+        }),
+        ...(validated.exactInput !== undefined && {
+          exactInput: validated.exactInput,
+        }),
+        ...(validated.sidecar !== undefined && {
+          sidecar: validated.sidecar,
+        }),
+        ...(validated.expectCached !== undefined && {
+          expectCached: validated.expectCached,
         }),
       },
     );

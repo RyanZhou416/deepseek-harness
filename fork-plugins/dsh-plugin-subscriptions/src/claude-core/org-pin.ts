@@ -126,6 +126,7 @@ export async function validateOrgPin(request: OrgPinValidationRequest): Promise<
       headers: {
         authorization: `Bearer ${request.accessToken}`,
         'user-agent': request.userAgent,
+        accept: 'application/json, text/plain, */*',
         'content-type': 'application/json',
       },
       body: null,

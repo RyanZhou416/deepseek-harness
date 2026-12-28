@@ -1194,6 +1194,20 @@ export interface ClaudeCodeRequestInput {
    * unknown key, or a non-number member is `INVALID_INPUT`.
    */
   readonly turnPosition?: ClaudeCodeTurnPosition;
+  /** Emits `cc_is_subagent=true;` in the 2.1.358 billing block when true. */
+  readonly isSubagent?: boolean;
+  /** Emits `cc_prev_msg=<msg_...>;` in the 2.1.358 billing block after compaction. */
+  readonly previousMessageId?: string;
+  /** Emits `cc_prev_prompt_index=<n>; cc_prev_turn_index=<n>;` in the 2.1.358 billing block after compaction. */
+  readonly previousTurnPosition?: ClaudeCodeTurnPosition;
+  /** Emits `cc_scheduled_run=true;` in the 2.1.358 billing block when true. */
+  readonly scheduledRun?: boolean;
+  /** Emits `cc_exact_input=true;` in the 2.1.358 billing block when true. */
+  readonly exactInput?: boolean;
+  /** Emits `cc_sidecar=<val>;` in the 2.1.358 billing block when valid. */
+  readonly sidecar?: string;
+  /** Emits `cc_expect_cached=<n>;` in the 2.1.358 billing block when a non-negative integer. */
+  readonly expectCached?: number;
   /** Injects the Web Crypto provider used to hash the request body. */
   readonly crypto?: Pick<Crypto, "subtle">;
 }

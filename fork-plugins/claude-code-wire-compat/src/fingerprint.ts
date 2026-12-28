@@ -34,6 +34,12 @@ const PROMPT_ID_PATTERN =
  */
 const TURN_ORIGIN_PATTERN = /^[a-z][a-z_]{0,31}$/;
 
+/** Upstream guard on `cc_prev_msg` (pre-compaction Anthropic message id). */
+const PREVIOUS_MESSAGE_ID_PATTERN = /^msg_[A-Za-z0-9_]{1,64}$/;
+
+/** Upstream-safe character class for `cc_sidecar`. */
+const SIDECAR_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/;
+
 /** The client's inclusive ceiling for both turn-position indices. */
 const MAX_TURN_POSITION = 1e7;
 
@@ -76,10 +82,17 @@ export function isPromptId(value: string): boolean {
  * `ClaudeCodeRequestInput` fields.
  */
 export interface BillingChain {
+  readonly isSubagent?: boolean;
   readonly previousRequestId?: string;
   readonly promptId?: string;
   readonly turnOrigin?: string;
   readonly turnPosition?: ClaudeCodeTurnPosition;
+  readonly previousMessageId?: string;
+  readonly previousTurnPosition?: ClaudeCodeTurnPosition;
+  readonly scheduledRun?: boolean;
+  readonly exactInput?: boolean;
+  readonly sidecar?: string;
+  readonly expectCached?: number;
 }
 
 function isCryptoProvider(value: unknown): value is Pick<Crypto, "subtle"> {
@@ -189,7 +202,12 @@ export async function createBillingBlock(
   // The segment reads the environment directly upstream and carries no
   // compiled-in default: an unset `CLAUDE_CODE_ENTRYPOINT` reaches the wire as
   // `unknown`, which the user agent spells `cli` instead.
+  const is358 = cliVersion === "2.1.358";
   let text = `x-anthropic-billing-header: cc_version=${cliVersion}.${fingerprint}; cc_entrypoint=${entrypoint ?? "unknown"}; cch=00000;`;
+
+  if (is358 && chain?.isSubagent === true) {
+    text += " cc_is_subagent=true;";
+  }
 
   /*
    * ---- Demarcated: conversation chaining, upstream 2.1.233. ----
@@ -247,6 +265,42 @@ export async function createBillingBlock(
       const promptIndex = String(turnPosition.promptIndex);
       const turnIndex = String(turnPosition.turnIndex);
       text += ` cc_prompt_index=${promptIndex}; cc_turn_index=${turnIndex};`;
+    }
+  }
+
+  if (is358) {
+    const previousMessageId = chain?.previousMessageId;
+    if (
+      previousMessageId !== undefined &&
+      PREVIOUS_MESSAGE_ID_PATTERN.test(previousMessageId)
+    ) {
+      text += ` cc_prev_msg=${previousMessageId};`;
+    }
+    const previousTurnPosition = chain?.previousTurnPosition;
+    if (
+      previousTurnPosition !== undefined &&
+      isTurnPositionValue(previousTurnPosition.promptIndex, 0) &&
+      isTurnPositionValue(previousTurnPosition.turnIndex, 1)
+    ) {
+      text += ` cc_prev_prompt_index=${String(previousTurnPosition.promptIndex)}; cc_prev_turn_index=${String(previousTurnPosition.turnIndex)};`;
+    }
+    if (chain?.scheduledRun === true) {
+      text += " cc_scheduled_run=true;";
+    }
+    if (chain?.exactInput === true) {
+      text += " cc_exact_input=true;";
+    }
+    const sidecar = chain?.sidecar;
+    if (sidecar !== undefined && SIDECAR_PATTERN.test(sidecar)) {
+      text += ` cc_sidecar=${sidecar};`;
+    }
+    const expectCached = chain?.expectCached;
+    if (
+      expectCached !== undefined &&
+      Number.isSafeInteger(expectCached) &&
+      expectCached >= 0
+    ) {
+      text += ` cc_expect_cached=${String(expectCached)};`;
     }
   }
 

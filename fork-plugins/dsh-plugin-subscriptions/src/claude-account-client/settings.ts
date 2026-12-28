@@ -16,7 +16,7 @@
 
 import { claudeAccountFailure, classifyClaudeRefusal } from './failure.js'
 import type { ClaudeAccountFailure } from './failure.js'
-import { claudeAccountProfileFailure, CLAUDE_OAUTH_BETA } from './protocol.js'
+import { CLAUDE_CONTROL_ACCEPT, CLAUDE_OAUTH_BETA, claudeAccountProfileFailure } from './protocol.js'
 import type { ClaudeAccountClientProfile } from './protocol.js'
 import { CLAUDE_SYSTEM_TIMERS, exchangeClaudeRequest } from './wire.js'
 import type {
@@ -293,7 +293,7 @@ export async function readClaudeManagedSettings(
       authorization: `Bearer ${input.accessToken}`,
       'user-agent': input.profile.userAgent,
       'anthropic-beta': CLAUDE_OAUTH_BETA,
-      'accept': 'application/json',
+      'accept': CLAUDE_CONTROL_ACCEPT,
       'cache-control': 'no-cache',
       'pragma': 'no-cache',
       ...validator === undefined ? {} : { 'if-none-match': validator },

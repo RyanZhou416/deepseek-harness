@@ -42,11 +42,13 @@ import {
   assertPolicyRequestShape,
   boundedTwoLevelMap,
   buildClaudeWireRequest,
+  claudeRequestClass,
   mapClaudeWireError,
+  promptTurn,
   sanitizeClaudeSystemPlacement,
   withDropBlock,
 } from './claude-wire.js'
-import type { ClaudeWireContinuation } from './claude-wire.js'
+import type { ClaudeCompactionWireState, ClaudeResponseBeforeCompaction, ClaudeToolDurationSample, ClaudeWireContinuation } from './claude-wire.js'
 import type { ClaudeRecoveryPort } from './claude-session-recovery.js'
 import {
   CLAUDE_REQUEST_RECORD_CONTEXT_REQUIRED,
@@ -106,7 +108,7 @@ import {
   readClaudeErrorBody,
 } from './claude-failure.js'
 import type { ClaudeFailureDecision } from './claude-failure.js'
-import { CLAUDE_PROTOCOL_PROFILE, claudeRoleHeaders } from './claude-protocol.js'
+import { CLAUDE_CONTROL_ACCEPT, CLAUDE_PROTOCOL_PROFILE, CLAUDE_TOKEN_USER_AGENT, claudeRoleHeaders } from './claude-protocol.js'
 import type { ClaudeProtocolProfile } from './claude-protocol.js'
 import { ClaudeProtocolBlockStore } from './claude-protocol-state.js'
 // The maintenance module owns these two input contracts: this route implements them rather than
@@ -572,7 +574,7 @@ async function uploadClaudeFile(
       'anthropic-version': '2023-06-01',
       // The client composes this request's beta list from both registry entries.
       'anthropic-beta': 'files-api-2025-04-14,oauth-2025-04-20',
-      'user-agent': CLAUDE_PLAIN_USER_AGENT,
+      'user-agent': CLAUDE_USER_AGENT,
     },
     body: form,
     ...signal === undefined ? {} : { signal },
@@ -1397,7 +1399,11 @@ async function claudeTokenRequest<T>(
       // A redirect would replay the code or refresh token to another host.
       redirect: 'error',
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: {
+        'content-type': 'application/json',
+        'accept': CLAUDE_CONTROL_ACCEPT,
+        'user-agent': CLAUDE_TOKEN_USER_AGENT,
+      },
       body: JSON.stringify(body),
       signal: controller.signal,
     })
@@ -1530,7 +1536,7 @@ export async function fetchClaudeUsage(
         // Unrecognized clients are aggressively rate-limited on this endpoint,
         // so it presents as the CLI like every other subscription request.
         'user-agent': CLAUDE_USER_AGENT,
-        'accept': 'application/json',
+        'accept': CLAUDE_CONTROL_ACCEPT,
         // The client sends a JSON content type on this request even though it has no body.
         'content-type': 'application/json',
       },
@@ -1765,6 +1771,7 @@ export async function fetchClaudeCatalogue(
   const url = new URL(CLAUDE_PROTOCOL_PROFILE.endpoints.bootstrap)
   url.searchParams.set('entrypoint', CLAUDE_CLI_ENTRYPOINT)
   url.searchParams.set('model', model ?? newestCatalogueModel())
+  url.searchParams.set('program_badges', '1')
   // Claimed before the request is issued: the ticket is durable and carries the account version,
   // so a clear or an identity change that lands while this read is in flight stops it from writing
   // afterwards. A read with no wired state claims no candidate, so the spans then freeze empty
@@ -1783,7 +1790,7 @@ export async function fetchClaudeCatalogue(
       // The client uses its plain `claude-code/<version>` agent on this endpoint, not the
       // transport one.
       'user-agent': CLAUDE_PLAIN_USER_AGENT,
-      'accept': 'application/json',
+      'accept': CLAUDE_CONTROL_ACCEPT,
       ...Object.fromEntries(extraHeaders),
     },
     signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
@@ -2022,6 +2029,96 @@ function claudeStreamRefusalProbe(response: Response): AnthropicRefusalProbe {
  */
 const UNBOUND_REQUEST_RECORD = new ClaudeRequestRecordPort()
 
+/** Timeout bound for one best-effort Grove privacy-notice config read (upstream `E = 3000`). */
+const CLAUDE_GROVE_TIMEOUT_MS = 3_000
+
+/** Result of reading `GET /api/claude_code_grove` for a personal subscription account. */
+export interface ClaudeGroveConfig {
+  /** Whether Grove training-consent is enabled for this account. */
+  readonly groveEnabled: boolean
+  /** Whether the account is currently in the notice grace period, when disclosed. */
+  readonly noticeIsGracePeriod?: boolean
+}
+
+/**
+ * Best-effort read of `GET /api/claude_code_grove` matching Claude Code 2.1.358 (`fn_37053`).
+ * Never throws; returns undefined when unreachable or malformed.
+ * @param accessToken - OAuth bearer token.
+ * @param fetchFn - injectable fetch implementation.
+ * @param signal - optional caller cancellation.
+ * @returns parsed Grove notice config, or undefined on failure.
+ */
+export async function fetchClaudeGrove(
+  accessToken: string,
+  fetchFn: FetchFn = proxiedFetch,
+  signal?: AbortSignal,
+): Promise<ClaudeGroveConfig | undefined> {
+  const timeout = AbortSignal.timeout(CLAUDE_GROVE_TIMEOUT_MS)
+  try {
+    const response = await fetchFn(CLAUDE_PROTOCOL_PROFILE.endpoints.grove, {
+      method: 'GET',
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        ...claudeRoleHeaders('grove'),
+      },
+      signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
+    })
+    if (!response.ok) {
+      await discardClaudeResponse(response)
+      return undefined
+    }
+    const payload = await response.json() as Record<string, unknown>
+    if (typeof payload.grove_enabled !== 'boolean') return undefined
+    return {
+      groveEnabled: payload.grove_enabled,
+      ...typeof payload.notice_is_grace_period === 'boolean'
+        ? { noticeIsGracePeriod: payload.notice_is_grace_period }
+        : {},
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/** Maximum per-session wire telemetry entries retained in memory per adapter instance. */
+const MAX_CLAUDE_SESSION_TELEMETRY = 128
+
+/** Set one entry in a bounded insertion-ordered map, evicting the oldest entry past the cap. */
+function setBoundedSessionEntry<V>(map: Map<string, V>, key: string, value: V): void {
+  map.delete(key)
+  map.set(key, value)
+  while (map.size > MAX_CLAUDE_SESSION_TELEMETRY) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+}
+
+/** Pending tool-use turn recorded when an assistant response ends with tool calls. */
+interface PendingToolTurn {
+  readonly finishedAt: number
+  readonly tools: readonly { readonly id: string; readonly name: string }[]
+}
+
+/** Pending post-compaction anchor armed when a compaction call finishes. */
+interface PendingCompactedTurn {
+  readonly kind: 'auto' | 'manual'
+  readonly responseBeforeCompaction?: ClaudeResponseBeforeCompaction
+}
+
+/** Extract tool-result call ids from the trailing user message, when that message answers tools. */
+function trailingToolResultIds(messages: readonly TranslatableMessage[]): readonly string[] {
+  const last = messages[messages.length - 1]
+  if (last === undefined || last.role !== 'user') return []
+  const ids: string[] = []
+  for (const block of last.content) {
+    if (block.type === 'tool-result' && String(block.toolCallId).length > 0) {
+      ids.push(String(block.toolCallId))
+    }
+  }
+  return ids
+}
+
 /** Claude wire adapter: one instance serves the `claude` provider route. */
 export class ClaudeAdapter extends PoolBackedAdapter {
   protected readonly catalogs: ProviderCatalog
@@ -2029,6 +2126,12 @@ export class ClaudeAdapter extends PoolBackedAdapter {
   private readonly protocolProfile: ClaudeProtocolProfile
   /** Durable record of a refused compatibility profile. */
   private readonly protocolBlocks: ClaudeProtocolBlockStore
+  /** Last main Anthropic `msg_*` id and turn position per session (feeds post-compaction `cc_prev_msg`). */
+  private readonly lastMainResponseBySession = new Map<string, ClaudeResponseBeforeCompaction>()
+  /** One-shot post-compaction header/billing anchor armed after a compaction request succeeds. */
+  private readonly pendingCompactedBySession = new Map<string, PendingCompactedTurn>()
+  /** Pending tool calls from the immediately preceding turn (feeds `x-claude-code-prev-tool-durations`). */
+  private readonly pendingToolTurnBySession = new Map<string, PendingToolTurn>()
 
   constructor(private readonly options: ClaudeAdapterOptions) {
     super(options)
@@ -2448,6 +2551,19 @@ export class ClaudeAdapter extends PoolBackedAdapter {
           { retryDisposition: 'forbid' },
         )
       }
+      const streamClass = claudeRequestClass(options.purpose, options.requestClass)
+      const sessionKey = options.sessionId === undefined
+        ? continuation.prepared.wireSessionId
+        : String(options.sessionId)
+      const turn = promptTurn(options.messages as readonly TranslatableMessage[])
+      let observedMessageId: string | undefined
+      const emittedTools: { readonly id: string; readonly name: string }[] = []
+      // Once the provider accepted the request (2xx), consume one-shot post-compaction and
+      // previous-tool markers so a later turn does not re-emit them.
+      if (streamClass === 'main') {
+        this.pendingCompactedBySession.delete(sessionKey)
+        this.pendingToolTurnBySession.delete(sessionKey)
+      }
       for await (const chunk of streamAnthropic(
         response.body,
         () => { watchdog.pulse() },
@@ -2460,7 +2576,11 @@ export class ClaudeAdapter extends PoolBackedAdapter {
           harnessSessionId: continuation.prepared.harnessSessionId,
           wireSessionId: continuation.prepared.wireSessionId,
         },
+        messageId => { observedMessageId = messageId },
       )) {
+        if (chunk.type === 'block-end' && chunk.block.type === 'tool-call') {
+          emittedTools.push({ id: String(chunk.block.id), name: chunk.block.name })
+        }
         if (chunk.type === 'finish') {
           // A failed turn can arrive as a terminal value rather than a throw. It is still the
           // outcome of this attempt, so the maintenance seam must not be told the attempt
@@ -2474,6 +2594,27 @@ export class ClaudeAdapter extends PoolBackedAdapter {
             ended = claudeFailureError(decision, failed.message, {
               ...failed.status === undefined ? {} : { status: failed.status },
             })
+          } else {
+            if (streamClass === 'main' && observedMessageId !== undefined && turn >= 1) {
+              setBoundedSessionEntry(this.lastMainResponseBySession, sessionKey, {
+                messageId: observedMessageId,
+                promptIndex: turn,
+                turnIndex: turn,
+              })
+            }
+            if (streamClass === 'compaction') {
+              const prior = this.lastMainResponseBySession.get(sessionKey)
+              setBoundedSessionEntry(this.pendingCompactedBySession, sessionKey, {
+                kind: 'auto',
+                ...prior === undefined ? {} : { responseBeforeCompaction: prior },
+              })
+            }
+            if (emittedTools.length > 0) {
+              setBoundedSessionEntry(this.pendingToolTurnBySession, sessionKey, {
+                finishedAt: Date.now(),
+                tools: emittedTools,
+              })
+            }
           }
         } else {
           delivered = true
@@ -2723,6 +2864,28 @@ export class ClaudeAdapter extends PoolBackedAdapter {
    * @param prepared - the identity facts this attempt was prepared under.
    * @returns the request id to chain, or undefined when the history states none.
    */
+  /**
+   * Compute measured tool execution durations for the trailing user `tool_result` turn when
+   * matching `tool_use` calls were observed on the immediately preceding assistant response.
+   * @param sessionKey - per-session key.
+   * @param messages - translated messages for this request.
+   * @returns duration samples, or undefined when this request does not answer recorded tool calls.
+   */
+  private measurePrevToolDurations(
+    sessionKey: string,
+    messages: readonly TranslatableMessage[],
+  ): readonly ClaudeToolDurationSample[] | undefined {
+    const pending = this.pendingToolTurnBySession.get(sessionKey)
+    if (pending === undefined || pending.tools.length === 0) return undefined
+    const resultIds = new Set(trailingToolResultIds(messages))
+    if (resultIds.size === 0) return undefined
+    const matched = pending.tools.filter(tool => resultIds.has(tool.id))
+    if (matched.length === 0) return undefined
+    const elapsedMs = Math.max(0, Date.now() - pending.finishedAt)
+    const perToolMs = Math.max(0, Math.round(elapsedMs / matched.length))
+    return matched.map(tool => ({ toolName: tool.name, durationMs: perToolMs }))
+  }
+
   private previousRequestId(
     messages: readonly ContinuationMessage[],
     prepared: ClaudeContinuationPrepared,
@@ -2791,12 +2954,31 @@ export class ClaudeAdapter extends PoolBackedAdapter {
     const recovering = recoveryState?.armed === true
     let built: BuiltClaudeCodeRequest
     try {
+      const resolvedClass = claudeRequestClass(options.purpose, options.requestClass)
+      const sessionKey = options.sessionId === undefined ? sessionId : String(options.sessionId)
+      const pendingCompacted = resolvedClass === 'main'
+        ? this.pendingCompactedBySession.get(sessionKey)
+        : undefined
+      const compactionState: ClaudeCompactionWireState | undefined = resolvedClass === 'compaction'
+        ? { compactionRequestKind: 'auto' }
+        : pendingCompacted === undefined
+          ? undefined
+          : {
+              contextCompactedKind: pendingCompacted.kind,
+              ...pendingCompacted.responseBeforeCompaction === undefined
+                ? {}
+                : { responseBeforeCompaction: pendingCompacted.responseBeforeCompaction },
+            }
+      const prevToolDurations = this.measurePrevToolDurations(sessionKey, messages)
       // Every continuation fact is explicit: the wire session this span committed, the pin it
       // froze, and the id the retained history's selector chose. The builder decides none of them.
       const wire: ClaudeWireContinuation = {
         sessionId,
         atisPin: continuation.pin.kind === 'token' ? continuation.pin.token : undefined,
         previousRequestId: this.previousRequestId(options.messages, continuation.prepared),
+        ...compactionState === undefined ? {} : { compaction: compactionState },
+        ...prevToolDurations === undefined ? {} : { prevToolDurations },
+        ...resolvedClass === 'subagent' ? { agentId: sessionKey } : {},
       }
       built = await buildClaudeWireRequest(
         options, identitySession, messages, maxTokens, thinking, effort, wire, chainAccount,
