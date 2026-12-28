@@ -405,7 +405,7 @@ const PROFILE_TIMEOUT_MS = 10_000
 
 /** The bound the client puts on a bootstrap read. */
 const BOOTSTRAP_TIMEOUT_MS = 5_000
-export const CLAUDE_SCOPE = 'org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins'
+export const CLAUDE_SCOPE = 'org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins user:privacy_consents:write'
 // `user:plugins` is appended last by the client's own scope assembly when the plugin
 // scope is registered, which it is in production.
 export const CLAUDE_CALLBACK_PATH = '/callback'
@@ -684,10 +684,14 @@ export async function bindClaudeFileIds(
  */
 export const CLAUDE_MANUAL_REDIRECT_URL = 'https://platform.claude.com/oauth/code/callback'
 
+/** Hosted completion page Claude Code 2.1.358 redirects the browser to after loopback callback. */
+export const CLAUDE_SUCCESS_REDIRECT_URL = 'https://platform.claude.com/oauth/code/success?app=claude-code'
+
 /** Static claude flow facts for the OAuth flow engine. */
 export const claudeFlow: FlowSpec = {
   callbackPath: CLAUDE_CALLBACK_PATH,
   manualRedirectUri: CLAUDE_MANUAL_REDIRECT_URL,
+  successRedirectUrl: CLAUDE_SUCCESS_REDIRECT_URL,
   // The redirect URI embeds the port, so it must be an ephemeral one.
   listen: { host: 'localhost', ports: [0] },
   buildAuthorizeUrl({ redirectUri, state, pkce }) {

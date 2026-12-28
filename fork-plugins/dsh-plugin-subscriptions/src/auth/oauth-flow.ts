@@ -36,6 +36,8 @@ export interface FlowSpec {
   callbackPath: string
   /** Provider code-displaying page for cross-device manual login. */
   manualRedirectUri?: string
+  /** Hosted completion page to 302-redirect the browser to after a successful loopback callback. */
+  successRedirectUrl?: string
   listen: ListenSpec
   timeoutMs?: number
   /** Require a pasted callback with matching state for this flow. */
@@ -235,8 +237,13 @@ export class OAuthFlowManager {
         response.end('missing authorization code')
         return
       }
-      response.writeHead(200, { 'content-type': 'text/html' })
-      response.end(SUCCESS_PAGE)
+      if (spec.successRedirectUrl !== undefined) {
+        response.writeHead(302, { location: spec.successRedirectUrl })
+        response.end()
+      } else {
+        response.writeHead(200, { 'content-type': 'text/html' })
+        response.end(SUCCESS_PAGE)
+      }
       settle(undefined, code)
     }
 

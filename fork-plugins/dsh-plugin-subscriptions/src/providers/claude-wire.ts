@@ -266,11 +266,12 @@ export function claude1pRequestClass(
   requestClass: NonNullable<ClaudeCodeRequestInput['requestClass']>,
 ): string {
   switch (requestClass) {
-    case 'main': return 'main'
+    case 'main':
+    case 'compaction':
+      return 'main'
     case 'subagent': return 'blocking-subagent'
     case 'workflow': return 'background-task'
     case 'auxiliary':
-    case 'compaction':
       return 'summary-extraction'
   }
 }

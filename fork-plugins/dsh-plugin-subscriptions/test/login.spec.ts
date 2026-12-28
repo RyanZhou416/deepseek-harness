@@ -155,7 +155,7 @@ test('Claude OAuth parameters match what Claude Code sends', () => {
   assert.equal(CLAUDE_CALLBACK_PATH, '/callback')
   assert.equal(
     CLAUDE_SCOPE,
-    'org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins',
+    'org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins user:privacy_consents:write',
   )
 })
 

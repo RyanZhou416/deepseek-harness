@@ -9,6 +9,7 @@ import {
 import { CLAUDE_POLICY_USER_AGENT } from "../src/providers/claude-route-runtime.js"
 import {
   CLAUDE_ACCOUNT_CLIENT_PROFILE,
+  CLAUDE_ACCOUNT_SCOPES,
   CLAUDE_CLI_USER_AGENT,
 } from "../src/claude-account-client/protocol.js"
 import { exchangeAuthorizationCode } from "../src/claude-account-client/token.js"
@@ -23,11 +24,15 @@ import {
   formatPrevToolDurations,
 } from "../src/providers/claude-wire.js"
 import {
+  CLAUDE_SCOPE,
+  CLAUDE_SUCCESS_REDIRECT_URL,
+  claudeFlow,
   fetchClaudeCatalogue,
   fetchClaudeGrove,
   fetchClaudeUsage,
   refreshClaude,
 } from "../src/providers/claude.js"
+import { OAuthFlowManager } from "../src/auth/oauth-flow.js"
 import type { ClaudeSession } from "../src/auth/store.js"
 import { stampClaudeCchBody } from "../src/transport/claude-cch.js"
 import { streamAnthropic } from "../src/translate/anthropic.js"
@@ -289,7 +294,7 @@ test("P1: auxiliary, subagent, compaction, post-compaction, and prev-tool-durati
   )
   const compH = headerMap(comp.headers)
   assert.equal(compH.get("x-claude-code-request-class"), "compaction")
-  assert.equal(compH.get("x-claude-1p-request-class"), "summary-extraction")
+  assert.equal(compH.get("x-claude-1p-request-class"), "main")
   assert.equal(compH.get("x-cc-compaction-request"), "auto")
   assert.equal(compH.get("x-claude-code-compaction"), "auto")
 
@@ -359,4 +364,27 @@ test("P1: formatPrevToolDurations caps at 32 entries / 4096 chars and streamAnth
     // consume stream
   }
   assert.equal(capturedId, "msg_01Captured42")
+})
+
+test("Login fidelity: 2.1.358 8-scope string and 302 loopback redirect to hosted success page", async () => {
+  const expectedScopes = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins user:privacy_consents:write"
+  assert.equal(CLAUDE_SCOPE, expectedScopes)
+  assert.equal(CLAUDE_ACCOUNT_SCOPES, expectedScopes)
+  assert.equal(CLAUDE_SUCCESS_REDIRECT_URL, "https://platform.claude.com/oauth/code/success?app=claude-code")
+
+  const flows = new OAuthFlowManager()
+  const attempt = await flows.start("claude", claudeFlow)
+  try {
+    const authUrl = new URL(attempt.authorizeUrl)
+    assert.equal(authUrl.searchParams.get("scope"), expectedScopes)
+    const cbUrl = new URL(attempt.redirectUri)
+    cbUrl.searchParams.set("code", "auth-code-358")
+    cbUrl.searchParams.set("state", attempt.state)
+    const response = await fetch(cbUrl.toString(), { redirect: "manual" })
+    assert.equal(response.status, 302)
+    assert.equal(response.headers.get("location"), CLAUDE_SUCCESS_REDIRECT_URL)
+    assert.equal(await attempt.waitCode(), "auth-code-358")
+  } finally {
+    attempt.cancel()
+  }
 })

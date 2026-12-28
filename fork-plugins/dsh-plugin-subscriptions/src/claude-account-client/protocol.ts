@@ -36,7 +36,7 @@ export const CLAUDE_CONTROL_ACCEPT = 'application/json, text/plain, */*'
 export const CLAUDE_OAUTH_BETA = 'oauth-2025-04-20'
 
 /** The scopes the authorize request asks for, in the client's own order. */
-export const CLAUDE_ACCOUNT_SCOPES = 'org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins'
+export const CLAUDE_ACCOUNT_SCOPES = 'org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins user:privacy_consents:write'
 
 /** The authorize-only scope a refresh grant never asks for. */
 export const CLAUDE_REFRESH_EXCLUDED_SCOPE = 'org:create_api_key'
