@@ -18,6 +18,7 @@
 import { fileURLToPath } from 'node:url'
 import { proxiedFetch, proxyAppliesTo } from '../http.js'
 import { BunBridge, DEFAULT_MAX_QUEUED_BYTES, spawnBunChild } from './bridge.js'
+import { stampClaudeCchBody } from './claude-cch.js'
 import { resolveBunRuntime } from './bun-runtime.js'
 import { describeHostClaudeRoute, hostClaudeRoute } from './host-egress.js'
 
@@ -157,8 +158,10 @@ export async function claudeApiFetch(
   init: RequestInit = {},
 ): Promise<Response> {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+  const stampedBody = stampClaudeCchBody(url, init.headers, init.body)
+  const effectiveInit: RequestInit = stampedBody === undefined || stampedBody === init.body ? init : { ...init, body: stampedBody }
   if (!isClaudeMessagesRequest(url) || !bridgeEnabled()) {
-    return proxiedFetch(input, init)
+    return proxiedFetch(input, effectiveInit)
   }
   // The host's mandatory Claude route is a process-wide decision this child cannot be
   // given: it runs its own runtime and the plugin's spawn allowlist carries no such
@@ -188,7 +191,7 @@ export async function claudeApiFetch(
       `the Bun transport child has exited (${failure?.message ?? 'unknown reason'})`,
     )
   }
-  return active.request(url, init)
+  return active.request(url, effectiveInit)
 }
 
 /** Stops the bridge child; called by profile teardown and by tests. */

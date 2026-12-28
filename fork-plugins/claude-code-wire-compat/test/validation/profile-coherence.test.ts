@@ -7,6 +7,7 @@ import {
   CLAUDE_CODE_2_1_233_PROFILE,
   CLAUDE_CODE_2_1_280_PROFILE,
   CLAUDE_CODE_2_1_288_PROFILE,
+  CLAUDE_CODE_2_1_358_PROFILE,
   SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
   buildCanonicalSystem,
   checkBetaVintage,
@@ -23,6 +24,7 @@ const PINNED = [
   ["2.1.233", CLAUDE_CODE_2_1_233_PROFILE],
   ["2.1.280", CLAUDE_CODE_2_1_280_PROFILE],
   ["2.1.288", CLAUDE_CODE_2_1_288_PROFILE],
+  ["2.1.358", CLAUDE_CODE_2_1_358_PROFILE],
 ] as const;
 
 describe("version coherence of pinned profiles", () => {

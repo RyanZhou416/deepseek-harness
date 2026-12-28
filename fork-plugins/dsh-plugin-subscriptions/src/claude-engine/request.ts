@@ -16,7 +16,7 @@
  */
 
 import {
-  CLAUDE_CODE_2_1_288_PROFILE,
+  CLAUDE_CODE_2_1_358_PROFILE,
   ClaudeCodeWireError,
   buildClaudeCodeRequest,
   checkProfileCoherence,
@@ -604,7 +604,7 @@ export type ClaudeEngineBuildResult =
  * @returns the request to hand to a transport, or the typed failure that refuses it.
  */
 export async function buildClaudeEngineRequest(input: ClaudeEngineBuildInput): Promise<ClaudeEngineBuildResult> {
-  const disagreements = checkProfileCoherence(CLAUDE_CODE_2_1_288_PROFILE)
+  const disagreements = checkProfileCoherence(CLAUDE_CODE_2_1_358_PROFILE)
   if (disagreements.length > 0) {
     return { ok: false, failure: { kind: 'incoherent-profile', detail: disagreements.join('; ') } }
   }
@@ -685,7 +685,7 @@ export async function buildClaudeEngineRequest(input: ClaudeEngineBuildInput): P
       ...suppressBetas === undefined ? {} : { suppressBetas },
       clientRequestId: input.clientRequestId,
       stream: true,
-    }, CLAUDE_CODE_2_1_288_PROFILE)
+    }, CLAUDE_CODE_2_1_358_PROFILE)
     const request: ClaudeEngineRequest = {
       url: built.url,
       method: built.method,
@@ -748,7 +748,7 @@ function evidenceOf(
   betaFeatures: readonly string[],
 ): ClaudeEngineRequestEvidence {
   return {
-    profileId: CLAUDE_CODE_2_1_288_PROFILE.id,
+    profileId: CLAUDE_CODE_2_1_358_PROFILE.id,
     url,
     modelFamily,
     betaFeatures: [...betaFeatures],

@@ -1,7 +1,7 @@
 /**
  * The pinned wire profile one Claude subscription account is read under.
  *
- * Every value here is a fixed protocol constant of the analyzed Claude Code 2.1.288 client, not a
+ * Every value here is a fixed protocol constant of the analyzed Claude Code 2.1.358 client, not a
  * deployment setting: the token host receives this account's credentials, so no environment file,
  * page or server answer may choose it. A caller passes the profile explicitly — there is no
  * ambient default — and {@link claudeAccountProfileFailure} rejects a profile whose endpoint
@@ -21,7 +21,7 @@ import type { ClaudeAccountFailure } from './failure.js'
 export const CLAUDE_ACCOUNT_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e'
 
 /** The plain user agent the profile and settings roles carry. */
-export const CLAUDE_PLAIN_USER_AGENT = 'claude-code/2.1.288'
+export const CLAUDE_PLAIN_USER_AGENT = 'claude-code/2.1.358'
 
 /** The OAuth beta the account's own endpoints are read under. */
 export const CLAUDE_OAUTH_BETA = 'oauth-2025-04-20'

@@ -40,6 +40,12 @@ export interface VersionBearingProfile {
  */
 export const BETA_INTRODUCED_IN: ReadonlyMap<string, string> = new Map([
   ["cache-keepalive-2026-09-03", "2.1.288"],
+  ["eager-harp-2026-12-17", "2.1.358"],
+  ["tool-call-token-2026-12-09", "2.1.358"],
+  ["message-threads-2026-12-01", "2.1.358"],
+  ["evaluate-safeguards-tool-host-2026-12-17", "2.1.358"],
+  ["request-tags-2026-08-21", "2.1.358"],
+  ["cyber-verification-status-2026-10-26", "2.1.358"],
 ]);
 
 /**
@@ -52,6 +58,9 @@ export const BETA_REMOVED_IN: ReadonlyMap<string, string> = new Map([
   ["compact-2026-01-12", "2.1.288"],
   ["skills-2025-10-02", "2.1.288"],
   ["user-profiles-2026-03-24", "2.1.288"],
+  ["cache-keepalive-2026-09-03", "2.1.358"],
+  ["prompt-caching-evict-2026-05-12", "2.1.358"],
+  ["mid-conversation-system-2026-04-07", "2.1.358"],
 ]);
 
 /**

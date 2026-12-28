@@ -18,7 +18,7 @@ import type {
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import {
-  CLAUDE_CODE_2_1_288_PROFILE,
+  CLAUDE_CODE_2_1_358_PROFILE,
   isClaude3Model,
   supportsMidConversationSystem as compatSupportsMidConversationSystem,
 } from '@tormentalabs/claude-code-wire-compat'
@@ -30,7 +30,6 @@ import type { PoolAdapter } from './pool.js'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { resolveImages } from '../translate/resolved.js'
 import { assertClaudeRequestBytes, claudeImagePolicy } from './claude-images.js'
-import { desktopClientHeaders } from './claude-desktop.js'
 import { deriveAccountDeviceId, readLocalDeviceFingerprint } from './claude-device.js'
 import type { ResolvedImagePart, TranslatableBlock, TranslatableMessage } from '../translate/resolved.js'
 import {
@@ -355,7 +354,7 @@ function restoredWireSessionId(
 }
 
 /** The entrypoint value the desktop's client reports on this endpoint. */
-const CLAUDE_DESKTOP_ENTRYPOINT = 'claude-desktop'
+const CLAUDE_CLI_ENTRYPOINT = CLAUDE_PROTOCOL_PROFILE.entrypoint
 
 /**
  * The model a listing stands in with.
@@ -369,8 +368,8 @@ const CLAUDE_DESKTOP_ENTRYPOINT = 'claude-desktop'
 function newestCatalogueModel(): string {
   // The release this profile pins adds exactly one model, and that is the one a desktop
   // running it is most likely to be asking about.
-  const models = CLAUDE_CODE_2_1_288_PROFILE.supportedModels
-  if (Object.hasOwn(models, 'claude-sonnet-5-5')) return 'claude-sonnet-5-5'
+  const models = CLAUDE_CODE_2_1_358_PROFILE.supportedModels
+  if (Object.hasOwn(models, 'claude-sonnet-5-6')) return 'claude-sonnet-5-6'
   const ids = Object.keys(models)
   return ids[ids.length - 1] ?? 'claude-opus-5'
 }
@@ -481,7 +480,7 @@ export const claudeRateLimitReset: RateLimitResetReader = (response, body, now) 
  * @returns whether the pinned profile grants the mid-conversation system form.
  */
 export function supportsMidConversationSystem(model: string): boolean {
-  return compatSupportsMidConversationSystem(model, CLAUDE_CODE_2_1_288_PROFILE)
+  return compatSupportsMidConversationSystem(model, CLAUDE_CODE_2_1_358_PROFILE)
 }
 
 /** Files API upload. Official path from the Files HTTP reference. */
@@ -1764,7 +1763,7 @@ export async function fetchClaudeCatalogue(
   // The client always names the entrypoint and the model on this endpoint, so a request
   // without them is a shape it never produces.
   const url = new URL(CLAUDE_PROTOCOL_PROFILE.endpoints.bootstrap)
-  url.searchParams.set('entrypoint', CLAUDE_DESKTOP_ENTRYPOINT)
+  url.searchParams.set('entrypoint', CLAUDE_CLI_ENTRYPOINT)
   url.searchParams.set('model', model ?? newestCatalogueModel())
   // Claimed before the request is issued: the ticket is durable and carries the account version,
   // so a clear or an identity change that lands while this read is in flight stops it from writing
@@ -2048,7 +2047,7 @@ export class ClaudeAdapter extends PoolBackedAdapter {
     const session = await this.options.tokens.session(account)
     return fetchClaudeCatalogue(
       session,
-      Object.entries(desktopClientHeaders()),
+      [],
       this.options.fetchFn,
       signal,
       account,

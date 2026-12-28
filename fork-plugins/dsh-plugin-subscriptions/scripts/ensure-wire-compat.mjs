@@ -14,7 +14,7 @@
  * edit, a fresh clone and a restored artifact all defeat it.
  */
 import { spawnSync } from 'node:child_process'
-import { cpSync, existsSync, lstatSync } from 'node:fs'
+import { cpSync, existsSync, realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -40,8 +40,11 @@ if (result.error !== undefined) {
 }
 if ((result.status ?? 1) === 0) {
   const installed = join(pluginRoot, 'node_modules', '@tormentalabs', 'claude-code-wire-compat')
-  if (existsSync(installed) && !lstatSync(installed).isSymbolicLink()) {
-    cpSync(join(compatRoot, 'dist'), join(installed, 'dist'), { recursive: true, force: true })
+  if (existsSync(installed)) {
+    const resolvedInstalled = realpathSync(installed)
+    if (resolvedInstalled !== realpathSync(compatRoot)) {
+      cpSync(join(compatRoot, 'dist'), join(resolvedInstalled, 'dist'), { recursive: true, force: true })
+    }
   }
 }
 process.exit(result.status ?? 1)

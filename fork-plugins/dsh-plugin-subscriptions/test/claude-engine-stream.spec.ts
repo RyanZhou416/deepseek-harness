@@ -22,7 +22,7 @@ const REQUEST: ClaudeEngineRequest = {
   headers: [['authorization', 'Bearer at-synthetic'], ['content-type', 'application/json']],
   body: '{"model":"claude-opus-4-5"}',
   evidence: {
-    profileId: 'claude-code-2.1.288-sdk-0.128.0',
+    profileId: 'claude-code-2.1.358-sdk-0.128.0',
     url: 'https://api.anthropic.com/v1/messages?beta=true',
     modelFamily: 'opus',
     betaFeatures: [],

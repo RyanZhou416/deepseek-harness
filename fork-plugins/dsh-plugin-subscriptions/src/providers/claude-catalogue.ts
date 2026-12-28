@@ -17,7 +17,7 @@
  * the fast tier, which is the capability the client's own fast-mode gate reads.
  */
 
-import { CLAUDE_CODE_2_1_288_PROFILE } from '@tormentalabs/claude-code-wire-compat'
+import { CLAUDE_CODE_2_1_358_PROFILE } from '@tormentalabs/claude-code-wire-compat'
 import { claudeOneMillionModelId } from './claude-model-limits.js'
 import type { DiscoveredModel } from './common.js'
 
@@ -64,7 +64,7 @@ export interface ClaudeCatalogueOption {
  * @returns one row per pinned profile model id.
  */
 export function claudeBuiltInCatalogue(): DiscoveredModel[] {
-  return Object.entries(CLAUDE_CODE_2_1_288_PROFILE.supportedModels).map(([id, entry]) => ({
+  return Object.entries(CLAUDE_CODE_2_1_358_PROFILE.supportedModels).map(([id, entry]) => ({
     id,
     name: CLAUDE_DISPLAY_NAMES[id] ?? id,
     ...entry.capabilities.includes('fast_mode') ? { fastTier: true } : {},

@@ -145,6 +145,7 @@ required](./docs/protocol/versions/README.md):
   — the previous pin; its profile is still exported and selectable.
 - [Claude Code 2.1.280](./docs/protocol/versions/claude-code-2.1.280-analysis.md)
 - [Claude Code 2.1.288](./docs/protocol/versions/claude-code-2.1.288-analysis.md)
+- [Claude Code 2.1.358](./docs/protocol/versions/claude-code-2.1.358-analysis.md)
   — the release this package's default profile pins; records the build-shape
   change that breaks the old carving rule, nine new betas, three new models,
   and the first wire-visible `thinking` sub-fields since 2.1.222.

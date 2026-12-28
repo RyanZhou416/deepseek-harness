@@ -17,10 +17,9 @@
 
 import { createHash } from 'node:crypto'
 import {
-  CLAUDE_CODE_2_1_288_PROFILE,
+  CLAUDE_CODE_2_1_358_PROFILE,
   checkProfileCoherence,
 } from '@tormentalabs/claude-code-wire-compat'
-import { CLAUDE_DESKTOP_APP_VERSION } from './claude-desktop.js'
 
 /**
  * What a provider rejection is evidence about.
@@ -123,8 +122,8 @@ export interface ClaudeProtocolProfile {
  * another role's target.
  */
 const CLAUDE_ENDPOINTS: ClaudeEndpoints = Object.freeze({
-  messages: CLAUDE_CODE_2_1_288_PROFILE.endpoint,
-  countTokens: CLAUDE_CODE_2_1_288_PROFILE.countTokensEndpoint,
+  messages: CLAUDE_CODE_2_1_358_PROFILE.endpoint,
+  countTokens: CLAUDE_CODE_2_1_358_PROFILE.countTokensEndpoint,
   profile: 'https://api.anthropic.com/api/oauth/profile',
   usage: 'https://api.anthropic.com/api/oauth/usage',
   bootstrap: 'https://api.anthropic.com/api/claude_cli/bootstrap',
@@ -236,19 +235,19 @@ export function resolveClaudeProtocolProfile(
 ): ClaudeProtocolProfile {
   const resolved: ClaudeEndpoints = Object.freeze({ ...CLAUDE_ENDPOINTS, ...endpoints })
   const origin = new URL(resolved.messages).origin
-  const entrypoint = CLAUDE_CODE_2_1_288_PROFILE.entrypoint ?? 'claude-desktop'
+  const entrypoint = CLAUDE_CODE_2_1_358_PROFILE.entrypoint ?? 'cli'
   const profile: ClaudeProtocolProfile = {
-    id: CLAUDE_CODE_2_1_288_PROFILE.id,
+    id: CLAUDE_CODE_2_1_358_PROFILE.id,
     fingerprint: '',
-    cliVersion: CLAUDE_CODE_2_1_288_PROFILE.cliVersion,
-    sdkVersion: CLAUDE_CODE_2_1_288_PROFILE.sdkVersion,
-    desktopAppVersion: CLAUDE_DESKTOP_APP_VERSION,
+    cliVersion: CLAUDE_CODE_2_1_358_PROFILE.cliVersion,
+    sdkVersion: CLAUDE_CODE_2_1_358_PROFILE.sdkVersion,
+    desktopAppVersion: '0',
     origin,
     entrypoint,
-    userAgent: CLAUDE_CODE_2_1_288_PROFILE.userAgent,
-    plainUserAgent: `claude-code/${CLAUDE_CODE_2_1_288_PROFILE.cliVersion}`,
-    anthropicVersion: CLAUDE_CODE_2_1_288_PROFILE.anthropicVersion,
-    provider: CLAUDE_CODE_2_1_288_PROFILE.provider,
+    userAgent: CLAUDE_CODE_2_1_358_PROFILE.userAgent,
+    plainUserAgent: `claude-code/${CLAUDE_CODE_2_1_358_PROFILE.cliVersion}`,
+    anthropicVersion: CLAUDE_CODE_2_1_358_PROFILE.anthropicVersion,
+    provider: CLAUDE_CODE_2_1_358_PROFILE.provider,
     endpoints: resolved,
     headerRoles: CLAUDE_HEADER_ROLES,
   }
@@ -264,7 +263,7 @@ export function resolveClaudeProtocolProfile(
  */
 export const CLAUDE_PROTOCOL_PROFILE: ClaudeProtocolProfile = (() => {
   const profile = resolveClaudeProtocolProfile()
-  const disagreements = checkProfileCoherence(CLAUDE_CODE_2_1_288_PROFILE)
+  const disagreements = checkProfileCoherence(CLAUDE_CODE_2_1_358_PROFILE)
   if (disagreements.length > 0) {
     throw new Error(`claude protocol profile ${profile.id} is incoherent: ${disagreements.join('; ')}`)
   }

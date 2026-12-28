@@ -13,13 +13,12 @@
 
 import { createHash, randomUUID } from 'node:crypto'
 import {
-  CLAUDE_CODE_2_1_288_PROFILE,
+  CLAUDE_CODE_2_1_358_PROFILE,
   ClaudeCodeWireError,
   SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
   buildClaudeCodeRequest,
   supportsMidConversationSystem,
 } from '@tormentalabs/claude-code-wire-compat'
-import { desktopClientHeaders } from './claude-desktop.js'
 import { unifiedRateLimitFor } from './unified-rate-limit.js'
 import type {
   BuiltClaudeCodeRequest,
@@ -372,7 +371,7 @@ export const CLAUDE_CLIENT_ARCH = 'x64'
 export const CLAUDE_CLIENT_RUNTIME = 'node'
 
 /** Runtime version paired with {@link CLAUDE_CLIENT_RUNTIME}, in Node's own spelling. */
-export const CLAUDE_CLIENT_RUNTIME_VERSION = 'v22.19.0'
+export const CLAUDE_CLIENT_RUNTIME_VERSION = 'v26.12.1'
 
 const CLAUDE_EFFORTS = new Set<string>(['low', 'medium', 'high', 'xhigh', 'max'])
 
@@ -719,7 +718,7 @@ export async function buildClaudeWireRequest(
       // The same predicate that decides the beta header, so a mid-conversation system message and
       // its header are always decided together. A suppressing policy turns the predicate off: the
       // message is refused by the caller's own gate rather than degraded into a top-level prompt.
-      supportsMidConversationSystem(options.model, CLAUDE_CODE_2_1_288_PROFILE)
+      supportsMidConversationSystem(options.model, CLAUDE_CODE_2_1_358_PROFILE)
         && resolveSuppressBetas(policy) === undefined,
       dropThinking,
     ),
@@ -773,7 +772,7 @@ export async function buildClaudeWireRequest(
     ...suppressBetas === undefined ? {} : { suppressBetas },
     // The desktop spawns its client with API_TIMEOUT_MS=900000, and the client reports
     // that timeout as x-stainless-timeout; a bare CLI would report 600.
-    stainlessTimeoutSeconds: 900,
+    stainlessTimeoutSeconds: 600,
     stream: true,
     clientRequestId: randomUUID(),
     // An explicit class wins; otherwise the purpose maps compaction and session-title to
@@ -784,12 +783,11 @@ export async function buildClaudeWireRequest(
     // Messages carry the desktop platform/version pair, not the application-only
     // memory profile. These extra headers do not alter the body construction.
     extraHeaders: [
-      ...Object.entries(desktopClientHeaders()) as [string, string][],
       // The client attaches the ATIS token to the requests of the conversation that was
       // handed it. Here that is the account span this request belongs to, frozen at its
       // first request, so nothing sent later in the span can change the value.
       ...atis === undefined ? [] : [['x-cc-atis', atis] as [string, string]],
     ],
-  }, CLAUDE_CODE_2_1_288_PROFILE)
+  }, CLAUDE_CODE_2_1_358_PROFILE)
   return built
 }

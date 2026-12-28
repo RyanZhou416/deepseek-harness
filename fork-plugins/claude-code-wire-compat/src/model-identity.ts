@@ -41,10 +41,13 @@ function dottedToDashedVersion(model: string): string {
  */
 export function normalizeModelId(model: string): string {
   model = dottedToDashedVersion(stripModelMarkers(model).toLowerCase());
+  if (/claude-fable-5-2(?!\d)/.test(model)) return "claude-fable-5-2";
   if (model.includes("claude-fable-5-1")) return "claude-fable-5-1";
   if (model.includes("claude-fable-5")) return "claude-fable-5";
+  if (/claude-mythos-5-2(?!\d)/.test(model)) return "claude-mythos-5-2";
   if (model.includes("claude-mythos-5-1")) return "claude-mythos-5-1";
   if (model.includes("claude-mythos-5")) return "claude-mythos-5";
+  if (/claude-opus-5-6(?!\d)/.test(model)) return "claude-opus-5-6";
   if (model.includes("claude-opus-5-5")) return "claude-opus-5-5";
   if (model.includes("claude-opus-5")) return "claude-opus-5";
   if (model.includes("claude-opus-4-8")) return "claude-opus-4-8";
@@ -54,11 +57,13 @@ export function normalizeModelId(model: string): string {
   if (model.includes("claude-opus-4-1")) return "claude-opus-4-1";
   if (/claude-opus-4(?!-\d(?!\d))/.test(model)) return "claude-opus-4-0";
   // The longer id must precede the shorter one it contains, as upstream orders them.
+  if (/claude-sonnet-5-6(?!\d)/.test(model)) return "claude-sonnet-5-6";
   if (model.includes("claude-sonnet-5-5")) return "claude-sonnet-5-5";
   if (model.includes("claude-sonnet-5")) return "claude-sonnet-5";
   if (model.includes("claude-sonnet-4-6")) return "claude-sonnet-4-6";
   if (model.includes("claude-sonnet-4-5")) return "claude-sonnet-4-5";
   if (/claude-sonnet-4(?!-\d(?!\d))/.test(model)) return "claude-sonnet-4-0";
+  if (/claude-haiku-5-5(?!\d)/.test(model)) return "claude-haiku-5-5";
   if (model.includes("claude-haiku-4-5")) return "claude-haiku-4-5";
   if (model.includes("claude-3-7-sonnet")) return "claude-3-7-sonnet";
   if (model.includes("claude-3-5-sonnet")) return "claude-3-5-sonnet";

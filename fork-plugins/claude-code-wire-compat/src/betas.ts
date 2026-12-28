@@ -13,10 +13,12 @@ import {
 import { BETA_REGISTRY_2_1_233 } from "./profiles/beta-registry-2.1.233.js";
 import { BETA_REGISTRY_2_1_280 } from "./profiles/beta-registry-2.1.280.js";
 import { BETA_REGISTRY_2_1_288 } from "./profiles/beta-registry-2.1.288.js";
+import { BETA_REGISTRY_2_1_358 } from "./profiles/beta-registry-2.1.358.js";
 import { CLAUDE_CODE_2_1_195_PROFILE } from "./profiles/claude-code-2.1.195.js";
 import { CLAUDE_CODE_2_1_233_PROFILE } from "./profiles/claude-code-2.1.233.js";
 import { CLAUDE_CODE_2_1_280_PROFILE } from "./profiles/claude-code-2.1.280.js";
 import { CLAUDE_CODE_2_1_288_PROFILE } from "./profiles/claude-code-2.1.288.js";
+import { CLAUDE_CODE_2_1_358_PROFILE } from "./profiles/claude-code-2.1.358.js";
 
 /*
  * Provenance. The emitted order is a port of the genuine client's base beta set
@@ -72,7 +74,7 @@ export interface ComposableBetaRegistry {
   readonly CONTEXT_MANAGEMENT: BetaRegistryEntry;
   readonly STRUCTURED_OUTPUTS: BetaRegistryEntry;
   readonly PROMPT_CACHING_SCOPE: BetaRegistryEntry;
-  readonly MID_CONVERSATION_SYSTEM: BetaRegistryEntry;
+  readonly MID_CONVERSATION_SYSTEM: { readonly featureKey: string; readonly header: string | null };
   readonly PER_MESSAGE_EFFORT?: BetaRegistryEntry;
   readonly MID_CONV_TOOL_CHANGE?: BetaRegistryEntry;
   readonly MID_CONVERSATION_SYSTEM_CLEAR_AT?: BetaRegistryEntry;
@@ -93,6 +95,7 @@ const PROFILE_BETA_REGISTRIES: ReadonlyMap<string, ComposableBetaRegistry> =
     [CLAUDE_CODE_2_1_233_PROFILE.id, BETA_REGISTRY_2_1_233],
     [CLAUDE_CODE_2_1_280_PROFILE.id, BETA_REGISTRY_2_1_280],
     [CLAUDE_CODE_2_1_288_PROFILE.id, BETA_REGISTRY_2_1_288],
+    [CLAUDE_CODE_2_1_358_PROFILE.id, BETA_REGISTRY_2_1_358],
   ]);
 
 /**
@@ -304,7 +307,7 @@ export function composeBetasWithAudit(
     input.normalizedId,
     profile,
   );
-  if (midConversationSystemFired) {
+  if (midConversationSystemFired && registry.MID_CONVERSATION_SYSTEM.header !== null) {
     out.push(registry.MID_CONVERSATION_SYSTEM.header);
   }
 

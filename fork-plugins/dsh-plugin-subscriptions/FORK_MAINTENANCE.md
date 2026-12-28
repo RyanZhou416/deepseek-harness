@@ -728,3 +728,14 @@ Rebuilt on upstream `main` (`6032ca28`) locked back to the `DSH 0.3.0-rc.1` / `C
   - `pnpm build` (`ensure-wire-compat` + `tsc` + `tsdown`): pass.
   - `pnpm test` (plugin suite): 1238/1238 passed (`codex-auto-reset.spec.ts` 25/25, `cursor.spec.ts` 10/10, `pool.spec.ts` 108/108, `claude-core-*` / `claude-engine-*` / `claude-session-recovery` / `claude-upstream-regressions` all green).
   - `pnpm exec vitest run scripts/fork-plugins-build.spec.ts`: 39/39 passed.
+
+## Claude Code 2.1.358 standalone CLI upgrade + native `cch` checksum (2026-12-28)
+
+- **Standalone CLI 2.1.358 profile** (`CLAUDE_CODE_2_1_358_PROFILE` / `BETA_REGISTRY_2_1_358` in `@tormentalabs/claude-code-wire-compat`):
+  - Identity: `id: "claude-code-2.1.358-sdk-0.128.0"`, `cliVersion: "2.1.358"`, `sdkVersion: "0.128.0"`, `entrypoint: "cli"`, `userAgent: "claude-cli/2.1.358 (external, cli)"`, `plainUserAgent: "claude-code/2.1.358"`, `runtimeVersion: "v26.12.1"`, `stainlessTimeoutSeconds: 600`, `desktopAppVersion: "0"`.
+  - No desktop-shell headers (`anthropic-client-platform` / `anthropic-client-version`) are sent on Messages or bootstrap catalogue requests.
+  - Model catalogue expanded from 21 to **26 models** (adding `claude-haiku-5-5`, `claude-sonnet-5-6`, `claude-opus-5-6`, `claude-fable-5-2`, `claude-mythos-5-2`, all 1M context / 128K output), with matching `normalizeModelId` rungs (guarded with `(?!\d)` so dated suffixes never collide) and `claude-model-limits.ts` entries.
+  - Beta registry updated to 2.1.358 (`fn_2014`, 59 entries): `MID_CONVERSATION_SYSTEM` promoted to GA (headerless `header: null`, `mid-conversation-system-2026-04-07` retired), `PROMPT_CACHING_EVICT` and `CACHE_KEEPALIVE` removed, 20 new gates registered.
+- **Native `cch` XXH64 checksum stamping** (`src/transport/claude-cch.ts`, wired into `src/transport/claude-fetch.ts`):
+  - Reproduces the custom Bun v1.5.0 native HTTP serializer routine: for uncompressed `/v1/messages` requests carrying `anthropic-version`, `"system":[`, and `cch=00000` within 300 bytes, overwrites `00000` in-place with `(xxh64 & 0xfffff).toString(16).padStart(5, "0")` (`seed = 0x4d659218e32a3268`) excluding `"model":"..."`, `"fallbacks":[...]`, `"fallback_credit_token":"..."`, and `"max_tokens":<digits>` (matching exact native comma absorption).
+  - Cross-verified against `Bun.hash.xxHash64` and covered by `test/claude-cch.spec.ts`.

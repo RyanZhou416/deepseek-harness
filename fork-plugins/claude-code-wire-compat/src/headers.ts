@@ -12,6 +12,7 @@ import { CLAUDE_CODE_2_1_195_PROFILE } from "./profiles/claude-code-2.1.195.js";
 import { CLAUDE_CODE_2_1_233_PROFILE } from "./profiles/claude-code-2.1.233.js";
 import { CLAUDE_CODE_2_1_280_PROFILE } from "./profiles/claude-code-2.1.280.js";
 import { CLAUDE_CODE_2_1_288_PROFILE } from "./profiles/claude-code-2.1.288.js";
+import { CLAUDE_CODE_2_1_358_PROFILE } from "./profiles/claude-code-2.1.358.js";
 
 /*
  * Field names exactly as the client writes them on the wire.
@@ -216,6 +217,7 @@ function parseProfile(value: unknown): ClaudeCodeProtocolProfile {
   if (value === CLAUDE_CODE_2_1_233_PROFILE) return CLAUDE_CODE_2_1_233_PROFILE;
   if (value === CLAUDE_CODE_2_1_280_PROFILE) return CLAUDE_CODE_2_1_280_PROFILE;
   if (value === CLAUDE_CODE_2_1_288_PROFILE) return CLAUDE_CODE_2_1_288_PROFILE;
+  if (value === CLAUDE_CODE_2_1_358_PROFILE) return CLAUDE_CODE_2_1_358_PROFILE;
   throw new ClaudeCodeWireError("INVALID_INPUT");
 }
 

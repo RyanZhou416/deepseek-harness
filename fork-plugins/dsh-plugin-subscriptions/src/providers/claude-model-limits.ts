@@ -29,7 +29,7 @@
  */
 
 import {
-  CLAUDE_CODE_2_1_288_PROFILE,
+  CLAUDE_CODE_2_1_358_PROFILE,
   normalizeModelId,
 } from '@tormentalabs/claude-code-wire-compat'
 import type { ClaudeCodeCatalogueEntry } from '@tormentalabs/claude-code-wire-compat'
@@ -65,17 +65,22 @@ export interface ClaudeModelLimits {
 const CLAUDE_DOCUMENTED_LIMITS: Readonly<Partial<Record<string, ClaudeModelLimits>>> = Object.freeze({
   'claude-fable-5': { contextWindow: 1_000_000, maxOutputTokens: 128_000 },
   'claude-fable-5-1': { contextWindow: 1_000_000, maxOutputTokens: 128_000 },
+  'claude-fable-5-2': { contextWindow: 1_000_000, maxOutputTokens: 128_000 },
   'claude-mythos-5': { contextWindow: 1_000_000, maxOutputTokens: 128_000 },
   'claude-mythos-5-1': { contextWindow: 1_000_000, maxOutputTokens: 128_000 },
+  'claude-mythos-5-2': { contextWindow: 1_000_000, maxOutputTokens: 128_000 },
   'claude-opus-4-6': { contextWindow: 1_000_000, maxOutputTokens: 128_000 },
   'claude-opus-4-7': { contextWindow: 1_000_000, maxOutputTokens: 128_000 },
   'claude-opus-4-8': { contextWindow: 1_000_000, maxOutputTokens: 128_000 },
   'claude-opus-5': { contextWindow: 1_000_000, maxOutputTokens: 128_000 },
   'claude-opus-5-5': { contextWindow: 1_000_000, maxOutputTokens: 128_000 },
+  'claude-opus-5-6': { contextWindow: 1_000_000, maxOutputTokens: 128_000 },
   'claude-sonnet-4-6': { contextWindow: 1_000_000, maxOutputTokens: 128_000 },
   'claude-sonnet-5': { contextWindow: 1_000_000, maxOutputTokens: 128_000 },
   'claude-sonnet-5-5': { contextWindow: 1_000_000, maxOutputTokens: 128_000 },
+  'claude-sonnet-5-6': { contextWindow: 1_000_000, maxOutputTokens: 128_000 },
   'claude-haiku-4-5': { contextWindow: 200_000, maxOutputTokens: 64_000 },
+  'claude-haiku-5-5': { contextWindow: 1_000_000, maxOutputTokens: 128_000 },
 })
 
 /**
@@ -149,7 +154,7 @@ export function claudeCatalogueId(model: string): string {
  * @returns the catalogue entry, or undefined for an id the profile does not carry.
  */
 export function claudeCatalogueEntry(model: string): ClaudeCodeCatalogueEntry | undefined {
-  const catalogue = CLAUDE_CODE_2_1_288_PROFILE.supportedModels
+  const catalogue = CLAUDE_CODE_2_1_358_PROFILE.supportedModels
   // A model id is arbitrary text, so the catalogue is asked for an own key: an id spelled like
   // an inherited object member must not resolve to that member.
   const id = claudeCatalogueId(model)

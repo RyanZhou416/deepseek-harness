@@ -131,6 +131,19 @@ encoded it. A profile transcribed from a genuine client binary, as `claude-code-
 was, has no mapping to read: there the version is a single constant in the bundle, and the
 obligation is to confirm that declaration is unique before trusting it.
 
+### Profile `claude-code-2.1.358-sdk-0.128.0`
+
+| Field           | Pinned value                                             |
+| --------------- | -------------------------------------------------------- |
+| Profile id      | `claude-code-2.1.358-sdk-0.128.0`                        |
+| Claude Code CLI | `2.1.358`                                                |
+| Anthropic SDK   | `0.128.0`                                                |
+| Endpoint        | `https://api.anthropic.com/v1/messages?beta=true`        |
+| Build time      | `2026-12-24T01:13:09Z`                                   |
+| Git SHA         | `f6d7097ae9a8616c0119112997c410bb12a086dc`               |
+| Analysis        | `docs/protocol/versions/claude-code-2.1.358-analysis.md` |
+| Profile module  | `src/profiles/claude-code-2.1.358.ts`                    |
+
 ## Conscious and permanent divergences
 
 The behaviours below exist upstream and are **not** ported. They are not gaps to be closed later;

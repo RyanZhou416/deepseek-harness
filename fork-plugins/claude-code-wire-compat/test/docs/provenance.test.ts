@@ -142,6 +142,7 @@ const FIRST_PARTY_PROTOCOL_DOCUMENTS: readonly string[] = [
   "versions/claude-code-2.1.233-analysis.md",
   "versions/claude-code-2.1.280-analysis.md",
   "versions/claude-code-2.1.288-analysis.md",
+  "versions/claude-code-2.1.358-analysis.md",
 ];
 
 const portedDestinations = new Set(

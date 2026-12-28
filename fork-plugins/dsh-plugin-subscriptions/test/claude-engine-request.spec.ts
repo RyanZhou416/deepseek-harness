@@ -18,7 +18,7 @@ function identity(overrides: Partial<ClaudeEngineIdentity> = {}): ClaudeEngineId
     os: 'darwin',
     arch: 'arm64',
     runtime: 'node',
-    runtimeVersion: 'v22.19.0',
+    runtimeVersion: 'v26.12.1',
     ...overrides,
   }
 }
@@ -67,8 +67,8 @@ test('a supported DTO builds one wire request under the caller identity', async 
   // restates it.
   // The pinned 2.1.288 profile is passed to the builder explicitly, so the request a Mac caller
   // sends is the profile this engine reports rather than the package's own default release.
-  assert.match(headers.get('user-agent') ?? '', /2\.1\.288/, 'the pinned profile is the one built')
-  assert.equal(request.evidence.profileId, 'claude-code-2.1.288-sdk-0.128.0')
+  assert.match(headers.get('user-agent') ?? '', /2\.1\.358/, 'the pinned profile is the one built')
+  assert.equal(request.evidence.profileId, 'claude-code-2.1.358-sdk-0.128.0')
   const payload = JSON.parse(request.body) as Record<string, unknown>
   assert.equal(payload['model'], 'claude-opus-4-5')
   assert.equal(payload['max_tokens'], 1024)
@@ -373,8 +373,9 @@ test('a HIPAA policy withholds the mid-conversation betas without touching conte
   assert.ok(ordinary.ok, JSON.stringify(ordinary))
   const ordinarySurface = surface(ordinary.request)
   assert.ok(
-    ordinarySurface.includes('mid-conversation-system-2026-04-07'),
-    'a capable model carries the main beta without a policy',
+    ordinarySurface.includes('mid-conversation-tool-changes-2026-07-01')
+      && ordinarySurface.includes('mid-conversation-system-clear-at-2026-08-21'),
+    'a capable model carries the mid-conversation betas without a policy',
   )
 
   // The taint comes from the policy, not from a top-level system prompt: this body states one and
