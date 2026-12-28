@@ -1,10 +1,9 @@
 /**
  * Generic OAuth authorization-code flow engine: one temporary loopback HTTP
- * server per login attempt receives the provider's redirect, validates the
- * callback `state` on the success and error redirects alike, and yields the
- * authorization `code`. A pasted callback URL or bare code can substitute for
- * the browser redirect (`manual`), and the user can abort (`cancel`). At most
- * one attempt per provider runs at a time.
+ * server per login attempt receives the provider's redirect, validates
+ * `state`, and yields the authorization `code`. A pasted callback URL or bare
+ * code can substitute for the browser redirect (`manual`), and the user can
+ * abort (`cancel`). At most one attempt per provider runs at a time.
  */
 
 import { createServer, type RequestListener, type Server } from 'node:http'
@@ -12,22 +11,22 @@ import type { AddressInfo } from 'node:net'
 import { createPkce, randomHex, randomToken, type PkcePair } from './pkce.js'
 
 /** Default attempt lifetime: three minutes for the user to complete login. */
-const DEFAULT_FLOW_TIMEOUT_MS = 180_000
+export const DEFAULT_FLOW_TIMEOUT_MS = 180_000
 
 /** Where the temporary callback server listens; port 0 asks the OS for an ephemeral port. */
-interface ListenSpec {
+export interface ListenSpec {
   host: string
   /** Tried in order; the first free port wins (covers the codex 1455→1457 fallback). */
   ports: readonly number[]
 }
 
 /** Inputs an authorize-URL builder may need for one attempt. */
-interface AuthorizeInput {
+export interface AuthorizeInput {
   /** Loopback redirect URI pointing at the temporary server. */
   redirectUri: string
   state: string
   pkce: PkcePair
-  /** Random hex nonce; only providers that require one use it. */
+  /** Random nonce; only providers that require one use it. */
   nonce: string
 }
 
@@ -35,18 +34,10 @@ interface AuthorizeInput {
 export interface FlowSpec {
   /** Path the provider redirects to on the loopback server. */
   callbackPath: string
-  /**
-   * The provider's own page that displays an authorization code instead of redirecting to a
-   * machine, when the provider has one.
-   *
-   * A cross-device login cannot use the loopback redirect: the browser runs on another device,
-   * so `localhost` resolves there and the code never reaches this process. This URL is what the
-   * provider offers for exactly that case, and the user pastes the code it shows into the
-   * pending attempt.
-   */
-  manualRedirectUri?: string
   listen: ListenSpec
   timeoutMs?: number
+  /** Require a pasted callback with matching state for this flow. */
+  requireCallbackState?: boolean
   /**
    * Build the provider authorize URL for one attempt.
    * @param input - redirect URI, state, PKCE pair, and nonce minted for this attempt.
@@ -65,6 +56,7 @@ export interface OAuthAttempt {
   readonly pkce: PkcePair
   /** State parameter minted for this attempt (some providers echo it at exchange). */
   readonly state: string
+  readonly nonce: string
   /**
    * Wait for the authorization code from the browser callback or `manual`.
    * @returns the authorization code; rejects on timeout, provider error, or cancel.
@@ -187,19 +179,12 @@ export class OAuthFlowManager {
   /**
    * Start a login attempt: mint PKCE/state, open the loopback callback
    * server, and build the authorize URL.
-   *
-   * In manual mode no loopback server is opened at all — the authorization happens on another
-   * device, so the redirect is the provider's code-displaying page and the only way the code
-   * arrives is the pending attempt's `manual()`.
-   *
    * @param provider - the provider route (one attempt at a time).
    * @param spec - static flow facts for this provider.
-   * @param options - `manual: true` for a cross-device login.
    * @returns the live attempt; its `waitCode()` settles the login.
-   * @throws when an attempt is already running, no callback port is free, or manual mode is
-   *   requested for a provider with no code-displaying page.
+   * @throws when an attempt is already running or no callback port is free.
    */
-  async start(provider: string, spec: FlowSpec, options: { manual?: boolean } = {}): Promise<OAuthAttempt> {
+  async start(provider: string, spec: FlowSpec): Promise<OAuthAttempt> {
     if (this.attempts.has(provider)) {
       throw new Error(`a ${provider} login attempt is already in progress`)
     }
@@ -207,7 +192,7 @@ export class OAuthFlowManager {
       redirectUri: '',
       state: randomToken(32),
       pkce: createPkce(),
-      nonce: randomHex(8),
+      nonce: randomHex(32),
     }
     const timeoutMs = spec.timeoutMs ?? DEFAULT_FLOW_TIMEOUT_MS
 
@@ -228,17 +213,24 @@ export class OAuthFlowManager {
         response.end('not found')
         return
       }
-      if (url.searchParams.get('state') !== input.state) {
-        // A stray or replayed redirect must not kill the real attempt.
+      const matchingState = url.searchParams.get('state') === input.state
+      if (!matchingState && spec.requireCallbackState) {
         response.writeHead(400, { 'content-type': 'text/plain' })
         response.end('state mismatch')
         return
       }
       const errorDescription = url.searchParams.get('error_description') ?? url.searchParams.get('error')
       if (errorDescription !== null) {
+        const detail = spec.requireCallbackState ? 'Google sign-in was denied or cancelled. Start sign-in again.' : errorDescription
         response.writeHead(200, { 'content-type': 'text/html' })
-        response.end(failurePage(errorDescription))
-        settle(new Error(`authorization failed: ${errorDescription}`))
+        response.end(failurePage(detail))
+        settle(new Error(`authorization failed: ${detail}`))
+        return
+      }
+      if (!matchingState) {
+        // A stray or replayed redirect must not kill the real attempt.
+        response.writeHead(400, { 'content-type': 'text/plain' })
+        response.end('state mismatch')
         return
       }
       const code = url.searchParams.get('code')
@@ -265,17 +257,9 @@ export class OAuthFlowManager {
       else if (code !== undefined) resolveCode(code)
     }
 
-    if (options.manual === true) {
-      const manualRedirectUri = spec.manualRedirectUri
-      if (manualRedirectUri === undefined) {
-        throw new Error(`the ${provider} login has no cross-device mode; use the browser flow`)
-      }
-      input.redirectUri = manualRedirectUri
-    } else {
-      const bound = await listen(handler, spec.listen)
-      servers = bound.servers
-      input.redirectUri = `http://${spec.listen.host}:${bound.port}${spec.callbackPath}`
-    }
+    const bound = await listen(handler, spec.listen)
+    servers = bound.servers
+    input.redirectUri = `http://${spec.listen.host}:${bound.port}${spec.callbackPath}`
 
     timer = setTimeout(() => {
       settle(new Error(`login timed out after ${Math.round(timeoutMs / 1000)}s`))
@@ -287,6 +271,7 @@ export class OAuthFlowManager {
       redirectUri: input.redirectUri,
       pkce: input.pkce,
       state: input.state,
+      nonce: input.nonce,
       waitCode: () => codePromise,
       manual(rawInput: string) {
         if (settled) throw new Error(`the ${provider} login attempt already finished`)
@@ -295,30 +280,22 @@ export class OAuthFlowManager {
         let pastedState: string | undefined
         if (/^https?:\/\//i.test(trimmed)) {
           const url = new URL(trimmed)
+          if (spec.requireCallbackState && url.origin + url.pathname !== input.redirectUri) {
+            throw new Error('Paste the full callback URL for this sign-in attempt')
+          }
           code = url.searchParams.get('code') ?? undefined
           pastedState = url.searchParams.get('state') ?? undefined
-        } else if (trimmed.includes('code=')) {
+        } else if (!spec.requireCallbackState && trimmed.includes('code=')) {
           const params = new URLSearchParams(trimmed)
           code = params.get('code') ?? undefined
           pastedState = params.get('state') ?? undefined
-        } else if (trimmed.includes('#')) {
-          // The provider's code page shows `<code>#<state>`, so the state travels with the code.
-          // Only the first separator splits them: a state is never expected to contain one.
-          const separator = trimmed.indexOf('#')
-          const codeHalf = trimmed.slice(0, separator)
-          const stateHalf = trimmed.slice(separator + 1)
-          if (codeHalf.length === 0 || stateHalf.length === 0) {
-            throw new Error('the pasted value is missing its code or its state half')
-          }
-          code = codeHalf
-          pastedState = stateHalf
         } else if (trimmed.length > 0 && !/\s/.test(trimmed)) {
           code = trimmed
         }
         if (code === undefined || code.length === 0) {
           throw new Error('no authorization code found in the pasted input')
         }
-        if (pastedState !== undefined && pastedState !== input.state) {
+        if ((spec.requireCallbackState || pastedState !== undefined) && pastedState !== input.state) {
           throw new Error('state mismatch: the pasted URL belongs to a different login attempt')
         }
         settle(undefined, code)

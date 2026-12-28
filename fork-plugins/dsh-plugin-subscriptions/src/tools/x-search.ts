@@ -14,14 +14,14 @@ import type { FetchFn } from '../providers/common.js'
 import { proxiedFetch } from '../http.js'
 
 /** Endpoint the search request is posted to. */
-const X_SEARCH_URL = 'https://api.x.ai/v1/responses'
+export const X_SEARCH_URL = 'https://api.x.ai/v1/responses'
 /** Grok model the search runs on (a catalog model of the grok provider). */
-const X_SEARCH_MODEL = 'grok-4'
+export const X_SEARCH_MODEL = 'grok-4'
 /** xAI caps each handle filter list at ten entries. */
 const MAX_HANDLES = 10
 
 /** Dependencies of the `x_search` tool. */
-interface XSearchToolOptions {
+export interface XSearchToolOptions {
   /** Grok session source; a missing session throws the log-in hint. */
   tokens: AccountTokenManager<GrokSession>
   /** Fetch implementation (injectable for tests). */

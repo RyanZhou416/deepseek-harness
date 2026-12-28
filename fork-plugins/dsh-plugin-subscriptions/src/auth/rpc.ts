@@ -13,13 +13,30 @@ import type { RpcResult } from '../compat.js'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { PROVIDER_IDS, type ProviderId } from './store.js'
-import { CLAUDE_CREDENTIAL_MODES, isClaudeCredentialMode } from './claude-credential-ownership.js'
-import type { ClaudeCredentialMode } from './claude-credential-ownership.js'
-import type { SpeedTier } from '../model-defaults.js'
-import type { ProviderUsage, ResetCreditConsumeResult, ResetCreditList } from '../providers/common.js'
-import type { ProxyConfigView, ProxyDraft, ProxyInput, ProxyTestResult } from '../http.js'
-import type { ControlRequirements } from '../claude-core/control-requirements.js'
-import type { ClaudeRecoveryController } from '../providers/claude-session-recovery.js'
+import type { ProviderUsage } from '../providers/common.js'
+import type { ResetConsumeOutcome } from '../providers/reset-redemption.js'
+import type { GoogleAiUltraCredentials } from '../providers/google-ai-ultra-oauth.js'
+import { isProxyMode, type ProxyConfigView, type ProxyDraft, type ProxyInput, type ProxyMode, type ProxyTestResult } from '../http.js'
+import type { CliVersion } from '../providers/npm-cli-version.js'
+import type { TrackedProvider } from '../usage/constants.js'
+import {
+  DASHBOARD_RANGES,
+  UsageQueryRejected,
+  type AccountUsagePayload,
+  type DashboardRange,
+  type UsageDashboardPayload,
+  type UsageHistoryController,
+} from '../usage/usage-rpc.js'
+import { isTrackedProvider } from '../usage/window-tracker.js'
+import { UsageUnavailable } from '../usage/service.js'
+import { VIEW_KINDS } from '../usage/window-view.js'
+
+/** Internal endpoint dispatcher used after the host authenticates an exact Fetch route. */
+export type SubscriptionsRpcHandler = (
+  endpoint: string,
+  payload: unknown,
+  signal: AbortSignal,
+) => Promise<RpcResult<unknown>>
 
 /**
  * Endpoint-name prefix under the shared `/api` channel: endpoint `status`
@@ -32,16 +49,29 @@ export const SUBSCRIPTIONS_AUTH_PREFIX = 'subscriptions-auth.'
  * Every endpoint {@link dispatch} answers; each gets one exact Fetch route.
  * Kept in one place so the route table and the switch cannot drift apart.
  */
-const SUBSCRIPTIONS_AUTH_ENDPOINTS = [
-  'providerSettings', 'setProviderSettings',
-  'status', 'login', 'manual', 'cancel', 'logout', 'setDefault', 'setCredentialOwnership', 'usage',
-  'resetCredits', 'consumeResetCredit',
-  'image', 'video',
+export const SUBSCRIPTIONS_AUTH_ENDPOINTS = [
+  'providerSettings', 'setProviderSettings', 'setGoogleOAuth',
+  'status', 'login', 'saveKey', 'manual', 'cancel', 'logout', 'setDefault', 'usage',
+  'image', 'video', 'prepareReset', 'consumeReset',
   'speed', 'setSpeed',
+  'setPoolCooldown',
   'proxyGet', 'proxySet', 'proxyTest',
-  'setModelDefault',
-  'claudeRecover',
+  'modelDefaults', 'setModelDefault',
+  'usageDashboard', 'accountUsage', 'clearUsageHistory',
 ] as const
+
+/**
+ * The Settings page's pool-cooldown switch: the effective value and the write
+ * path behind it. The plugin owns persistence, so a profile that only edits
+ * YAML keeps working; headless compositions get no controller and the
+ * endpoint is simply not answered.
+ */
+export interface PoolCooldownController {
+  /** Whether failures are currently remembered and skipped. */
+  get(): boolean
+  /** Persist the choice and apply it to the live pools. */
+  set(enabled: boolean): Promise<void>
+}
 
 /** Media types the attachment store accepts (ImageMediaType). */
 const IMAGE_MEDIA_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const
@@ -61,395 +91,26 @@ export interface VideoBytesResult {
 /** Bare MP4 file names the `video` endpoint accepts (no path separators). */
 const VIDEO_NAME_PATTERN = /^[\w.-]+\.mp4$/
 
-/** One model's speed choice: standard routing or the fast (priority) tier. */
-export type { SpeedTier }
+/** One session's speed choice: standard routing or the fast (priority) tier. */
+export type SpeedTier = 'standard' | 'fast'
 
-/** `speed` endpoint value: one model's stored tier plus the visibility list. */
+/** `speed` endpoint value: the session's choice plus the visibility list. */
 export interface SpeedState {
-  /** The stored tier for the requested model (default `standard`). */
+  /** Explicit session speed, or the subagent's model default when supplied. */
   tier: SpeedTier
-  /** Fast-capable ids for the requested provider; Codex includes its independent account rows. */
+  /** Model ids with fast mode: Codex models whose catalog advertises the fast tier, and Claude fast mode models. */
   fastModels: string[]
 }
 
-/** Speed state the RPC handler delegates to (the durable per-model store). */
+/** Session overrides plus persisted subagent model defaults. */
 export interface SpeedController {
-  /** Current speed state for one provider's model: its stored tier and the fast-capable models. */
-  speed(provider: ProviderId, model: string): Promise<SpeedState>
-  /** Store one provider's model tier; `standard` clears the stored entry. */
-  setSpeed(provider: ProviderId, model: string, tier: SpeedTier): Promise<void>
+  /** Pass the current Codex or Claude model to resolve its remembered speed or a subagent default. */
+  speed(sessionId: string, model?: string): Promise<SpeedState>
+  /** Set the session override and remember it for this model across restarts when supplied. */
+  setSpeed(sessionId: string, tier: SpeedTier, model?: string): Promise<void>
 }
 
-/**
- * Fixed reason codes a credential dimension may carry. A closed set, so no
- * provider or transport text can reach the client through this field.
- */
-export type CredentialCode = 'REAUTH_REQUIRED'
-
-/**
- * Credential dimension of one account: whether the stored authorization can
- * serve a request at all. Independent of quota and protocol state. The states
- * mirror the account-maintenance owner's own closed set, so the projection
- * reports exactly what that owner decided.
- */
-export interface CredentialStatus {
-  state:
-    /** A stored credential exists and nothing is wrong with it. */
-    | 'ready'
-    /** A refresh cycle is running for this account. */
-    | 'refreshing'
-    /** The provider permanently refused the credential; a user login is required. */
-    | 'reauth_required'
-    /** No credential is stored. */
-    | 'missing'
-    /** Expiry is unknown, so no deadline can be scheduled. */
-    | 'unknown-expiry'
-    /** The credential's source is externally owned, so this plugin does not renew it on a timer. */
-    | 'maintenance-unsupported'
-    /**
-     * The credential's source is externally owned and this plugin may still refresh it and
-     * write the rotation back through the pre-existing path; coordination with that external
-     * holder is not proven, so the same grant may be spent twice.
-     */
-    | 'external-coordination-unproven'
-  /** Fixed reason code; absent for a usable credential. */
-  code?: CredentialCode
-  /** Epoch ms the parking record expires, when the source stated one; absent means unknown. */
-  until?: number
-  /** Epoch ms the owner may next run its credential check. */
-  nextCheckAt?: number
-}
-
-/** Fixed reason codes an availability dimension may carry. */
-export type AvailabilityCode =
-  | 'QUOTA_EXHAUSTED'
-  | 'RATE_LIMITED'
-  | 'ENFORCEMENT_REFUSAL'
-  | 'PROVIDER_UNAVAILABLE'
-  | 'REQUEST_TIMEOUT'
-  | 'MODEL_UNAVAILABLE'
-  | 'PROVIDER_ERROR'
-
-/**
- * Availability dimension of one account: a quota window, a transient provider
- * failure, or a refusal the provider aimed at this identity. Never merged with
- * the credential dimension, so "sign-in expired" cannot render as a cooldown.
- */
-export interface AvailabilityStatus {
-  /** `refused` is a stated refusal, which is not a waitable cooldown. */
-  state: 'available' | 'cooling' | 'transient' | 'refused'
-  /** Fixed reason code; absent for `available`. */
-  code?: AvailabilityCode
-  /** Epoch ms the parking record expires; absent means the recovery time is unknown. */
-  until?: number
-}
-
-/** Fixed reason codes a protocol dimension may carry. */
-export type ProtocolCode = 'CLIENT_VERSION_UNSUPPORTED' | 'UNSUPPORTED_RESPONSE'
-
-/**
- * Protocol-compatibility dimension of the account's frozen wire profile. A
- * version refusal is not cleared by a re-login or a quota reset.
- */
-export interface ProtocolStatus {
-  state: 'current' | 'upgrade_required' | 'unsupported_response'
-  /** Fixed reason code; absent for `current`. */
-  code?: ProtocolCode
-  /** Protocol-configuration id/fingerprint the state belongs to. */
-  profileId?: string
-  /** Epoch ms the state was first observed. */
-  since?: number
-}
-
-/**
- * Account-profile freshness dimension. `stale`/`unavailable` describe the
- * cached profile only and never claim the credential became invalid.
- */
-export interface ProfileStatus {
-  state: 'fresh' | 'stale' | 'missing' | 'unavailable'
-  /** Epoch ms the retained profile was captured. */
-  capturedAt?: number
-  /** Whether the retained profile carries every field the current protocol requires. */
-  complete?: boolean
-}
-
-/** Fixed reason codes a managed-policy dimension may carry, from its own blockers. */
-export type PolicyCode = 'POLICY_UNSUPPORTED' | 'POLICY_INVALID_VALUE' | 'POLICY_CONSENT_REQUIRED'
-
-/** The operation scope a managed-policy restriction or blocker reaches. */
-export type PolicyScope = 'tool' | 'model' | 'mcp' | 'execution' | 'network' | 'unknown'
-
-/**
- * Managed-policy dimension of one account. `blocked` is the state an
- * unsupported or unapplied restriction leaves: the operations it affects stay
- * suspended rather than silently continuing.
- */
-export interface PolicyStatus {
-  state: 'ineligible' | 'loading' | 'current' | 'stale' | 'unavailable' | 'consent-required' | 'blocked'
-  /** Fixed code of the first blocker; absent while no restriction blocks an operation. */
-  code?: PolicyCode
-  /** The operations or models the state applies to; absent means the whole account. */
-  scope?: PolicyScope
-  /** Epoch ms the retained policy snapshot was fetched. */
-  fetchedAt?: number
-}
-
-/** Fixed reason codes a Claude policy-limits dimension may carry. */
-export type PolicyLimitsCode =
-  /** The read could not use the stored credential. Whether that credential is still valid is the credential dimension's fact, not this one. */
-  | 'CREDENTIAL_UNAVAILABLE'
-  /** The provider refused the credential for this read. */
-  | 'AUTH_REJECTED'
-  /** The read failed at the transport or status level. */
-  | 'REQUEST_FAILED'
-  /** The response did not satisfy the pinned `policy_limits` envelope. */
-  | 'PARSE_FAILED'
-  /** This plugin's own response-size bound stopped the read; the provider stated no restriction. */
-  | 'RESPONSE_OVER_LIMIT'
-
-/**
- * Fixed blocker codes a policy-limits dimension may carry, the owner's own
- * closed set. While any is in force every verdict is refused, so a restriction
- * this build could not re-state never leaves an operation silently allowed.
- */
-export type PolicyLimitsBlocker =
-  /** The durable store exists but cannot be trusted; a restriction may have been lost. */
-  | 'policy_limits_state_unavailable'
-  /** The stored document stated restriction keys this build cannot re-state. */
-  | 'policy_limits_unknown_keys'
-  /** The stored document named core skills, whose names are not retained. */
-  | 'policy_limits_core_skills_unstored'
-  /** The stored document's taints did not all normalize, so its taint set is incomplete. */
-  | 'policy_limits_lossy_taints'
-
-/** The monitoring notice the owner holds, already normalized and bounded by the core's parse. */
-export interface PolicyLimitsOwnerNotice {
-  readonly text: string
-  /** The url the server stated, or `null` for none. */
-  readonly url: string | null
-}
-
-/**
- * The monitoring notice the client renders. Its text is displayed as text, and
- * its url is a destination the user opens deliberately: the client links it and
- * never fetches it.
- */
-export interface PolicyLimitsNotice {
-  /** The notice text, normalized and bounded by the core's parse. */
-  text: string
-  /** The notice's https url, when the server stated a usable one. */
-  url?: string
-}
-
-/**
- * Claude `policy_limits` dimension of one account: whether this build holds a
- * limits document and what that document refuses. Independent of the
- * managed-settings {@link PolicyStatus} — separate documents, separate owners,
- * neither replacing the other.
- *
- * Only fixed codes, counts, booleans and the normalized notice cross to the
- * client: the adopted document, its `defaults`, its core-skill names and its
- * taint values stay on the host, counts replace the key lists, the control
- * obligations arrive as this build's own fixed tri-state, and the notice arrives
- * as its own text rather than as a document member.
- */
-export interface PolicyLimitsStatus {
-  /**
-   * `ineligible` is an eligibility refusal, never a document that came back
-   * empty; `blocked` is a restriction in force, never a quota state.
-   */
-  state: 'ineligible' | 'loading' | 'current' | 'stale' | 'unavailable' | 'blocked'
-  /** Fixed reason code; absent when the state alone states the outcome. */
-  code?: PolicyLimitsCode
-  /** Fixed blockers in force; absent while the document is enforced as stated. */
-  blockers?: readonly PolicyLimitsBlocker[]
-  /** Epoch ms the retained document was fetched; absent when none was ever adopted. */
-  fetchedAt?: number
-  /** How many registered keys this build cannot enforce exactly; absent when there are none. */
-  unknownCount?: number
-  /** How many keys the retained document refuses; the key names themselves are not sent. */
-  deniedCount?: number
-  /** How many compliance taints are in force; the taint values themselves are not sent. */
-  taintCount?: number
-  /** How many configured capabilities this build does not provide; absent when there are none. */
-  unsupportedScopeCount?: number
-  /**
-   * The control obligations the document in force states, when it states any. The owner's own
-   * tri-state answers whether each is in force, and `unsupportedActiveControls` names the ones
-   * in force that this build provides no capability for. Nothing here refuses an operation.
-   */
-  controlRequirements?: ControlRequirements
-  /**
-   * Whether a monitoring notice is in force. A notice restricts no key, so this
-   * is a display fact: {@link PolicyLimitsStatus.noticeContent} carries its text
-   * once this process has read it.
-   */
-  notice?: boolean
-  /**
-   * The notice's text and url, when this process read them. Absent while only
-   * the notice's existence is retained, which the client states as text it has
-   * not read rather than as no notice.
-   */
-  noticeContent?: PolicyLimitsNotice
-  /**
-   * What the verdicts are answered from: a document this process confirmed
-   * (`live`), one kept through a failed read or restored from the durable store
-   * (`stale`), or nothing at all (`none`, where the no-live-policy order
-   * answers).
-   */
-  fallback: 'live' | 'stale' | 'none'
-}
-
-/**
- * The policy-limits owner's own status, as {@link projectPolicyLimits} reads
- * it. Only these members are consulted, so no adopted document, default value,
- * core-skill name, taint value or notice text can reach the client through this
- * path.
- */
-export interface PolicyLimitsOwnerStatus {
-  readonly state: PolicyLimitsStatus['state']
-  /** The owner's own reason text; it never reaches the client verbatim. */
-  readonly reason: string
-  readonly fallback: PolicyLimitsStatus['fallback']
-  readonly fetchedAt?: number
-  /** Keys the live document refused; the client receives their count only. */
-  readonly deniedKeys?: readonly string[]
-  /** The fixed failure the last read produced, when it failed. Only its fixed sub-reason is read. */
-  readonly failure?: { readonly reason?: string }
-  /** The owner's blockers in force, as its own fixed codes. */
-  readonly blockers?: readonly string[]
-  /** Whether a monitoring notice is in force; its text arrives through the notice argument. */
-  readonly notice?: boolean
-  /** The compliance taints in force; the client receives their count only. */
-  readonly taints?: readonly string[]
-  /** Capabilities the document configures that this build does not provide; only their count is read. */
-  readonly unsupportedScopes?: readonly { readonly scope: string; readonly reason: string }[]
-  /** The control obligations the document in force states, when it states any. */
-  readonly controlRequirements?: ControlRequirements
-}
-
-/**
- * The owner's reason vocabulary, mapped onto the codes the client localizes. A
- * reason outside this map contributes no code rather than its own text.
- */
-const POLICY_LIMITS_REASON_CODES: Readonly<Record<string, PolicyLimitsCode>> = Object.freeze({
-  credential_unavailable: 'CREDENTIAL_UNAVAILABLE',
-  auth_failed: 'AUTH_REJECTED',
-  request_failed: 'REQUEST_FAILED',
-  read_failed: 'REQUEST_FAILED',
-  parse_failed: 'PARSE_FAILED',
-  body_over_limit: 'RESPONSE_OVER_LIMIT',
-})
-
-/** Every blocker code that may cross, in the order the owner's own union declares them. */
-const POLICY_LIMITS_BLOCKERS: readonly PolicyLimitsBlocker[] = Object.freeze([
-  'policy_limits_state_unavailable',
-  'policy_limits_unknown_keys',
-  'policy_limits_core_skills_unstored',
-  'policy_limits_lossy_taints',
-])
-
-/** Map one owner reason onto its fixed code; an unmapped reason carries none. */
-function policyLimitsCode(reason: string | undefined): PolicyLimitsCode | undefined {
-  if (reason === undefined || !Object.hasOwn(POLICY_LIMITS_REASON_CODES, reason)) return undefined
-  return POLICY_LIMITS_REASON_CODES[reason]
-}
-
-/**
- * Filter the owner's blockers down to the codes this contract carries, dropping
- * anything else rather than forwarding it as text.
- * @param reported - the blocker codes the owner reported, when it reported any.
- * @returns the carried blocker codes, empty when the owner reported none.
- */
-function policyLimitsBlockers(reported: readonly string[] | undefined): readonly PolicyLimitsBlocker[] {
-  return (reported ?? []).filter(
-    (code): code is PolicyLimitsBlocker => (POLICY_LIMITS_BLOCKERS as readonly string[]).includes(code),
-  )
-}
-
-/**
- * Project the owner's notice onto the client's copy of it.
- * @param notice - the owner's notice, when this process read one.
- * @returns the notice with an https url, or undefined when there is none to show.
- */
-function policyLimitsNotice(notice: PolicyLimitsOwnerNotice | undefined): PolicyLimitsNotice | undefined {
-  if (notice === undefined) return undefined
-  const url = notice.url !== null && notice.url.startsWith('https://') ? notice.url : undefined
-  return { text: notice.text, ...url === undefined ? {} : { url } }
-}
-
-/**
- * Project the policy-limits owner's status onto the client's dimension.
- *
- * The owner's reason is free-form text, its denied keys and taints carry remote
- * values, and a notice carries remote prose and a destination, so each is
- * mapped: a reason reaches the client only as a fixed code, a key list and a
- * taint list only as counts, and a notice only through {@link policyLimitsNotice}.
- * The control obligations cross as their own closed triple of this build's own
- * fixed values, never as the server's key names.
- * @param status - the owner's status for one account, or undefined when it holds none.
- * @param unsupported - the owner's unmapped-key gaps for that account, when it reports any.
- * @param notice - the owner's notice for that account, when its text was read.
- * @returns the projected dimension, or undefined so the client omits it instead
- *   of reporting it healthy.
- */
-export function projectPolicyLimits(
-  status: PolicyLimitsOwnerStatus | undefined,
-  unsupported: readonly { readonly key: string; readonly reason: string }[] = [],
-  notice: PolicyLimitsOwnerNotice | undefined = undefined,
-): PolicyLimitsStatus | undefined {
-  if (status === undefined) return undefined
-  const code = policyLimitsCode(status.failure?.reason) ?? policyLimitsCode(status.reason)
-  const blockers = policyLimitsBlockers(status.blockers)
-  const deniedCount = status.deniedKeys?.length ?? 0
-  const taintCount = status.taints?.length ?? 0
-  const scopeCount = status.unsupportedScopes?.length ?? 0
-  const controls = status.controlRequirements
-  const controlRequirements = controls === undefined ? undefined : {
-    trustedDevices: controls.trustedDevices,
-    webSearchMcpIsolation: controls.webSearchMcpIsolation,
-    unsupportedActiveControls: controls.unsupportedActiveControls,
-  }
-  const content = policyLimitsNotice(notice)
-  return {
-    state: status.state,
-    fallback: status.fallback,
-    ...code === undefined ? {} : { code },
-    ...blockers.length === 0 ? {} : { blockers },
-    ...status.fetchedAt === undefined ? {} : { fetchedAt: status.fetchedAt },
-    ...unsupported.length === 0 ? {} : { unknownCount: unsupported.length },
-    ...deniedCount === 0 ? {} : { deniedCount },
-    ...taintCount === 0 ? {} : { taintCount },
-    ...scopeCount === 0 ? {} : { unsupportedScopeCount: scopeCount },
-    ...controlRequirements === undefined ? {} : { controlRequirements },
-    ...status.notice === true ? { notice: true } : {},
-    ...content === undefined ? {} : { noticeContent: content },
-  }
-}
-
-/**
- * How one Claude account's credential is owned, as the Settings surface reports it.
- *
- * This is provenance and write authority only: `firstPartyOAuth` is a separate fact, and the
- * mode never decides whether an organization policy applies.
- */
-export interface CredentialOwnershipStatus {
-  /** The stored or inferred ownership mode. */
-  mode: 'legacy-writeback' | 'read-only-import' | 'independent-oauth'
-  /** Whether a store outside this plugin holds the credential. */
-  external: boolean
-  /**
-   * Present only for `legacy-writeback`: this plugin may spend the same refresh grant the
-   * external holder spends, and coordination with that holder is not proven.
-   */
-  coordinationUnproven?: true
-}
-
-/**
- * Every independent state one account is reported in. Each dimension is
- * computed by its own owner; a dimension whose owner has nothing to report is
- * omitted rather than defaulted to a healthy value.
- */
+/** One logged-in account, as rendered by the Settings page. */
 export interface AccountStatus {
   /** Stable account key (store identity). */
   key: string
@@ -461,87 +122,38 @@ export interface AccountStatus {
   plan?: string
   /** Whether direct (non-pool) routes serve this account. */
   isDefault: boolean
-  /** Credential dimension. Always reported: it is what the account roster itself proves. */
-  credential: CredentialStatus
-  /**
-   * Credential ownership, reported for routes that have the concept (Claude only). Absent
-   * everywhere else, where there is no mode to state.
-   */
-  credentialOwnership?: CredentialOwnershipStatus
-  /** Quota / temporary availability; absent while nothing has parked this account. */
-  availability?: AvailabilityStatus
-  /** Protocol compatibility of the frozen profile; absent for routes without one. */
-  protocol?: ProtocolStatus
-  /** Account-profile freshness; absent for routes without profile maintenance. */
-  profile?: ProfileStatus
-  /** Managed policy; absent until eligibility for this account was evaluated. */
-  policy?: PolicyStatus
-  /** Claude policy limits; absent while no owner reports this account. */
-  policyLimits?: PolicyLimitsStatus
+  /** Qwen only: whether a live console session for quota reads is linked. */
+  quotaLinked?: boolean
 }
-
-/** The provider operation a recorded failure belongs to. */
-export type ProviderOperation = 'login' | 'import' | 'logout' | 'status'
-
-/**
- * Fixed code describing one recorded provider-operation failure. Closed set:
- * the client renders its own localized copy per code, so no server text is
- * stored or shown.
- */
-export type ProviderFailureCode =
-  | 'CANCELLED'
-  | 'CREDENTIALS_UNAVAILABLE'
-  | 'CREDENTIALS_REJECTED'
-  | 'PROVIDER_REJECTED'
-  | 'NETWORK'
-  | 'TIMEOUT'
-  | 'INVALID_RESPONSE'
-  | 'UNKNOWN'
-
-/** One recorded provider-operation failure, in allowlisted fields only. */
-export interface ProviderOperationFailure {
-  /** Fixed failure code. */
-  code: ProviderFailureCode
-  /** Operation the failure belongs to. */
-  operation: ProviderOperation
-  /** Epoch ms the failure was recorded. */
-  at: number
-  /** HTTP status the provider answered with, when it sent one. */
-  status?: number
-  /** The provider's own error code (e.g. OAuth `invalid_grant`), never a message. */
-  providerCode?: string
-  /** Earliest instant a retry is accepted, when the provider stated one. */
-  retryAt?: number
-}
-
-/** Fixed code naming why this plugin refused to register one provider route. */
-export type ProviderUnavailableCode =
-  /** The Host build does not declare the failure-recovery contract the route requires. */
-  | 'CLAUDE_HOST_INCOMPATIBLE'
 
 /** Login state of one provider, as rendered by the Settings page. */
 export interface ProviderStatus {
+  /** Saved picker visibility, attached by the status RPC from local preferences. */
+  visibleModels?: string[]
+  displayName?: string
+  /** Saved Settings override fields. The secret itself is write-only. */
+  oauthClientId?: string
+  oauthClientSecretSet?: boolean
+  oauthConfigured?: boolean
+  oauthSource?: GoogleAiUltraCredentials['source']
+  oauthError?: string
   /** Whether a login attempt is currently waiting for its code. */
   busy: boolean
   /** Logged-in accounts, default first. */
   accounts: AccountStatus[]
-  /**
-   * The last failed operation, shown until the next success on that provider.
-   * Replaces a free-text detail line: the client localizes it from {@link ProviderFailureCode}.
-   */
-  lastError?: ProviderOperationFailure
-  /**
-   * Present when this plugin refused to register the route for this Host, so
-   * the card can state why instead of showing an unexplained logged-out route.
-   */
-  unavailable?: ProviderUnavailableCode
+  /** The last login error, shown until the next success. */
+  detail?: string
+  /** Qwen only: whether a console session for quota reads is linked. */
+  quotaLinked?: boolean
+  /** The CLI version this route presents (Codex, Claude), and where it came from. */
+  clientVersion?: CliVersion
 }
 
 /** How a Claude login should acquire credentials (other providers ignore it). */
-export type LoginMethod = 'oauth' | 'keychain' | 'manual'
+export type LoginMethod = 'oauth' | 'keychain'
 
 /** Proxy config operations behind the `proxyGet/proxySet/proxyTest` endpoints. */
-interface ProxyConfigController {
+export interface ProxyConfigController {
   /** Current proxy configuration (secrets omitted). */
   get(): Promise<ProxyConfigView>
   /** Validate, persist, and apply one config. */
@@ -550,19 +162,60 @@ interface ProxyConfigController {
   test(payload: { url?: string; proxy?: ProxyDraft }): Promise<ProxyTestResult>
 }
 
+/** One model's default-effort picker state, as rendered by the Settings page. */
+export interface ModelDefaultView {
+  /** Wire model id. */
+  id: string
+  /** Human-readable display name. */
+  name: string
+  /** Advertised effort levels, in catalog order (empty when the model has no reasoning). */
+  efforts: { id: string; name: string }[]
+  /** The user-configured default effort, when set. */
+  configured?: string
+}
+
+/** One provider's default-effort picker state. */
+export interface ModelDefaultsCatalog {
+  /** The subscription provider route. */
+  provider: ProviderId
+  /** Models the picker can configure, in catalog order. */
+  models: ModelDefaultView[]
+}
+
+/** Per-account catalog returned by providerSettings, including providers without usage APIs. */
+export interface ProviderAccountCatalog {
+  key: string
+  /** Original identity; the editable alias lives in settings.accounts[key].alias. */
+  label: string
+  models: { id: string; name: string }[]
+  unavailable?: boolean
+}
+
 /** Provider and account preference operations behind providerSettings/setProviderSettings. */
-interface ProviderSettingsController {
-  get(provider: ProviderId, force: boolean, refresh?: boolean): Promise<unknown>
+export type GoogleOAuthView = Pick<ProviderStatus, 'oauthClientId' | 'oauthClientSecretSet' | 'oauthConfigured' | 'oauthSource' | 'oauthError'>
+
+export interface ProviderSettingsController {
+  /** Local preferences only: status must not fetch a model catalog. */
+  displayName?(provider: ProviderId): string | undefined
+  /** Local picker selection, without triggering model discovery. */
+  visibleModels?(provider: ProviderId): string[] | undefined
+  googleOAuth?(): GoogleOAuthView
+  setGoogleOAuth?(input: { clientId?: string; clientSecret?: string; clear?: boolean }): Promise<void>
+  get(provider: ProviderId, force: boolean): Promise<unknown>
   set(provider: ProviderId, settings: unknown): Promise<void>
 }
 
 export interface ModelDefaultsController {
+  /** Per-provider picker state for the Settings page. */
+  catalog(force?: boolean): Promise<ModelDefaultsCatalog[]>
   /** Set one model's configured default effort; undefined clears the override. */
   set(provider: ProviderId, model: string, effort: string | undefined): Promise<void>
 }
 
 /** Provider-agnostic auth operations the RPC handler delegates to. */
 export interface AuthController {
+  prepareReset?(account: string, signal: AbortSignal): Promise<unknown>
+  consumeReset?(account: string, ticket: string, signal: AbortSignal): Promise<ResetConsumeOutcome>
   /** Current status of one provider. */
   status(provider: ProviderId): Promise<ProviderStatus>
   /**
@@ -575,7 +228,13 @@ export interface AuthController {
    *   (copilot) also return the `userCode` the user types at that URL.
    * @throws when an attempt is already running for this provider.
    */
-  login(provider: ProviderId, method?: LoginMethod): Promise<{ authorizeUrl: string; userCode?: string }>
+  login(provider: ProviderId, method?: LoginMethod, account?: string): Promise<{ authorizeUrl: string; userCode?: string }>
+  /**
+   * Store one provider API key (Qwen 千问AI平台 has no OAuth). Other providers
+   * reject the call: their credentials come from the browser flow.
+   * @throws when the provider or key is not accepted.
+   */
+  saveKey(provider: ProviderId, key: string): Promise<void>
   /**
    * Feed a pasted callback URL or bare code into the pending attempt.
    * @throws when no attempt is pending or the input is unusable.
@@ -584,57 +243,20 @@ export interface AuthController {
   /** Abort the pending attempt; a no-op when none is pending. */
   cancel(provider: ProviderId): Promise<void>
   /** Delete one account's stored session. */
-  logout(provider: ProviderId, account: string): Promise<void>
+  logout(provider: ProviderId, account: string, revoke?: boolean): Promise<void | string>
   /** Pin the account direct (non-pool) routes serve. */
   setDefault(provider: ProviderId, account: string): Promise<void>
   /**
-   * Persist one Claude account's credential-ownership mode.
-   *
-   * The mode decides who may rotate the credential: only `legacy-writeback` may spend the
-   * shared refresh grant and write back, and only `independent-oauth` runs this plugin's own
-   * renewal timer. Moving between the two external modes is a setting this call may persist;
-   * `independent-oauth` is not, because it means this plugin holds its own authorization, which
-   * only the browser sign-in flow can produce.
-   * @param riskAcknowledged - the caller's explicit statement that it showed the
-   *   legacy-writeback risk and the user accepted it. Enforced by this server rather than
-   *   trusted from a client, so no caller of the channel can move an account onto the
-   *   grant-spending mode without stating it.
-   * @throws BadRequest when the account is unknown, the requested conversion is refused, or a
-   *   real conversion onto legacy-writeback arrives without the risk acknowledgement.
-   */
-  setCredentialOwnership(
-    provider: ProviderId,
-    account: string,
-    mode: ClaudeCredentialMode,
-    riskAcknowledged: boolean,
-  ): Promise<void>
-  /**
-   * Local subscription usage snapshot for one account. Plain reads never query
-   * the provider; missing data is reported through cache metadata, not as zero usage.
+   * Current subscription usage of one account.
    * @param signal - caller cancellation from the RPC transport.
-   * @param force - explicitly refresh even a fresh success; failure cooldown still applies.
-   * @param refresh - allow a scoped refresh only if the cached data needs one.
-   * @returns the retained usage and freshness metadata, or `{ supported: false }`.
-   * @throws on caller cancellation or a credential failure during an explicit refresh.
+   * @param force - bypass a fresh cached snapshot for an honest re-check
+   *   (the manual Refresh button); a live failure cooldown still applies.
+   * @param resetPoolHealth - clear inference cooldowns on force (defaults to
+   *   true for existing Settings callers); quota-only badge refreshes pass false.
+   * @returns `{ supported: false }` when the provider has no usage endpoint.
+   * @throws when logged out or the usage lookup fails.
    */
-  usage(provider: ProviderId, account: string, signal: AbortSignal, force?: boolean, refresh?: boolean): Promise<ProviderUsage>
-  /**
-   * Banked ChatGPT reset credits for one account. Other providers answer
-   * `{ supported: false }` and make no network call.
-   * @param force - bypass a fresh cached list. A live failure cooldown still applies.
-   */
-  listResetCredits(provider: ProviderId, account: string, signal: AbortSignal, force?: boolean): Promise<ResetCreditList>
-  /**
-   * Spend one ChatGPT reset credit. The request id is the caller's idempotency
-   * key and is forwarded unchanged.
-   */
-  consumeResetCredit(
-    provider: ProviderId,
-    account: string,
-    creditId: string,
-    redeemRequestId: string,
-    signal: AbortSignal,
-  ): Promise<ResetCreditConsumeResult>
+  usage(provider: ProviderId, account: string, signal: AbortSignal, force?: boolean, resetPoolHealth?: boolean): Promise<ProviderUsage>
   /**
    * Read one image attachment's bytes for inline display.
    * @param ref - the full durable reference (`readImage` verifies against it).
@@ -657,6 +279,12 @@ export interface AuthController {
 /** Payload carried no usable provider id — an RPC client bug, not a server failure. */
 export class BadRequest extends Error {}
 
+/** A provider the endpoint does not serve: usage statistics for Copilot. */
+export class Unsupported extends Error {}
+
+/** Kinds a usage query may name; whether the account reports it is checked by the controller. */
+const USAGE_QUERY_KINDS: readonly string[] = VIEW_KINDS
+
 /**
  * Structural face of `connection.fetch.register` shared by both dsh lines.
  * The 0.1.2-alpha typings list only `GET`/`HEAD` methods and no
@@ -673,7 +301,6 @@ interface FetchRouteCompat {
 }
 
 type FetchRegisterCompat = (route: FetchRouteCompat) => () => Promise<void>
-type FetchRpcHandler = (endpoint: string, payload: unknown, signal: AbortSignal) => Promise<RpcResult<unknown>>
 
 /** Connection `client-request` envelope, as the browser rpc caller sends it. */
 interface ClientRequestEnvelope {
@@ -702,7 +329,7 @@ function serverResponse(rpcId: string, result: RpcResult<unknown>): Response {
  * `rpc.call('/api', 'subscriptions-auth.<endpoint>', payload)` keeps working
  * unchanged on the browser side.
  */
-function fetchRouteFor(endpoint: string, handler: FetchRpcHandler): FetchRouteCompat {
+function fetchRouteFor(endpoint: string, handler: SubscriptionsRpcHandler): FetchRouteCompat {
   const method = `${SUBSCRIPTIONS_AUTH_PREFIX}${endpoint}`
   return {
     path: `/api/${method}`,
@@ -747,10 +374,13 @@ function ok(value: unknown): RpcResult<unknown> {
 
 function failure(error: unknown): RpcResult<unknown> {
   const message = error instanceof Error ? error.message : String(error)
-  if (error instanceof BadRequest) {
+  if (error instanceof BadRequest || error instanceof UsageQueryRejected) {
     // The issues array is zod-shaped upstream; this channel validates by hand.
     return { ok: false, error: { code: 'bad-request', message, details: { issues: [] } } }
   }
+  if (error instanceof Unsupported) return { ok: false, error: { code: 'unsupported', message, details: {} } }
+  // Usage tracking off in this process, or no reader: a state, not a server fault.
+  if (error instanceof UsageUnavailable) return { ok: false, error: { code: 'unavailable', message, details: {} } }
   return { ok: false, error: { code: 'internal', message, details: {} } }
 }
 
@@ -761,6 +391,79 @@ function readProvider(payload: unknown): ProviderId {
     throw new BadRequest(`payload.provider must be one of ${PROVIDER_IDS.join(', ')}`)
   }
   return provider as ProviderId
+}
+
+/** A subscription provider with usage statistics. */
+function readUsageProvider(payload: unknown): TrackedProvider {
+  const provider = readProvider(payload)
+  if (!isTrackedProvider(provider)) throw new Unsupported(`usage statistics are not supported for ${provider}`)
+  return provider
+}
+
+/** Validate the `accountUsage` payload before checking it against the account's windows. */
+function readAccountUsage(payload: unknown): AccountUsagePayload {
+  const provider = readUsageProvider(payload)
+  const record = payload as Record<string, unknown>
+  const { account, kind, scope, label, at } = record
+  if (account !== undefined && (typeof account !== 'string' || account.length === 0)) throw new BadRequest('payload.account must be a non-empty string when present')
+  if (kind !== undefined && (typeof kind !== 'string' || !USAGE_QUERY_KINDS.includes(kind))) {
+    throw new BadRequest(`payload.kind must be one of ${USAGE_QUERY_KINDS.join(', ')} when present`)
+  }
+  if (scope !== undefined && (typeof scope !== 'string' || scope.length === 0)) throw new BadRequest('payload.scope must be a non-empty string when present')
+  if (scope !== undefined && kind === undefined) throw new BadRequest('payload.scope needs payload.kind')
+  if (label !== undefined && (typeof label !== 'string' || label.length === 0)) throw new BadRequest('payload.label must be a non-empty string when present')
+  if (label !== undefined && kind === undefined) throw new BadRequest('payload.label needs payload.kind')
+  if (at !== undefined && (typeof at !== 'number' || !Number.isFinite(at))) throw new BadRequest('payload.at must be a finite number when present')
+  return {
+    provider,
+    ...account === undefined ? {} : { account: account as string },
+    ...kind === undefined ? {} : { kind: kind as NonNullable<AccountUsagePayload['kind']> },
+    ...scope === undefined ? {} : { scope: scope as string },
+    ...label === undefined ? {} : { label: label as string },
+    ...at === undefined ? {} : { at: at as number },
+  }
+}
+
+/** Validate the `usageDashboard` payload's optional filters and range. */
+function readUsageDashboard(payload: unknown): UsageDashboardPayload {
+  if (payload === undefined || payload === null) return {}
+  if (typeof payload !== 'object' || Array.isArray(payload)) throw new BadRequest('payload must be an object')
+  const record = payload as Record<string, unknown>
+  const { provider, account, range } = record
+  let parsedProvider: TrackedProvider | 'all' | undefined
+  if (provider !== undefined) {
+    if (provider === 'all') parsedProvider = 'all'
+    else parsedProvider = readUsageProvider({ provider })
+  }
+  if (account !== undefined && (typeof account !== 'string' || account.length === 0)) {
+    throw new BadRequest('payload.account must be a non-empty string when present')
+  }
+  if (range !== undefined && (typeof range !== 'string' || !(DASHBOARD_RANGES as readonly string[]).includes(range))) {
+    throw new BadRequest(`payload.range must be one of ${DASHBOARD_RANGES.join(', ')} when present`)
+  }
+  return {
+    ...parsedProvider === undefined ? {} : { provider: parsedProvider },
+    ...account === undefined ? {} : { account: account as string },
+    ...range === undefined ? {} : { range: range as DashboardRange },
+  }
+}
+
+/** `clearUsageHistory`: `'all'` or one tracked provider (Copilot is unsupported whatever `confirm` says), then `confirm: true` exactly. */
+function readClearUsage(payload: unknown): TrackedProvider | 'all' {
+  if (typeof payload !== 'object' || payload === null) throw new BadRequest('payload must be an object')
+  const record = payload as Record<string, unknown>
+  const provider = record.provider === 'all' ? 'all' : readUsageProvider(payload)
+  if (record.confirm !== true) throw new BadRequest('payload.confirm must be true')
+  return provider
+}
+
+function readOptionalString(payload: unknown, field: string): string | undefined {
+  const value = (payload as Record<string, unknown>)[field]
+  if (value === undefined) return undefined
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new BadRequest(`payload.${field} must be a non-empty string when present`)
+  }
+  return value
 }
 
 function readString(payload: unknown, field: string): string {
@@ -795,43 +498,10 @@ function readLoginMethod(payload: unknown, provider: ProviderId): LoginMethod | 
   const method = (payload as Record<string, unknown>).method
   if (method === undefined) return undefined
   if (provider !== 'claude') throw new BadRequest('payload.method is only valid for claude')
-  if (method !== 'oauth' && method !== 'keychain' && method !== 'manual') {
-    throw new BadRequest('payload.method must be "oauth", "keychain", or "manual"')
+  if (method !== 'oauth' && method !== 'keychain') {
+    throw new BadRequest('payload.method must be "oauth" or "keychain"')
   }
   return method
-}
-
-/**
- * Validate the `setCredentialOwnership` endpoint's target mode.
- *
- * An unrecognized value is refused here rather than stored: the mode decides who may spend a
- * shared refresh grant, so it is never inferred from a string this build does not implement.
- * @param payload - the endpoint payload.
- * @returns the target mode.
- */
-function readCredentialOwnershipMode(payload: unknown): ClaudeCredentialMode {
-  const mode = (payload as Record<string, unknown>).mode
-  if (!isClaudeCredentialMode(mode)) {
-    throw new BadRequest(`payload.mode must be one of ${CLAUDE_CREDENTIAL_MODES.join(', ')}`)
-  }
-  return mode
-}
-
-/**
- * Validate the `setCredentialOwnership` endpoint's risk acknowledgement.
- *
- * Absent reads as "not acknowledged": the server's own rule refuses a conversion onto
- * legacy-writeback without it, so a caller that omits the field can never rely on a client's
- * dialog having been shown.
- * @param payload - the endpoint payload.
- * @returns the caller's acknowledgement.
- */
-function readCredentialOwnershipRiskAcknowledged(payload: unknown): boolean {
-  if (typeof payload !== 'object' || payload === null) return false
-  const value = (payload as Record<string, unknown>).riskAcknowledged
-  if (value === undefined) return false
-  if (typeof value !== 'boolean') throw new BadRequest('payload.riskAcknowledged must be a boolean when present')
-  return value
 }
 
 /** Validate the `setSpeed` endpoint's tier. */
@@ -841,15 +511,6 @@ function readSpeedTier(payload: unknown): SpeedTier {
     throw new BadRequest('payload.tier must be "standard" or "fast"')
   }
   return tier
-}
-
-/**
- * Validate the model both speed endpoints address. The caller resolves the
- * session's current model, so the payload names the provider route and the
- * wire model id the stored tier belongs to.
- */
-function readSpeedTarget(payload: unknown): { provider: ProviderId; model: string } {
-  return { provider: readProvider(payload), model: readString(payload, 'model') }
 }
 
 /** Validate the `image` endpoint's payload into a full attachment reference. */
@@ -898,56 +559,44 @@ function readVideoName(payload: unknown): string {
   return name
 }
 
-/** Same shape as {@link isCodexResetCreditId}. Checked before the provider is contacted. */
-const RESET_CREDIT_ID = /^[\x21-\x7E]{1,256}$/
-/** Same shape as {@link isCodexRedeemRequestId}. */
-const REDEEM_REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-
-/** Validate a consume call. A bad id fails here, before any credit is spent. */
-function readConsumeResetCredit(payload: unknown): {
-  provider: ProviderId
-  account: string
-  creditId: string
-  redeemRequestId: string
-} {
-  const provider = readProvider(payload)
-  const account = readString(payload, 'account')
-  const creditId = readString(payload, 'creditId')
-  const redeemRequestId = readString(payload, 'redeemRequestId')
-  if (!RESET_CREDIT_ID.test(creditId)) throw new BadRequest('payload.creditId is not a reset credit id')
-  if (!REDEEM_REQUEST_ID.test(redeemRequestId)) throw new BadRequest('payload.redeemRequestId must be a UUID')
-  return { provider, account, creditId, redeemRequestId }
-}
-
 /** Validate the usage/model catalog endpoints' optional force flag. */
 function readForce(payload: unknown): boolean {
-  return readRefreshFlag(payload, 'force')
+  if (typeof payload !== 'object' || payload === null) return false
+  const force = (payload as Record<string, unknown>).force
+  if (force === undefined) return false
+  if (typeof force !== 'boolean') throw new BadRequest('payload.force must be a boolean when present')
+  return force
 }
 
-/** The session a recovery command targets is stated by the caller, never inferred. */
+/** Optional opt-out of the legacy forced-refresh inference health reset. */
+function readResetPoolHealth(payload: unknown): boolean {
+  const value = (payload as Record<string, unknown>).resetPoolHealth
+  if (value === undefined) return true
+  if (typeof value !== 'boolean') throw new BadRequest('payload.resetPoolHealth must be a boolean when present')
+  return value
+}
+
+/** Validate the session id both speed endpoints carry. */
 function readSessionId(payload: unknown): string {
   if (typeof payload !== 'object' || payload === null) throw new BadRequest('payload must be an object')
-  const sessionId = (payload as Record<string, unknown>).sessionId
-  if (typeof sessionId !== 'string' || sessionId.length === 0) {
-    throw new BadRequest('payload.sessionId must be a non-empty string')
-  }
-  return sessionId
-}
-
-/** Refresh flags are validated at the RPC boundary, never inferred from truthiness. */
-function readRefreshFlag(payload: unknown, key: 'force' | 'refresh'): boolean {
-  if (typeof payload !== 'object' || payload === null) return false
-  const value = (payload as Record<string, unknown>)[key]
-  if (value === undefined) return false
-  if (typeof value !== 'boolean') throw new BadRequest(`payload.${key} must be a boolean when present`)
-  return value
+  return readString(payload, 'sessionId')
 }
 
 /** Validate a `proxySet` payload into a shape `ProxyInput` accepts. */
 function readProxyInput(payload: unknown): ProxyInput {
   if (typeof payload !== 'object' || payload === null) throw new BadRequest('payload must be an object')
   const record = payload as Record<string, unknown>
-  if (typeof record.enabled !== 'boolean') throw new BadRequest('payload.enabled must be a boolean')
+  let mode: ProxyMode | undefined
+  if (record.mode !== undefined) {
+    if (!isProxyMode(record.mode)) throw new BadRequest('payload.mode must be "off", "manual", or "auto" when present')
+    mode = record.mode
+  }
+  let enabled: boolean | undefined
+  if (record.enabled !== undefined) {
+    if (typeof record.enabled !== 'boolean') throw new BadRequest('payload.enabled must be a boolean when present')
+    enabled = record.enabled
+  }
+  if (mode === undefined && enabled === undefined) throw new BadRequest('payload.mode or payload.enabled is required')
   if (typeof record.url !== 'string') throw new BadRequest('payload.url must be a string')
   let username: string | undefined
   if (record.username !== undefined) {
@@ -969,7 +618,8 @@ function readProxyInput(payload: unknown): ProxyInput {
     bypass = record.bypass
   }
   return {
-    enabled: record.enabled,
+    ...mode === undefined ? {} : { mode },
+    ...enabled === undefined ? {} : { enabled },
     url: record.url,
     ...username === undefined ? {} : { username },
     ...password === undefined ? {} : { password },
@@ -1030,36 +680,84 @@ async function dispatch(
   payload: unknown,
   signal: AbortSignal,
   providerSettings?: ProviderSettingsController,
-  recovery?: ClaudeRecoveryController,
+  usageHistory?: UsageHistoryController,
+  poolCooldown?: PoolCooldownController,
 ): Promise<RpcResult<unknown>> {
   switch (endpoint) {
+    case 'usageDashboard': {
+      const input = readUsageDashboard(payload)
+      if (usageHistory === undefined) throw new UsageUnavailable('usage history is unavailable')
+      return ok(await usageHistory.usageDashboard(input))
+    }
+    case 'accountUsage': {
+      const input = readAccountUsage(payload)
+      if (usageHistory === undefined) throw new UsageUnavailable('usage history is unavailable')
+      return ok(await usageHistory.accountUsage(input))
+    }
+    case 'clearUsageHistory': {
+      const provider = readClearUsage(payload)
+      if (usageHistory === undefined) throw new UsageUnavailable('usage history is unavailable')
+      return ok(await usageHistory.clearUsageHistory(provider))
+    }
     case 'providerSettings':
       if (!providerSettings) throw new BadRequest('provider settings are unavailable')
-      return ok(await providerSettings.get(readProvider(payload), readForce(payload), readRefreshFlag(payload, 'refresh')))
+      return ok(await providerSettings.get(readProvider(payload), readForce(payload)))
     case 'setProviderSettings': {
       if (!providerSettings) throw new BadRequest('provider settings are unavailable')
       const provider = readProvider(payload)
       await providerSettings.set(provider, (payload as Record<string, unknown>).settings)
       return ok({ ok: true })
     }
+    case 'setGoogleOAuth': {
+      if (!providerSettings?.setGoogleOAuth) throw new BadRequest('Google AI Ultra OAuth settings are unavailable')
+      if (readProvider(payload) !== 'google-ai-ultra') throw new BadRequest('Google AI Ultra OAuth settings require provider google-ai-ultra')
+      const { clientId, clientSecret, clear } = payload as Record<string, unknown>
+      if ((clear !== undefined && typeof clear !== 'boolean')
+        || (clientId !== undefined && typeof clientId !== 'string')
+        || (clientSecret !== undefined && typeof clientSecret !== 'string')) {
+        throw new BadRequest('Invalid Google AI Ultra OAuth settings')
+      }
+      await providerSettings.setGoogleOAuth({
+        ...(typeof clientId === 'string' ? { clientId } : {}),
+        ...(typeof clientSecret === 'string' ? { clientSecret } : {}),
+        ...(clear === true ? { clear } : {}),
+      })
+      return ok(providerSettings.googleOAuth?.() ?? {})
+    }
     case 'status': {
       // One provider's failure (a corrupt store entry, a broken flow) must not
-      // blind the whole page: it degrades to a fixed failure code on that
-      // provider while the others still report their real status. The thrown
-      // text stays on the server: a status read is not an operation the user
-      // asked for, and its message may quote a store path or provider body.
+      // blind the whole page: it degrades to an error detail on that provider
+      // while the others still report their real status.
       const entries = await Promise.all(PROVIDER_IDS.map(
-        async provider => [provider, await controller.status(provider).catch(() => ({
+        async provider => [provider, await controller.status(provider).catch((error: unknown) => ({
           busy: false,
           accounts: [],
-          lastError: { code: 'UNKNOWN', operation: 'status', at: Date.now() },
+          detail: error instanceof Error ? error.message : String(error),
         }) satisfies ProviderStatus)] as const,
       ))
-      return ok({ providers: Object.fromEntries(entries) })
+      return ok({ providers: Object.fromEntries(entries.map(([provider, status]) => {
+        const displayName = providerSettings?.displayName?.(provider)
+        const visibleModels = providerSettings?.visibleModels?.(provider)
+        return [provider, { ...status, ...(displayName ? { displayName } : {}),
+          ...(visibleModels === undefined ? {} : { visibleModels }),
+          ...(provider === 'google-ai-ultra' ? providerSettings?.googleOAuth?.() : {}) }]
+      })), ...(poolCooldown === undefined ? {} : { poolCooldown: poolCooldown.get() }) })
+    }
+    case 'setPoolCooldown': {
+      if (poolCooldown === undefined) throw new BadRequest('pool cooldown is unavailable')
+      const enabled = (payload as { enabled?: unknown } | undefined)?.enabled
+      if (typeof enabled !== 'boolean') throw new BadRequest('enabled must be a boolean')
+      await poolCooldown.set(enabled)
+      return ok({ ok: true, cooldown: enabled })
     }
     case 'login': {
       const provider = readProvider(payload)
-      return ok(await controller.login(provider, readLoginMethod(payload, provider)))
+      return ok(await controller.login(provider, readLoginMethod(payload, provider), readOptionalString(payload, 'account')))
+    }
+    case 'saveKey': {
+      const provider = readProvider(payload)
+      await controller.saveKey(provider, readString(payload, 'key'))
+      return ok({ ok: true })
     }
     case 'manual': {
       const provider = readProvider(payload)
@@ -1071,55 +769,39 @@ async function dispatch(
       return ok({ ok: true })
     case 'logout': {
       const provider = readProvider(payload)
-      await controller.logout(provider, readString(payload, 'account'))
-      return ok({ ok: true })
+      const revoke = (payload as Record<string, unknown>).revoke
+      if (revoke !== undefined && typeof revoke !== 'boolean') throw new BadRequest('payload.revoke must be a boolean')
+      const warning = await controller.logout(provider, readString(payload, 'account'), provider === 'google-ai-ultra' && revoke === true)
+      return ok({ ok: true, ...(warning ? { warning } : {}) })
     }
     case 'setDefault': {
       const provider = readProvider(payload)
       await controller.setDefault(provider, readString(payload, 'account'))
       return ok({ ok: true })
     }
-    case 'setCredentialOwnership': {
-      const provider = readProvider(payload)
-      await controller.setCredentialOwnership(
-        provider,
-        readString(payload, 'account'),
-        readCredentialOwnershipMode(payload),
-        readCredentialOwnershipRiskAcknowledged(payload),
-      )
-      return ok({ ok: true })
-    }
     case 'usage': {
       const provider = readProvider(payload)
-      return ok(await controller.usage(provider, readString(payload, 'account'), signal, readForce(payload), readRefreshFlag(payload, 'refresh')))
+      return ok(await controller.usage(provider, readString(payload, 'account'), signal, readForce(payload), readResetPoolHealth(payload)))
     }
-    case 'resetCredits': {
-      const provider = readProvider(payload)
-      return ok(await controller.listResetCredits(provider, readString(payload, 'account'), signal, readForce(payload)))
-    }
-    case 'consumeResetCredit': {
-      const input = readConsumeResetCredit(payload)
-      return ok(await controller.consumeResetCredit(
-        input.provider,
-        input.account,
-        input.creditId,
-        input.redeemRequestId,
-        signal,
-      ))
+    case 'prepareReset':
+      if (!controller.prepareReset) throw new BadRequest('Reset redemption unavailable')
+      return ok(await controller.prepareReset(readString(payload, 'account'), signal))
+    case 'consumeReset': {
+      if (!controller.consumeReset) throw new BadRequest('Reset redemption unavailable')
+      const outcome = await controller.consumeReset(readString(payload, 'account'), readString(payload, 'ticket'), signal)
+      return ok({ ok: true, outcome })
     }
     case 'image':
       return ok(await controller.readImage(readImageRef(payload), signal))
     case 'video':
       return ok(await controller.readVideo(readVideoName(payload), signal))
-    case 'speed': {
-      const target = readSpeedTarget(payload)
-      return ok(await speed.speed(target.provider, target.model))
-    }
-    case 'setSpeed': {
-      const target = readSpeedTarget(payload)
-      await speed.setSpeed(target.provider, target.model, readSpeedTier(payload))
+    case 'speed':
+      return ok(await speed.speed(readSessionId(payload),
+        (payload as Record<string, unknown>).model === undefined ? undefined : readString(payload, 'model')))
+    case 'setSpeed':
+      await speed.setSpeed(readSessionId(payload), readSpeedTier(payload),
+        (payload as Record<string, unknown>).model === undefined ? undefined : readString(payload, 'model'))
       return ok({ ok: true })
-    }
     case 'proxyGet':
       if (proxy === undefined) throw new BadRequest('proxy configuration is unavailable')
       return ok(await proxy.get())
@@ -1129,6 +811,10 @@ async function dispatch(
     case 'proxyTest':
       if (proxy === undefined) throw new BadRequest('proxy configuration is unavailable')
       return ok(await proxy.test(readProxyTestPayload(payload)))
+    case 'modelDefaults': {
+      if (modelDefaults === undefined) throw new BadRequest('model defaults are unavailable')
+      return ok(await modelDefaults.catalog(readForce(payload)))
+    }
     case 'setModelDefault':
       if (modelDefaults === undefined) throw new BadRequest('model defaults are unavailable')
       {
@@ -1136,11 +822,6 @@ async function dispatch(
         await modelDefaults.set(input.provider, input.model, input.effort)
       }
       return ok({ ok: true })
-    case 'claudeRecover': {
-      if (recovery === undefined) throw new BadRequest('claude recovery is unavailable')
-      recovery.arm(readSessionId(payload))
-      return ok({ armed: true })
-    }
     default:
       throw new BadRequest(`unknown /subscriptions-auth endpoint "${endpoint}"`)
   }
@@ -1150,9 +831,11 @@ async function dispatch(
  * Register the `/subscriptions-auth` RPC channel when a host connection exists.
  * @param ctx - the plugin context (headless profiles have no `connection`).
  * @param controller - the auth operations backing the endpoints.
- * @param speed - the durable per-model speed-tier state backing the Speed toggle.
+ * @param speed - the per-session speed-tier state backing the Speed toggle.
  * @param proxy - optional proxy-config controller backing `proxyGet`/`proxySet`/`proxyTest`.
- * @param modelDefaults - optional per-model effort writer; catalogue reads belong to `providerSettings`.
+ * @param modelDefaults - optional per-model default-effort state backing `modelDefaults`/`setModelDefault`.
+ * @param usageHistory - optional usage reader backing `accountUsage`/`clearUsageHistory`.
+ * @param poolCooldown - optional pool-cooldown switch backing `setPoolCooldown`.
  */
 export function registerAuthRpc(
   ctx: Context,
@@ -1161,7 +844,8 @@ export function registerAuthRpc(
   proxy: ProxyConfigController | undefined = undefined,
   modelDefaults: ModelDefaultsController | undefined = undefined,
   providerSettings: ProviderSettingsController | undefined = undefined,
-  recovery: ClaudeRecoveryController | undefined = undefined,
+  usageHistory: UsageHistoryController | undefined = undefined,
+  poolCooldown: PoolCooldownController | undefined = undefined,
 ): void {
   // `connection` is not in this plugin's inject list (headless compositions
   // lack it), so its startup order is unconstrained: defer registration until
@@ -1177,9 +861,9 @@ export function registerAuthRpc(
   // routes below it work on both dsh lines.
   ctx.inject(['connection'], (ctx) => {
     const connection = ctx.get('connection') as HostConnectionHandle
-    const handler: FetchRpcHandler = async (endpoint, payload, signal) => {
+    const handler: SubscriptionsRpcHandler = async (endpoint, payload, signal) => {
       try {
-        return await dispatch(controller, speed, proxy, modelDefaults, endpoint, payload, signal, providerSettings, recovery)
+        return await dispatch(controller, speed, proxy, modelDefaults, endpoint, payload, signal, providerSettings, usageHistory, poolCooldown)
       } catch (error) {
         return failure(error)
       }

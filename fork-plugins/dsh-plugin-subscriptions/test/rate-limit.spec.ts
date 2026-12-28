@@ -1,14 +1,13 @@
 /**
  * Rate-limit window handling: the shared value/duration/date parsing, each
  * provider's reset reader against its own 429 shapes, the classification of a
- * 429 as RATE_LIMIT ahead of the quota-wording check, the refusals that
- * classify as ENFORCEMENT instead, and the retry policy whose delay ceiling
- * decides how long a route may hold a turn open.
+ * 429 as RATE_LIMIT ahead of the quota-wording check, and the retry policy
+ * whose delay ceiling decides how long a route may hold a turn open.
  */
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { ENFORCEMENT_CODE, httpLlmError } from '../src/providers/common.js'
+import { httpLlmError } from '../src/providers/common.js'
 import { AccountTokenManager } from '../src/providers/accounts.js'
 import {
   DEFAULT_RATE_LIMIT_MAX_WAIT_MS,
@@ -223,124 +222,6 @@ test('quota wording still classifies as QUOTA on any other status', async () => 
   assert.equal(error.code, 'QUOTA')
 })
 
-// ---------------------------------------------------------------------------
-// Enforcement-shaped refusals: the provider said this identity will not be
-// served, so the refusal is terminal for the turn and for the pool
-// ---------------------------------------------------------------------------
-
-test('a 429 carrying the server stop-retry header is an enforcement refusal', async () => {
-  const response = failure(429, {
-    'x-should-retry': 'false',
-    'retry-after': '37800',
-    'anthropic-ratelimit-unified-status': 'allowed_warning',
-  }, '{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}')
-  const error = await httpLlmError(response, 'claude API', { rateLimitReset: claudeRateLimitReset })
-  // Nothing else here says final: the window is disclosed and the status is a warning.
-  assert.equal(error.code, ENFORCEMENT_CODE)
-  // The disclosed reset still rides the error: the pool parks the account for it.
-  assert.ok(error.failure.providerRetryAfterMs !== undefined)
-  assert.ok(error.failure.providerRetryAfterMs > 3_000_000)
-})
-
-test('the server stop-retry header alone is enough, whatever the status', async () => {
-  const error = await httpLlmError(failure(500, { 'x-should-retry': 'false' }, 'boom'), 'copilot API')
-  assert.equal(error.code, ENFORCEMENT_CODE)
-  const retryable = await httpLlmError(failure(500, { 'x-should-retry': 'true' }, 'boom'), 'copilot API')
-  assert.equal(retryable.code, 'SERVER', 'an explicit "true" leaves the ordinary classification')
-})
-
-test('a rejected unified status is an enforcement refusal', async () => {
-  const response = failure(429, {
-    'anthropic-ratelimit-unified-status': 'rejected',
-    'anthropic-ratelimit-unified-reset': String(Math.floor(NOW / 1_000) + 9_000),
-  }, '')
-  const error = await httpLlmError(response, 'claude API', { rateLimitReset: claudeRateLimitReset })
-  assert.equal(error.code, ENFORCEMENT_CODE)
-})
-
-test('a rejected overage status is an enforcement refusal on its own', async () => {
-  const response = failure(429, {
-    'anthropic-ratelimit-unified-status': 'allowed_warning',
-    'anthropic-ratelimit-unified-overage-status': 'rejected',
-    'anthropic-ratelimit-unified-reset': String(Math.floor(NOW / 1_000) + 9_000),
-  }, '')
-  const error = await httpLlmError(response, 'claude API', { rateLimitReset: claudeRateLimitReset })
-  assert.equal(error.code, ENFORCEMENT_CODE)
-})
-
-test('a disabled organisation, seat or member reason is an enforcement refusal', async () => {
-  for (const reason of [
-    'org_spend_cap_reached',
-    'org_level_disabled',
-    'org_level_disabled_until',
-    'org_service_level_disabled',
-    'member_level_disabled',
-    'seat_tier_level_disabled',
-  ]) {
-    const response = failure(429, {
-      'retry-after': '600',
-      'anthropic-ratelimit-unified-overage-disabled-reason': reason,
-    }, '')
-    const error = await httpLlmError(response, 'claude API', { rateLimitReset: claudeRateLimitReset })
-    assert.equal(error.code, ENFORCEMENT_CODE, reason)
-  }
-  // `fetch_error` reports a gateway that could not read its own counter, not a
-  // stated block, so the disclosed window still governs the ordinary reading.
-  const readable = failure(429, {
-    'retry-after': '600',
-    'anthropic-ratelimit-unified-overage-disabled-reason': 'fetch_error',
-  }, '')
-  const error = await httpLlmError(readable, 'claude API', { rateLimitReset: claudeRateLimitReset })
-  assert.equal(error.code, 'RATE_LIMIT')
-})
-
-test('billing and credit wording is an enforcement refusal', async () => {
-  for (const body of [
-    '{"type":"error","error":{"type":"billing_error","message":"spend limit reached"}}',
-    '{"error":{"code":"credits_required"}}',
-    '{"error":"out_of_credits"}',
-    '{"message":"extra usage is required to continue"}',
-  ]) {
-    const error = await httpLlmError(failure(429, { 'retry-after': '600' }, body), 'claude API')
-    assert.equal(error.code, ENFORCEMENT_CODE, body)
-  }
-})
-
-test('a refusal that disclosed no reset is an enforcement refusal', async () => {
-  for (const response of [
-    failure(429, { 'content-type': 'application/json' }, '{"error":"slow down"}'),
-    failure(429, { 'x-codex-primary-reset-after-seconds': '17000' }, '{"detail":"Too many requests"}'),
-  ]) {
-    const error = await httpLlmError(response, 'codex API', { rateLimitReset: codexRateLimitReset })
-    assert.equal(error.code, ENFORCEMENT_CODE)
-  }
-})
-
-test('an ordinary rate limit keeps its code: a disclosed reset with no stop signal', async () => {
-  for (const headers of [
-    { 'retry-after': '30' },
-    { 'retry-after': '30', 'x-should-retry': 'true' },
-    { 'retry-after': '30', 'anthropic-ratelimit-unified-status': 'allowed_warning' },
-    { 'retry-after': '30', 'anthropic-ratelimit-unified-status': 'allowed' },
-  ]) {
-    const error = await httpLlmError(failure(429, headers, '{"error":"slow down"}'), 'grok API', {
-      rateLimitReset: grokRateLimitReset,
-    })
-    assert.equal(error.code, 'RATE_LIMIT', JSON.stringify(headers))
-    assert.ok(error.failure.providerRetryAfterMs !== undefined)
-  }
-})
-
-test('an exhausted window with a disclosed reset stays a rate limit', async () => {
-  // `usage_limit_reached` is how these providers announce a spent window, not a
-  // refusal: the body names the reset, so the turn waits it out as before.
-  const body = '{"detail":{"type":"usage_limit_reached","resets_in_seconds":9000,"plan_type":"plus"}}'
-  const error = await httpLlmError(failure(429, {}, body), 'codex API', {
-    rateLimitReset: codexRateLimitReset,
-  })
-  assert.equal(error.code, 'RATE_LIMIT')
-})
-
 test('a rate-limit reset survives a body longer than the truncated message', async () => {
   const padding = 'x'.repeat(2_000)
   const body = JSON.stringify({ note: padding, detail: { resets_in_seconds: 600 } })
@@ -383,10 +264,6 @@ test('a 429 that disclosed no reset warns with the headers that would have carri
     onWarn: message => warnings.push(message),
   })
   assert.equal(error.failure.providerRetryAfterMs, undefined)
-  // A refusal with no window to wait out is terminal, and the diagnostic still
-  // names the headers that would have carried one — it is read on live traffic,
-  // not waited on.
-  assert.equal(error.code, ENFORCEMENT_CODE)
   assert.equal(warnings.length, 1)
   assert.match(warnings[0], /grok API: 429 disclosed no reset time/)
   assert.match(warnings[0], /x-ratelimit-remaining-requests: 0/)
@@ -433,12 +310,23 @@ test('a 429 whose only signal is a snapshot header warns instead of waiting', as
     rateLimitReset: codexRateLimitReset,
     onWarn: message => warnings.push(message),
   })
-  // A snapshot header is not a disclosed window for this request, so the refusal
-  // is terminal rather than retried against a reset hours out.
-  assert.equal(error.code, ENFORCEMENT_CODE)
+  assert.equal(error.code, 'RATE_LIMIT')
   assert.equal(error.failure.providerRetryAfterMs, undefined)
   assert.equal(warnings.length, 1)
   assert.match(warnings[0], /x-codex-primary-reset-after-seconds: 17000/)
+})
+
+test("a provider reset reader still beats Google quota fields", async () => {
+  const body = JSON.stringify({
+    error: { details: [{ metadata: { quotaResetTimeStamp: new Date(Date.now() + 35 * 3_600_000).toISOString() } }] },
+  })
+  const error = await httpLlmError(failure(429, {}, body), 'codex API', {
+    rateLimitReset: (_response, _body, now) => now + 45_000,
+  })
+  const wait = error.failure.providerRetryAfterMs
+  assert.ok(wait !== undefined)
+  assert.ok(wait >= 45_000)
+  assert.ok(wait < 50_000)
 })
 
 test('copilot uses generic retry-after and diagnoses unrecognized reset signals', async () => {
@@ -460,51 +348,22 @@ test('copilot uses generic retry-after and diagnoses unrecognized reset signals'
     onWarn: message => warnings.push(message),
   })
   assert.equal(noRetryAfter.failure.providerRetryAfterMs, undefined)
-  // A date this reader cannot use is not a disclosed window, so the refusal is
-  // terminal rather than retried on local backoff into the same block.
-  assert.equal(noRetryAfter.code, ENFORCEMENT_CODE)
   assert.equal(warnings.length, 1)
   assert.match(warnings[0], /copilot API: 429 disclosed no reset time/)
   assert.match(warnings[0], /x-ratelimit-reset: 2027-01-15T10:30:00Z/)
 })
 
-test('waiting raises the disclosed-wait ceiling, not the backoff ceiling', () => {
+test('waiting widens the delay ceiling to the configured maximum', () => {
   const policy = subscriptionRetryPolicy(
     DEFAULT_RETRY,
     { wait: true, maxWaitMs: 6 * 3_600_000 },
     'test: retryPolicy',
   )
   assert.equal(policy.mode, 'normal')
-  // A provider may ask for hours; the route's own backoff keeps its own ceiling, so a local
-  // backoff can never grow into the wait it is willing to sit out.
-  assert.equal(policy.providerWaitMaxMs, 6 * 3_600_000)
-  assert.equal(policy.maxDelayMs, DEFAULT_RETRY.maxDelayMs)
+  assert.equal(policy.maxDelayMs, 6 * 3_600_000)
   assert.equal(policy.initialDelayMs, DEFAULT_RETRY.initialDelayMs)
   assert.equal(policy.mode === 'normal' && policy.maxRetries, DEFAULT_RETRY.maxRetries)
   assert.ok(policy.mode === 'normal' && policy.retryableCodes.includes('RATE_LIMIT'))
-})
-
-test('subscription routes retry the harness transient codes plus MALFORMED_RESPONSE and CONFLICT', () => {
-  const policy = subscriptionRetryPolicy(
-    DEFAULT_RETRY,
-    { wait: true, maxWaitMs: DEFAULT_RATE_LIMIT_MAX_WAIT_MS },
-    'test: retryPolicy',
-  )
-  // Eligibility is the harness's transient defaults plus MALFORMED_RESPONSE (a stream payload
-  // the route cannot parse is retried by the genuine client without streaming) and CONFLICT
-  // (a 409 target change the same account may retry). ENFORCEMENT is absent by contract: a
-  // refusal the provider stated is final is not a transient failure to back off from.
-  assert.deepEqual(
-    policy.mode === 'normal' ? policy.retryableCodes : undefined,
-    ['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'CONFLICT', 'MALFORMED_RESPONSE'],
-  )
-  assert.equal(policy.mode === 'normal' && policy.retryableCodes.includes(ENFORCEMENT_CODE), false)
-  // The Claude route's terminal codes are absent too: each one is a refusal or an error the
-  // route could not classify, and a code listed as retryable is a claim that the harness may
-  // resend the logical request at all.
-  for (const code of ['CLIENT_VERSION_UNSUPPORTED', 'PERMISSION_DENIED', 'UNCLASSIFIED_PROVIDER_ERROR', 'INVALID_REQUEST']) {
-    assert.equal(policy.mode === 'normal' && policy.retryableCodes.includes(code), false, code)
-  }
 })
 
 test('opting out of waiting restores the route defaults exactly', () => {
@@ -583,41 +442,16 @@ test('every route reports a policy able to hold the configured wait', () => {
     discovery: false,
     rateLimit,
   })
-  // Two ceilings, two questions: every route accepts the configured wait for a
-  // provider-disclosed reset, and each keeps its own ceiling for its own backoff.
   for (const [route, adapter] of [['claude', claude], ['codex', codex], ['grok', grok], ['copilot', copilot]] as const) {
     const policy = adapter.providerRetryPolicy(route)
     assert.ok(policy !== undefined, `${route} reports a policy`)
-    assert.equal(policy.providerWaitMaxMs, 4 * 3_600_000, `${route} accepts the configured wait`)
+    assert.equal(policy.maxDelayMs, 4 * 3_600_000, `${route} accepts the configured wait`)
   }
-  // The claude route carries the client's own backoff shape: 32 s. Its delay therefore never
-  // exceeds the client's one-minute abandon line, which is why no code needs to implement it.
-  const claudePolicy = claude.providerRetryPolicy('claude')
-  assert.ok(claudePolicy !== undefined, 'claude reports a policy')
-  assert.equal(claudePolicy.maxDelayMs, 32_000, 'the local backoff keeps the client ceiling')
-
-  // With waiting off, nothing beyond the route's own backoff ceiling is accepted.
-  const noWait = new ClaudeAdapter({
-    models: [{ id: 'claude-opus-5' }],
-    streamIdleTimeoutMs: 1_000,
-    tokens: memoryTokens(claudeSession),
-    discovery: false,
-    rateLimit: { wait: false, maxWaitMs: 4 * 3_600_000 },
-  })
-  assert.equal(noWait.providerRetryPolicy('claude')?.providerWaitMaxMs, 32_000)
-
   // Every route carries Claude Code's retry budget, not just claude.
-  for (const [route, adapter] of [['codex', codex], ['grok', grok], ['copilot', copilot]] as const) {
+  for (const [route, adapter] of [['claude', claude], ['codex', codex], ['grok', grok], ['copilot', copilot]] as const) {
     const policy = adapter.providerRetryPolicy(route)
     assert.equal(policy?.mode === 'normal' && policy.maxRetries, DEFAULT_RETRY.maxRetries, route)
     assert.equal(policy?.initialDelayMs, DEFAULT_RETRY.initialDelayMs, route)
     assert.equal(policy?.jitterRatio, DEFAULT_RETRY.jitterRatio, route)
   }
-  // The claude route departs from the shared shape on the two values the client's own
-  // backoff helper carries, while keeping the same budget.
-  assert.equal(claudePolicy?.mode === 'normal' && claudePolicy.maxRetries, DEFAULT_RETRY.maxRetries)
-  assert.equal(claudePolicy?.initialDelayMs, 500)
-  assert.equal(claudePolicy?.jitterRatio, 0.25)
-  assert.ok(claudePolicy?.mode === 'normal' && claudePolicy.retryableCodes.includes('TRANSPORT'),
-    'an issued send that received no response schedules the Host transport backoff')
 })

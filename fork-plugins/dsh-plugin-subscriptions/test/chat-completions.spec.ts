@@ -7,8 +7,9 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { LlmError } from '@deepseek-ai/dsh-llm'
+import { LlmError, MessageId } from '@deepseek-ai/dsh-llm'
 import { ToolCallId } from '../src/compat.js'
+import type { CompatibleContentBlock as ContentBlock, CompatibleMessage as Message } from '../src/compat.js'
 import type { MessageSource, StreamChunk } from '@deepseek-ai/dsh-llm'
 import {
   ChatCompletionsStreamTranslator,
@@ -18,26 +19,27 @@ import {
   toChatTools,
 } from '../src/translate/chat-completions.js'
 import type { ChatCompletionsStreamEvent } from '../src/translate/chat-completions.js'
-import type { TranslatableBlock, TranslatableMessage } from '../src/translate/resolved.js'
-import { DEFAULT_RATE_LIMIT_WAIT, DEFAULT_RETRY, subscriptionRetryPolicy } from '../src/providers/rate-limit.js'
+import type { TranslatableMessage } from '../src/translate/resolved.js'
+
+let messageCounter = 0
 
 /** Build a bare message without touching the frozen constructors. */
 function message(
-  role: TranslatableMessage['role'],
-  content: TranslatableBlock[],
+  role: Message['role'],
+  content: ContentBlock[],
   source?: MessageSource,
-): TranslatableMessage {
+): Message {
   const resolvedSource = source ?? (role === 'assistant'
     ? { kind: 'model' as const, provider: 'copilot', model: 'gpt-4.1' }
     : { kind: 'user' as const })
-  return { role, content, source: resolvedSource }
+  return { id: MessageId(`m-${++messageCounter}`), role, content, source: resolvedSource }
 }
 
-function toolCall(id: string, name: string, args: string): TranslatableBlock {
+function toolCall(id: string, name: string, args: string): ContentBlock {
   return { type: 'tool-call', id: ToolCallId(id), name, arguments: args }
 }
 
-function toolResult(callId: string, text: string): TranslatableBlock {
+function toolResult(callId: string, text: string): ContentBlock {
   return {
     type: 'tool-result',
     toolCallId: ToolCallId(callId),
@@ -125,6 +127,29 @@ test('toChatTools maps schemas to function tools', () => {
       parameters: { type: 'object', properties: { cmd: { type: 'string' } } },
     },
   }])
+})
+
+test('toChatTools strips top-level $schema/$id and defaults missing root type without mutating input', () => {
+  const withMeta = {
+    $schema: 'https://json-schema.org/draft/2020-12/schema',
+    $id: 'tool://search',
+    type: 'object',
+    properties: { q: { type: 'string' } },
+  }
+  const bareEmpty: Record<string, unknown> = {}
+  const missingType = { properties: { path: { type: 'string' } } }
+  const snapshot = structuredClone([withMeta, bareEmpty, missingType])
+  const tools = toChatTools([
+    { name: 'search', description: 'search', parameters: withMeta },
+    { name: 'ping', description: 'ping', parameters: bareEmpty },
+    { name: 'read', description: 'read', parameters: missingType },
+  ])
+  assert.deepEqual(tools.map(t => (t.function as Record<string, unknown>).parameters), [
+    { type: 'object', properties: { q: { type: 'string' } } },
+    { type: 'object' },
+    { type: 'object', properties: { path: { type: 'string' } } },
+  ])
+  assert.deepEqual([withMeta, bareEmpty, missingType], snapshot, 'caller schemas must stay untouched')
 })
 
 test('mapChatCompletionsUsage subtracts cached input and reports reasoning output', () => {
@@ -336,20 +361,38 @@ test('streamChatCompletions: a Copilot Gemini SSE stream yields text and termina
   assert.equal(text?.type === 'text-delta' ? text.text : undefined, 'Hello, how are you today?')
 })
 
-test('streamChatCompletions: a body that ends before a finish chunk fails as a retryable transport truncation', async () => {
+test('streamChatCompletions: a stream without a finish chunk throws STREAM_CLOSED', async () => {
   const stream = byteStream([frame({ choices: [{ delta: { content: 'hi' } }] })])
+  await assert.rejects(async () => {
+    for await (const chunk of streamChatCompletions(stream)) void chunk
+  }, (error: unknown) => error instanceof LlmError && error.code === 'STREAM_CLOSED')
+})
+
+test('streamChatCompletions: [DONE] without a finish_reason throws STREAM_CLOSED', async () => {
+  const stream = byteStream([
+    frame({ choices: [{ delta: { content: 'hi' } }] }),
+    'data: [DONE]\n\n',
+  ])
   const chunks: StreamChunk[] = []
-  let failure: unknown
-  try {
+  await assert.rejects(async () => {
     for await (const chunk of streamChatCompletions(stream)) chunks.push(chunk)
-  } catch (error) {
-    failure = error
-  }
-  // What the stream already delivered stays delivered; the missing finish chunk is the
-  // failure, and the client retries it as a dropped connection.
+  }, (error: unknown) => error instanceof LlmError && error.code === 'STREAM_CLOSED')
+  // Content deltas before the premature [DONE] are still yielded; the stream
+  // must not silently close open blocks without a finish chunk.
   assert.deepEqual(chunks.map(chunk => chunk.type), ['block-start', 'text-delta'])
-  assert.ok(failure instanceof LlmError, 'a truncated body throws')
-  assert.equal(failure.code, 'TRANSPORT', 'the retry policy repeats TRANSPORT')
+})
+
+test('streamChatCompletions: finish_reason before [DONE] terminates normally', async () => {
+  const stream = byteStream([
+    frame({ choices: [{ delta: { content: 'hi' } }] }),
+    frame({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+    'data: [DONE]\n\n',
+  ])
+  const chunks: StreamChunk[] = []
+  for await (const chunk of streamChatCompletions(stream)) chunks.push(chunk)
+  assert.deepEqual(chunks.map(chunk => chunk.type), [
+    'block-start', 'text-delta', 'block-end', 'finish',
+  ])
 })
 
 test('streamChatCompletions: malformed payload throws MALFORMED_RESPONSE', async () => {
@@ -357,8 +400,4 @@ test('streamChatCompletions: malformed payload throws MALFORMED_RESPONSE', async
   await assert.rejects(async () => {
     for await (const chunk of streamChatCompletions(stream)) void chunk
   }, (error: unknown) => error instanceof LlmError && error.code === 'MALFORMED_RESPONSE')
-  // A payload that cannot be parsed is malformed rather than fatal: the genuine client
-  // retries that turn without streaming, so the route policy repeats this code.
-  const policy = subscriptionRetryPolicy(DEFAULT_RETRY, DEFAULT_RATE_LIMIT_WAIT, 'test: chat completions')
-  assert.ok(policy.mode === 'normal' && policy.retryableCodes.includes('MALFORMED_RESPONSE'))
 })

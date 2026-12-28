@@ -48,6 +48,18 @@ export function toChatMessages(
       }
       continue
     }
+    if (message.role === 'tool') {
+      const callId = message.toolCallId ?? message.tool_call_id
+        ?? (message.source?.kind === 'tool' ? String(message.source.callId) : undefined)
+      if (callId === undefined) throw new LlmError('tool result has no call id', 'INVALID_REQUEST')
+      out.push({ role: 'tool', tool_call_id: callId, content: message.content.map(block => block.type === 'text' ? block.text : '').join('') })
+      continue
+    }
+    if (message.role === 'developer') {
+      const content = message.content.filter(block => block.type === 'text').map(block => block.text).join('')
+      if (content.length > 0) out.push({ role: 'developer', content })
+      continue
+    }
     if (message.role === 'user') {
       // Tool results ride inside user-role messages; they become their own
       // `tool` messages while ordinary blocks accumulate into one user entry.
@@ -125,6 +137,25 @@ export function toChatMessages(
 }
 
 /**
+ * Minimal, non-mutating parameter schema hygiene for Chat Completions gateways:
+ * strip top-level JSON Schema meta-keywords (`$schema`, `$id`) and default a
+ * missing root `type` to `'object'` so strict backends (Gemini/Claude via
+ * Copilot) do not reject valid tool definitions.
+ */
+function sanitizeChatToolParameters(parameters: Record<string, unknown>): Record<string, unknown> {
+  const hasMeta = '$schema' in parameters || '$id' in parameters
+  const missingType = parameters.type === undefined
+  if (!hasMeta && !missingType) return parameters
+  const sanitized: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(parameters)) {
+    if (key === '$schema' || key === '$id') continue
+    sanitized[key] = value
+  }
+  if (sanitized.type === undefined) sanitized.type = 'object'
+  return sanitized
+}
+
+/**
  * Map harness tool schemas to chat completions function tools.
  * @param tools - tool schemas from the request.
  * @returns the wire `tools` array.
@@ -135,7 +166,7 @@ export function toChatTools(tools: readonly ToolSchema[]): Record<string, unknow
     function: {
       name: tool.name,
       description: tool.description,
-      parameters: tool.parameters,
+      parameters: sanitizeChatToolParameters(tool.parameters),
     },
   }))
 }
@@ -162,7 +193,7 @@ export interface ChatCompletionsStreamEvent {
 }
 
 /** Chat completions `usage` object shape. */
-interface ChatCompletionsUsage {
+export interface ChatCompletionsUsage {
   prompt_tokens: number
   completion_tokens: number
   prompt_tokens_details?: { cached_tokens?: number }
@@ -402,6 +433,9 @@ export async function* streamChatCompletions(
   for await (const sseEvent of parseSse(stream, onActivity)) {
     if (sseEvent.data === '[DONE]') {
       yield* translator.flush()
+      if (!translator.terminated) {
+        throw new LlmError('chat completions SSE stream ended before a finish chunk', 'STREAM_CLOSED')
+      }
       return
     }
     let event: ChatCompletionsStreamEvent
@@ -415,9 +449,6 @@ export async function* streamChatCompletions(
   }
   yield* translator.flush()
   if (!translator.terminated) {
-    // The body ended without its terminal event: the wire dropped mid-response, which the
-    // client retries as a dropped connection, so this takes the retryable transport code.
-    // A payload that cannot be parsed is a different failure and keeps MALFORMED_RESPONSE.
-    throw new LlmError('chat completions SSE stream ended before a finish chunk', 'TRANSPORT')
+    throw new LlmError('chat completions SSE stream ended before a finish chunk', 'STREAM_CLOSED')
   }
 }

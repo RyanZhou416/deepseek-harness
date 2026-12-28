@@ -24,6 +24,7 @@ import {
   resolveAccountKey,
   saveAccountSession,
   setDefaultAccount,
+  updateAccountSession,
 } from '../src/auth/store.js'
 import type { ClaudeSession, CodexSession } from '../src/auth/store.js'
 import { LlmError } from '@deepseek-ai/dsh-llm'
@@ -60,64 +61,8 @@ const CLAUDE: ClaudeSession = {
 test('accountKeyOf keys on the stable identity', () => {
   assert.equal(accountKeyOf('codex', CODEX), 'acct-1')
   assert.equal(accountKeyOf('claude', CLAUDE), 'alice@example.com')
-  // A session with no identity is keyed by the random id it carries, never by its token.
-  const identityless = { ...CLAUDE, emailAddress: undefined }
-  const key = accountKeyOf('claude', identityless)
-  assert.match(key, /^account-[0-9a-f]{16}$/)
-  assert.equal(accountKeyOf('claude', identityless), key, 'the session carries its id')
-  assert.equal(key.includes(CLAUDE.refreshToken), false)
-})
-
-test('concurrent reads replace a token-derived key once and report the durable one', async () => {
-  const path = storePath()
-  const derived = 'token-4f2c0c8a1d3e5b6a'
-  const session: ClaudeSession = {
-    accessToken: 'at',
-    refreshToken: 'refresh-token-value',
-    expiresAt: Date.now() + 3600_000,
-    scopes: 'user:profile',
-  }
-  writeFileSync(path, JSON.stringify({ claude: { default: derived, accounts: { [derived]: session } } }))
-  // The status endpoint reads every provider at once, so several reads race on the same file.
-  // Each must adopt the first reader's minted key rather than mint its own and overwrite it.
-  const reported = await Promise.all(Array.from({ length: 8 }, () => listAccounts('claude', path)))
-  const minted = reported[0][0].key
-  for (const entries of reported) {
-    assert.deepEqual(entries.map(entry => entry.key), [minted], 'every reader reports the one minted key')
-  }
-  assert.match(minted, /^account-[0-9a-f]{16}$/)
-  assert.equal(minted.includes(session.refreshToken), false)
-  const stored = JSON.parse(readFileSync(path, 'utf8')) as {
-    claude: { default: string; accounts: Record<string, ClaudeSession>; aliases: Record<string, string> }
-  }
-  assert.deepEqual(Object.keys(stored.claude.accounts), [minted], 'the file holds exactly the minted key')
-  assert.equal(stored.claude.default, minted)
-  assert.equal(stored.claude.accounts[minted].accountKeyId, minted, 'the minted id is stored with the session')
-  assert.deepEqual(stored.claude.aliases, { [derived]: minted }, 'the token-derived key survives only as an alias')
-  assert.equal((await loadStore(path)).claude?.default, minted, 'a later read finds the same key')
-})
-
-test('a token-derived key yields to the account id its session already carries', async () => {
-  const path = storePath()
-  const derived = 'token-0000000000000000'
-  const carried = 'account-0123456789abcdef'
-  const session: ClaudeSession = {
-    accessToken: 'at',
-    refreshToken: 'another-refresh-token',
-    expiresAt: Date.now() + 3600_000,
-    scopes: 'user:profile',
-    accountKeyId: carried,
-  }
-  writeFileSync(path, JSON.stringify({ claude: { default: derived, accounts: { [derived]: session } } }))
-  const [entry] = await listAccounts('claude', path)
-  assert.equal(entry.key, carried, 'the id stored with the session outlives the key that named its token')
-  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), {
-    claude: {
-      default: carried,
-      accounts: { [carried]: { ...session } },
-      aliases: { [derived]: carried },
-    },
-  })
+  // Sessions without an identity field fall back to a refresh-token hash.
+  assert.match(accountKeyOf('claude', { ...CLAUDE, emailAddress: undefined }), /^token-[0-9a-f]{16}$/)
 })
 
 function codexUser(user: string, field = 'chatgpt_user_id'): CodexSession {
@@ -133,6 +78,34 @@ test('Codex keys distinguish workspace users, remain stable and tolerate legacy 
   assert.notEqual(accountKeyOf('codex', alice), accountKeyOf('codex', { ...alice, accountId: 'other-workspace' }))
   assert.equal(accountKeyOf('codex', { ...CODEX, idToken: 'malformed' }), CODEX.accountId)
   assert.equal(accountKeyOf('codex', { ...CODEX, emailAddress: ' ALICE@example.com ' }), accountKeyOf('codex', { ...CODEX, emailAddress: 'alice@example.com' }))
+})
+
+test('updateAccountSession only writes while the account still matches', async () => {
+  const path = storePath()
+  await saveAccountSession('codex', CODEX.accountId, CODEX, path)
+  const stale = CODEX
+  assert.equal(await updateAccountSession('codex', CODEX.accountId, current =>
+    current.accessToken === stale.accessToken ? { ...current, refreshToken: 'rotated' } : undefined, path), true)
+  assert.equal((await getAccountSession('codex', CODEX.accountId, path))?.refreshToken, 'rotated')
+  // A stale snapshot no longer matches the stored credentials: skipped.
+  assert.equal(await updateAccountSession('codex', CODEX.accountId, current =>
+    current.accessToken === stale.accessToken && current.refreshToken === stale.refreshToken
+      ? current
+      : undefined, path), false)
+  assert.equal((await getAccountSession('codex', CODEX.accountId, path))?.refreshToken, 'rotated')
+  // A removed account is not recreated by a late writer.
+  await deleteAccountSession('codex', CODEX.accountId, path)
+  assert.equal(await updateAccountSession('codex', CODEX.accountId, current => current, path), false)
+  assert.equal(await getAccountSession('codex', CODEX.accountId, path), undefined)
+})
+
+test('updateAccountSession ignores inherited properties and preserves real account rows', async () => {
+  const path = storePath()
+  await saveAccountSession('codex', CODEX.accountId, CODEX, path)
+  assert.equal(await updateAccountSession('codex', 'toString', () => {
+    assert.fail('an inherited property is not an account')
+  }, path), false)
+  assert.deepEqual(await getAccountSession('codex', CODEX.accountId, path), CODEX)
 })
 
 test('Codex legacy migration preserves default, references, refresh and workspace siblings', async () => {
@@ -193,6 +166,7 @@ test('rekeyed Codex manager survives last-account logout and canonical re-login'
   let revoked = false
   const saved: string[] = []
   const removed: string[] = []
+  const notified: string[] = []
   const tokens = new AccountTokenManager<CodexSession>({
     provider: 'codex', displayName: 'Codex',
     makeOptions: () => ({
@@ -204,6 +178,7 @@ test('rekeyed Codex manager survives last-account logout and canonical re-login'
       },
       isPermanent: error => error instanceof Error && error.message === 'invalid_grant',
     }),
+    onAccountRemoved: account => { notified.push(account) },
     io: {
       list: () => listAccounts('codex', path),
       get: account => getAccountSession('codex', account, path),
@@ -241,32 +216,9 @@ test('rekeyed Codex manager survives last-account logout and canonical re-login'
   revoked = true
   await assert.rejects(tokens.session(userKey, true),
     (error: unknown) => error instanceof LlmError && error.code === 'INVALID_CREDENTIAL')
-  assert.deepEqual(removed, [], 'a permanent refresh failure deletes nothing')
-  assert.equal((await listAccounts('codex', path)).length, 1, 'the account stays for an explicit logout')
-  // The explicit logout is the one removal that really deletes it.
-  await deleteAccountSession('codex', userKey, path)
+  assert.deepEqual(removed, [userKey])
+  assert.deepEqual(notified, [userKey])
   assert.deepEqual(await listAccounts('codex', path), [])
-})
-
-test('a Codex rekey whose canonical key is occupied keeps both credentials', async () => {
-  const path = storePath()
-  const emailSession = { ...CODEX, emailAddress: 'alice@example.com', accessToken: 'email-at' }
-  const emailKey = accountKeyOf('codex', emailSession)
-  const userSession = { ...codexUser('alice-user'), emailAddress: 'alice@example.com', accessToken: 'user-at' }
-  const userKey = accountKeyOf('codex', userSession)
-  writeFileSync(path, JSON.stringify({
-    codex: { default: emailKey, accounts: { [emailKey]: emailSession, [userKey]: userSession } },
-  }), { mode: 0o600 })
-
-  // A refresh of the email-keyed record must neither overwrite nor delete the canonical one.
-  const refreshed = { ...emailSession, accessToken: 'email-refreshed' }
-  assert.equal(
-    await saveAccountSession('codex', emailKey, refreshed, path, { expectedPrior: emailSession }),
-    true,
-  )
-  const entry = (await loadStore(path)).codex!
-  assert.equal(entry.accounts[emailKey].accessToken, 'email-refreshed', 'the refreshed credential is stored in place')
-  assert.equal(entry.accounts[userKey].accessToken, 'user-at', 'the canonical record is untouched')
 })
 
 test('Codex migration does not overwrite a colliding canonical entry', async () => {
@@ -393,16 +345,13 @@ test('one corrupt provider entry does not blind the other providers', async () =
     codex: { default: 'acct-1', accounts: { 'acct-1': CODEX } },
     claude: { default: 'corrupt', accounts: { corrupt: { accessToken: '', refreshToken: '', expiresAt: 0 } } },
   }), { mode: 0o600 })
-  // Codex keeps its account; the corrupt claude entry is skipped by the typed view, not fatal.
+  // Codex keeps its account; the corrupt claude entry is skipped, not fatal.
   assert.equal((await listAccounts('codex', path)).length, 1)
   assert.equal((await listAccounts('claude', path)).length, 0)
-  // …and the next write keeps the unreadable entry verbatim instead of dropping the credential.
+  // …and the next write persists the store without the corrupt entry.
   await saveAccountSession('codex', 'acct-1', CODEX, path)
   const onDisk = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
-  assert.deepEqual(onDisk.claude, {
-    default: 'corrupt',
-    accounts: { corrupt: { accessToken: '', refreshToken: '', expiresAt: 0 } },
-  }, 'the corrupt entry is preserved for the user to fix')
+  assert.equal(onDisk.claude, undefined, 'the corrupt entry is dropped on the next write')
 })
 
 test('a valid account survives alongside a corrupt sibling of the same provider', async () => {
@@ -436,39 +385,4 @@ test('Codex config references resolve by unique email or workspace ID, never amb
     'a shared workspace ID is ambiguous and stays unresolved')
   assert.equal(await resolveAccountKey('codex', 'bob@example.com', path), accountKeyOf('codex', bob))
   assert.equal(await resolveAccountKey('claude', 'alice@example.com', path), 'alice@example.com', 'other providers unchanged')
-})
-
-test('a refresh landing after a logout does not resurrect the account', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'dsh-store-cas-'))
-  TEMP_DIRS.push(dir)
-  const path = join(dir, 'auth.json')
-  const session = (access: string, refresh: string): ClaudeSession =>
-    ({ accessToken: access, refreshToken: refresh, expiresAt: Date.now() + 3_600_000 } as ClaudeSession)
-  const account = 'cas@example.com'
-  const read = session('access-1', 'refresh-1')
-  assert.equal(await saveAccountSession('claude', account, read, path), true, 'a first write lands')
-
-  // The user logs out while a refresh of `read` is in flight.
-  await deleteAccountSession('claude', account, path)
-  const late = session('access-2', 'refresh-2')
-  assert.equal(
-    await saveAccountSession('claude', account, late, path, { expectedPrior: read }),
-    false,
-    'a write whose prior is gone is refused',
-  )
-  assert.equal(await getAccountSession('claude', account, path), undefined, 'the account stays logged out')
-
-  // Logging back in and then losing the race must not overwrite the new session.
-  const relogin = session('access-3', 'refresh-3')
-  assert.equal(await saveAccountSession('claude', account, relogin, path), true)
-  assert.equal(
-    await saveAccountSession('claude', account, session('access-4', 'refresh-4'), path, { expectedPrior: read }),
-    false,
-    'a stale refresh is refused after a re-login',
-  )
-  assert.equal((await getAccountSession('claude', account, path))?.accessToken, 'access-3', 'the re-login survives')
-
-  // Without an expectation the write is unconditional, as logins need.
-  assert.equal(await saveAccountSession('claude', account, late, path), true)
-  assert.equal((await getAccountSession('claude', account, path))?.accessToken, 'access-2')
 })

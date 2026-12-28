@@ -291,7 +291,7 @@ export interface RetryDefaults {
  * numbers — ten retries after the first attempt, exponential backoff from 1s
  * doubling per attempt, capped at 60s, plus 20% jitter.
  *
- * Shared across all six routes rather than kept to claude, because what these
+ * Shared across all four routes rather than kept to claude, because what these
  * numbers are tuned for is the shape of a subscription endpoint — a consumer
  * plan behind a session window, which sheds load in bursts and rewards an
  * attempt that outlasts them — and that is the same on all four. The dsh-llm
@@ -349,40 +349,6 @@ export function resolveRateLimitWait(config: RateLimitConfig | undefined, path: 
 }
 
 /**
- * Failure codes every subscription route retries: the harness's transient
- * defaults plus `MALFORMED_RESPONSE`.
- *
- * A stream payload these routes cannot parse is malformed, not fatal — the
- * genuine client classifies it as malformed and retries the turn without
- * streaming — so failing the turn on it would be stricter than the client the
- * routes imitate. The retry-policy module keeps its default set private, so
- * this route pins its own list.
- *
- * `ENFORCEMENT` is deliberately absent: a refusal the provider stated is final
- * is not a transient failure to back off from, and retrying it is the traffic
- * the refusal was sent to stop. `RATE_LIMIT` stays here for the ordinary case —
- * a 429 that disclosed the window it reopens. `CONFLICT` covers a 409 the
- * provider could not settle (the target changed), which the same account may
- * retry after its backoff. `MODEL_DENIED` is absent: retrying cannot make the
- * model callable, and a sibling account must not be asked.
- *
- * The Claude route's own terminal codes are absent for the same reason and are
- * carried instead by the failure's `retryDisposition: 'forbid'`:
- * `CLIENT_VERSION_UNSUPPORTED`, `PERMISSION_DENIED`, `UNCLASSIFIED_PROVIDER_ERROR`
- * and `INVALID_REQUEST`. A code listed here is a claim that the harness may
- * resend the logical request at all; none of those may be.
- */
-const SUBSCRIPTION_RETRYABLE_CODES: readonly string[] = Object.freeze([
-  'EMPTY_RESPONSE',
-  'RATE_LIMIT',
-  'SERVER',
-  'TIMEOUT',
-  'TRANSPORT',
-  'CONFLICT',
-  'MALFORMED_RESPONSE',
-])
-
-/**
  * Resolve one route's retry policy, widening the delay ceiling to the
  * configured wait so a disclosed reset hours out is accepted rather than
  * refused.
@@ -402,19 +368,15 @@ export function subscriptionRetryPolicy(
   rateLimit: RateLimitWait,
   path: string,
 ): ResolvedRetryPolicy {
-  // The route's own backoff keeps its own ceiling; the configured wait bounds only what a
-  // provider may ask us to sit out. One field for both would let a local backoff grow into
-  // hours, or make a disclosed reset beyond a minute fail a turn the client would wait out.
-  const maxDelayMs = defaults.maxDelayMs
-  const providerWaitMaxMs = rateLimit.wait ? rateLimit.maxWaitMs : defaults.maxDelayMs
+  const maxDelayMs = rateLimit.wait
+    ? Math.max(defaults.maxDelayMs, rateLimit.maxWaitMs)
+    : defaults.maxDelayMs
   return resolveRetryPolicy({
     mode: 'normal',
     maxRetries: defaults.maxRetries,
-    retryableCodes: [...SUBSCRIPTION_RETRYABLE_CODES],
     backoff: {
       initialDelayMs: defaults.initialDelayMs,
       maxDelayMs,
-      providerWaitMaxMs,
       jitterRatio: defaults.jitterRatio,
     },
   }, path)

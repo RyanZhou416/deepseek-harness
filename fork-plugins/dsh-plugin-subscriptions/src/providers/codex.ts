@@ -5,7 +5,9 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import { attributionHeaders, EMPTY_RESPONSE_CODE, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { matchesWindow } from '../usage/window-length.js'
+import { CODEX_CONTEXT_WINDOW, CODEX_DEFAULT_MAX_TOKENS } from '../codex-budget-defaults.js'
+import { attributionHeaders, EMPTY_RESPONSE_CODE, errorChain, LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions,
   LlmModelInfo,
@@ -13,60 +15,59 @@ import type {
   LlmResolvedModelInfo,
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
+import { ToolCallId } from '../compat.js'
+import type { CompatibleMessage as Message } from '../compat.js'
 import { decodeJwtPayload } from '../auth/jwt.js'
 import type { FlowSpec } from '../auth/oauth-flow.js'
 import type { CodexSession } from '../auth/store.js'
+import type { ProviderId } from '../auth/store.js'
 import type { PoolAdapter } from './pool.js'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { resolveImages } from '../translate/resolved.js'
 import { streamResponses, toResponsesInput, toResponsesTools } from '../translate/responses.js'
 import type { ResponsesRequestInput } from '../translate/responses.js'
-import { reconcileResponsesToolCalls } from '../translate/tool-pairing.js'
-import { ReasoningCapture, ReasoningReplayStore, reasoningReplayScope } from './reasoning-replay.js'
 import {
   deterministicSessionId,
   effortDisplayName,
   httpLlmError,
   idleWatchdog,
-  isEnforcementRefusal,
   mapFetchFailure,
   mergeReasoning,
+  ModelCatalogCache,
+  discoverAcrossAccounts,
+  discoverOrRetryAuth,
+  isDiscoveryAborted,
+  isDiscoveryAuthFailure,
+  isMissingOrInvalidCredential,
   oauthEndpointError,
   OAuthEndpointError,
 } from './common.js'
-import { AccountTokenManager } from './accounts.js'
+import { AccountTokenManager, DISCOVERY_TIMEOUT_MS, unionAccountCatalogs } from './accounts.js'
 import type {
-  CatalogStoreFactory,
+  CatalogPersistence,
   DiscoveredModel,
   FetchFn,
   ModelEntry,
+  CreditBalance,
   ProviderUsage,
-  ResetCredit,
-  ResetCreditConsumeResult,
-  ResetCreditList,
   UsageWindow,
 } from './common.js'
-import { ProviderCatalog, catalogRow } from './provider-catalog.js'
-import { PoolBackedAdapter } from './pool-delegation.js'
 import { proxiedFetch } from '../http.js'
 import {
   DEFAULT_RATE_LIMIT_WAIT,
   DEFAULT_RETRY,
   jsonBody,
   resetFromFields,
-  retryAfterInstant,
   subscriptionRetryPolicy,
 } from './rate-limit.js'
 import type { RateLimitResetReader, RateLimitWait } from './rate-limit.js'
 
-const CODEX_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann'
-const CODEX_AUTHORIZE_URL = 'https://auth.openai.com/oauth/authorize'
-const CODEX_TOKEN_URL = 'https://auth.openai.com/oauth/token'
+export const CODEX_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann'
+export const CODEX_AUTHORIZE_URL = 'https://auth.openai.com/oauth/authorize'
+export const CODEX_TOKEN_URL = 'https://auth.openai.com/oauth/token'
 export const CODEX_API_URL = 'https://chatgpt.com/backend-api/codex/responses'
 const CODEX_SCOPE = 'openid profile email offline_access api.connectors.read api.connectors.invoke'
 const CODEX_CALLBACK_PATH = '/auth/callback'
-const CODEX_CONTEXT_WINDOW = 400_000
-const CODEX_DEFAULT_MAX_TOKENS = 128_000
 /** Refresh when the access token has less than this much life left. */
 export const CODEX_PREEMPT_MS = 5 * 60_000
 
@@ -89,23 +90,6 @@ const CODEX_RESET_FIELDS = ['resets_in_seconds', 'reset_after_seconds', 'resets_
  */
 export const codexRateLimitReset: RateLimitResetReader = (_response, body, now) =>
   resetFromFields(jsonBody(body), CODEX_RESET_FIELDS, now)
-
-/**
- * Whether a failed response states a refusal the provider will not accept a
- * retry for, read from the same signals {@link httpLlmError} classifies with.
- *
- * The body is read from a copy: the error built from this response reads the
- * response itself, and a body consumed here would leave that error without the
- * provider's own message.
- * @param response - the failed response.
- * @returns true when the response's own signals state a final refusal.
- */
-async function statesFinalRefusal(response: Response): Promise<boolean> {
-  const body = await response.clone().text().catch(() => '')
-  const now = Date.now()
-  const reset = codexRateLimitReset(response, body, now) ?? retryAfterInstant(response, now)
-  return isEnforcementRefusal(response, body, reset, now)
-}
 
 /** Default instruction when the request carries no system prompt. */
 const DEFAULT_CODEX_INSTRUCTIONS = 'You are Codex, a coding agent based on GPT-5. '
@@ -136,8 +120,11 @@ const CODEX_MODALITIES: readonly ('text' | 'image')[] = ['text', 'image']
  * `ServiceTier::Fast.request_value()`. The legacy catalog spelling is the
  * `additional_speed_tiers` entry "fast".
  */
-const CODEX_FAST_SERVICE_TIER = 'priority'
+export const CODEX_FAST_SERVICE_TIER = 'priority'
 const CODEX_FAST_SPEED_TIER = 'fast'
+
+/** One session's speed choice: standard routing or the fast (priority) tier. */
+export type CodexSpeedTier = 'standard' | 'fast'
 
 /** Static codex flow facts for the OAuth flow engine. */
 export const codexFlow: FlowSpec = {
@@ -182,7 +169,7 @@ function accountIdOf(idToken: string | undefined): string {
 }
 
 /** User identity claims decoded from a codex id token. */
-interface CodexProfileClaims {
+export interface CodexProfileClaims {
   emailAddress?: string
   planType?: string
 }
@@ -258,8 +245,6 @@ function codexSession(tokens: CodexTokenResponse, fallback?: CodexSession): Code
  */
 export async function exchangeCodexCode(code: string, verifier: string, redirectUri: string): Promise<CodexSession> {
   const response = await proxiedFetch(CODEX_TOKEN_URL, {
-    // A redirect would replay the authorization code to another origin.
-    redirect: 'error',
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
@@ -281,8 +266,6 @@ export async function exchangeCodexCode(code: string, verifier: string, redirect
  */
 export async function refreshCodex(session: CodexSession): Promise<CodexSession> {
   const response = await proxiedFetch(CODEX_TOKEN_URL, {
-    // A redirect would replay the refresh token to another origin.
-    redirect: 'error',
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
@@ -306,87 +289,79 @@ export function isCodexPermanentRefreshError(error: unknown): boolean {
     && PERMANENT_REFRESH_CODES.has(error.oauthCode)
 }
 
-const CODEX_USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage'
+export const CODEX_USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage'
 export const CODEX_RESET_CREDITS_URL = 'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits'
-export const CODEX_RESET_CREDITS_CONSUME_URL = `${CODEX_RESET_CREDITS_URL}/consume`
 
-/** Auth headers shared by the ChatGPT backend JSON reads (usage and reset credits). */
-function codexJsonHeaders(session: CodexSession): Record<string, string> {
-  return {
-    'authorization': `Bearer ${session.accessToken}`,
-    'chatgpt-account-id': session.accountId,
-    'originator': 'codex_cli_rs',
-    'accept': 'application/json',
-    ...attributionHeaders(),
-  }
+/** One banked reset credit returned by the private ChatGPT backend (subset). */
+interface CodexResetCredit {
+  id?: unknown
+  reset_type?: unknown
+  status?: unknown
+  granted_at?: unknown
+  expires_at?: unknown
 }
 
-/**
- * Non-negative integer `available_count` on a usage or credits object.
- * @returns undefined when the field is absent or not a usable count, so callers
- *   can omit the row instead of showing a fabricated zero.
- */
-function codexResetCreditCount(value: unknown): number | undefined {
-  if (typeof value !== 'object' || value === null) return undefined
-  const count = (value as { available_count?: unknown }).available_count
-  if (typeof count !== 'number' || !Number.isInteger(count) || count < 0) return undefined
-  return count
+function parseResetDate(value: unknown): number | undefined {
+  if (typeof value !== 'string') return undefined
+  const timestamp = Date.parse(value)
+  return Number.isFinite(timestamp) ? timestamp : undefined
 }
 
-const RESET_CREDIT_STATUSES = new Set(['available', 'redeemed', 'expired'])
-
-function resetCreditStatus(value: unknown): ResetCredit['status'] {
-  return typeof value === 'string' && RESET_CREDIT_STATUSES.has(value)
-    ? value as ResetCredit['status']
-    : 'other'
+/** Read available banked resets. This endpoint is private and intentionally read-only. */
+export async function fetchCodexResetCredits(
+  session: CodexSession,
+  fetchFn: FetchFn = proxiedFetch,
+  signal?: AbortSignal,
+): Promise<NonNullable<ProviderUsage['resetCredits']>> {
+  const response = await fetchFn(CODEX_RESET_CREDITS_URL, {
+    headers: {
+      authorization: `Bearer ${session.accessToken}`,
+      'chatgpt-account-id': session.accountId,
+      originator: 'Codex Desktop',
+      'openai-beta': 'codex-1',
+      accept: 'application/json',
+      ...attributionHeaders(),
+    },
+    ...signal === undefined ? {} : { signal },
+  })
+  if (!response.ok) throw await oauthEndpointError(response, 'codex reset credits')
+  const payload = await response.json() as { credits?: unknown }
+  if (!Array.isArray(payload?.credits)) throw new Error('codex reset credits: unexpected response (missing credits array)')
+  return payload.credits.flatMap((value): NonNullable<ProviderUsage['resetCredits']> => {
+    if (typeof value !== 'object' || value === null) return []
+    const credit = value as CodexResetCredit
+    if (credit.status !== 'available' || credit.reset_type !== 'codex_rate_limits') return []
+    const grantedAt = parseResetDate(credit.granted_at)
+    const expiresAt = parseResetDate(credit.expires_at)
+    return [{ ...(typeof credit.id === 'string' && credit.id.trim().length > 0 ? { id: credit.id } : {}), ...(grantedAt === undefined ? {} : { grantedAt }), ...(expiresAt === undefined ? {} : { expiresAt }) }]
+  })
 }
 
-function optionalCreditText(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined
-}
+/** Definite outcome returned by the Codex reset-credit consume endpoint. */
+export type CodexResetConsumeOutcome = 'reset' | 'nothing_to_reset'
 
-/** Map one credits-list payload. Rows without an id are dropped. */
-function mapCodexResetCreditList(payload: unknown): ResetCreditList {
-  if (typeof payload !== 'object' || payload === null) {
-    throw new Error('codex reset credits returned no object')
-  }
-  const body = payload as { credits?: unknown }
-  const credits: ResetCredit[] = []
-  if (Array.isArray(body.credits)) {
-    for (const entry of body.credits) {
-      if (typeof entry !== 'object' || entry === null) continue
-      const row = entry as Record<string, unknown>
-      const id = optionalCreditText(row.id)
-      if (id === undefined) continue
-      const title = optionalCreditText(row.title)
-      const description = optionalCreditText(row.description)
-      const grantedAt = optionalCreditText(row.granted_at)
-      const expiresAt = optionalCreditText(row.expires_at)
-      const resetType = optionalCreditText(row.reset_type)
-      credits.push({
-        id,
-        status: resetCreditStatus(row.status),
-        ...title === undefined ? {} : { title },
-        ...description === undefined ? {} : { description },
-        ...grantedAt === undefined ? {} : { grantedAt },
-        ...expiresAt === undefined ? {} : { expiresAt },
-        ...resetType === undefined ? {} : { resetType },
-      })
-    }
-  }
-  const availableCount = codexResetCreditCount(payload)
-    ?? credits.filter(credit => credit.status === 'available').length
-  return { supported: true, availableCount, credits }
-}
-
-/** Printable credit ids only. Rejecting here happens before any consume request. */
-export function isCodexResetCreditId(value: string): boolean {
-  return value.length > 0 && value.length <= 256 && /^[\x21-\x7E]+$/.test(value)
-}
-
-/** Caller-generated idempotency key. The consume call never mints a replacement. */
-export function isCodexRedeemRequestId(value: string): boolean {
-  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+/** Spend one banked reset. The caller must already have confirmed the credit is still available. */
+export async function consumeCodexResetCredit(
+  session: CodexSession, creditId: string, requestId: string,
+  fetchFn: FetchFn = proxiedFetch, signal?: AbortSignal,
+): Promise<CodexResetConsumeOutcome> {
+  const response = await fetchFn(CODEX_RESET_CREDITS_URL + '/consume', {
+    method: 'POST',
+    headers: {
+      authorization: 'Bearer ' + session.accessToken,
+      'chatgpt-account-id': session.accountId,
+      originator: 'Codex Desktop', 'openai-beta': 'codex-1',
+      'content-type': 'application/json', accept: 'application/json',
+      ...attributionHeaders(),
+    },
+    body: JSON.stringify({ redeem_request_id: requestId, credit_id: creditId }),
+    ...signal === undefined ? {} : { signal },
+  })
+  if (!response.ok) throw await oauthEndpointError(response, 'codex consume reset')
+  const payload = await response.json() as { code?: unknown }
+  if (payload?.code === 'reset') return 'reset'
+  if (payload?.code === 'nothing_to_reset') return 'nothing_to_reset'
+  throw new Error('Reset was not confirmed. Verify the account in Codex before retrying.')
 }
 
 /** One `rate_limit.*_window` object of the wham/usage payload (subset). */
@@ -404,11 +379,6 @@ interface CodexUsageWindow {
 const SESSION_WINDOW_SECONDS = 5 * 60 * 60
 const WEEKLY_WINDOW_SECONDS = 7 * 24 * 60 * 60
 
-/** Whether a reported duration approximately matches the expected window length. */
-function matchesWindow(seconds: number, expected: number): boolean {
-  return seconds >= expected * 0.95 && seconds <= expected * 1.05
-}
-
 /**
  * Classify a wham/usage window by its reported duration. The backend has been
  * observed to place the weekly lane in `primary_window` with no secondary
@@ -423,6 +393,45 @@ function codexWindowKind(window: CodexUsageWindow, fallback: UsageWindow['kind']
   return 'other'
 }
 
+/** One `credits` object of the wham/usage payload (subset). */
+interface CodexCreditBalance {
+  has_credits?: unknown
+  unlimited?: unknown
+  balance?: unknown
+  overage_limit_reached?: unknown
+}
+
+/** Keep a finite decimal balance; drop blanks and non-numeric values. */
+function codexCreditBalanceString(value: unknown): string | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 && Number.isFinite(Number(trimmed)) ? trimmed : undefined
+}
+
+/**
+ * Map the purchased-credit object from `wham/usage`. Undefined when the
+ * backend omitted it, so a missing field is not reported as a zero balance.
+ */
+export function codexCreditBalance(value: unknown): CreditBalance | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const credits = value as CodexCreditBalance
+  const balance = codexCreditBalanceString(credits.balance)
+  const unlimited = credits.unlimited === true
+  const hasCredits = typeof credits.has_credits === 'boolean'
+    ? credits.has_credits
+    : unlimited || (balance !== undefined && Number(balance) > 0)
+  if (typeof credits.has_credits !== 'boolean' && !unlimited && balance === undefined && credits.overage_limit_reached !== true) {
+    return undefined
+  }
+  return {
+    hasCredits,
+    unlimited,
+    ...balance === undefined ? {} : { balance },
+    ...credits.overage_limit_reached === true ? { overageLimitReached: true } : {},
+  }
+}
+
 /** Map one wham/usage window into a {@link UsageWindow}; undefined when unusable. */
 function codexUsageWindow(value: unknown, fallbackKind: UsageWindow['kind']): UsageWindow | undefined {
   if (typeof value !== 'object' || value === null) return undefined
@@ -434,7 +443,9 @@ function codexUsageWindow(value: unknown, fallbackKind: UsageWindow['kind']): Us
   } else if (typeof window.reset_after_seconds === 'number' && window.reset_after_seconds > 0) {
     resetsAt = Date.now() + window.reset_after_seconds * 1000
   }
+  const durationMs = typeof window.limit_window_seconds === 'number' ? window.limit_window_seconds * 1000 : undefined
   return {
+    ...(durationMs !== undefined && Number.isFinite(durationMs) && durationMs > 0 ? { durationMs } : {}),
     kind: codexWindowKind(window, fallbackKind),
     usedPercent: window.used_percent,
     ...resetsAt === undefined ? {} : { resetsAt },
@@ -448,9 +459,7 @@ function codexUsageWindow(value: unknown, fallbackKind: UsageWindow['kind']): Us
  * rather than by slot, since the backend has been observed to report the
  * weekly lane as `primary_window` without a secondary window; slot order is
  * kept only as a fallback when the duration is absent. The lookup itself
- * consumes no rate-limit budget and does not spend a reset credit. A disclosed
- * `rate_limit_reset_credits.available_count` is copied through; a missing or
- * unusable count is omitted rather than reported as zero.
+ * consumes no rate-limit budget.
  * @param session - the stored session (used as-is; never refreshed here).
  * @param fetchFn - fetch implementation (injectable for tests).
  * @param signal - caller cancellation from the RPC transport.
@@ -462,142 +471,38 @@ export async function fetchCodexUsage(
   signal?: AbortSignal,
 ): Promise<ProviderUsage> {
   const response = await fetchFn(CODEX_USAGE_URL, {
-    headers: codexJsonHeaders(session),
+    headers: {
+      'authorization': `Bearer ${session.accessToken}`,
+      'chatgpt-account-id': session.accountId,
+      'originator': 'codex_cli_rs',
+      'accept': 'application/json',
+      ...attributionHeaders(),
+    },
     ...signal === undefined ? {} : { signal },
   })
   if (!response.ok) throw await oauthEndpointError(response, 'codex usage')
   const payload = await response.json() as {
     plan_type?: string
     rate_limit?: { primary_window?: unknown; secondary_window?: unknown }
-    rate_limit_reset_credits?: unknown
+    credits?: unknown
   }
   const windows: UsageWindow[] = []
   const primary = codexUsageWindow(payload.rate_limit?.primary_window, 'session')
   const secondary = codexUsageWindow(payload.rate_limit?.secondary_window, 'weekly')
   if (primary !== undefined) windows.push(primary)
   if (secondary !== undefined) windows.push(secondary)
-  const availableCount = codexResetCreditCount(payload.rate_limit_reset_credits)
+  const credits = codexCreditBalance(payload.credits)
   return {
     supported: true,
     windows,
     ...typeof payload.plan_type === 'string' && payload.plan_type.length > 0
       ? { plan: payload.plan_type }
       : {},
-    ...availableCount === undefined ? {} : { resetCredits: { availableCount } },
+    ...credits === undefined ? {} : { credits },
   }
 }
 
-/**
- * List banked rate-limit reset credits. This is a read. Tests must pass
- * `fetchFn`; the default transport is only for a real account lookup.
- * @param session - the stored session (used as-is; never refreshed here).
- * @param fetchFn - fetch implementation (injectable for tests).
- * @param signal - caller cancellation from the RPC transport.
- * @returns the mapped credit list.
- */
-export async function fetchCodexResetCredits(
-  session: CodexSession,
-  fetchFn: FetchFn = proxiedFetch,
-  signal?: AbortSignal,
-): Promise<ResetCreditList> {
-  const response = await fetchFn(CODEX_RESET_CREDITS_URL, {
-    headers: codexJsonHeaders(session),
-    ...signal === undefined ? {} : { signal },
-  })
-  if (!response.ok) throw await oauthEndpointError(response, 'codex reset credits')
-  return mapCodexResetCreditList(await response.json())
-}
-
-/**
- * Spend one banked reset credit. HTTP 200 spends it even when the body is
- * partial, so this function returns as soon as the response is OK and never
- * replaces the caller's idempotency key. A non-OK response throws before
- * returning. Tests must inject `fetchFn` and must not point it at a live account.
- * @param session - the stored session (used as-is; never refreshed here).
- * @param creditId - the credit to spend.
- * @param redeemRequestId - caller-generated UUID, reused on retry of this spend.
- * @param fetchFn - fetch implementation (injectable for tests).
- * @param signal - caller cancellation from the RPC transport.
- * @returns the provider's consume outcome.
- */
-export async function consumeCodexResetCredit(
-  session: CodexSession,
-  creditId: string,
-  redeemRequestId: string,
-  fetchFn: FetchFn = proxiedFetch,
-  signal?: AbortSignal,
-): Promise<ResetCreditConsumeResult> {
-  if (!isCodexResetCreditId(creditId)) throw new Error('codex reset credit id is not usable')
-  if (!isCodexRedeemRequestId(redeemRequestId)) throw new Error('codex redeem request id must be a UUID')
-  const response = await fetchFn(CODEX_RESET_CREDITS_CONSUME_URL, {
-    method: 'POST',
-    headers: {
-      ...codexJsonHeaders(session),
-      'content-type': 'application/json',
-    },
-    body: JSON.stringify({ credit_id: creditId, redeem_request_id: redeemRequestId }),
-    ...signal === undefined ? {} : { signal },
-  })
-  if (!response.ok) throw await oauthEndpointError(response, 'codex reset credit')
-  let payload: unknown = {}
-  try {
-    payload = await response.json()
-  } catch {
-    payload = {}
-  }
-  if (typeof payload !== 'object' || payload === null) return {}
-  const body = payload as { code?: unknown; windows_reset?: unknown }
-  const code = typeof body.code === 'string' && body.code.length > 0 ? body.code : undefined
-  const windowsReset = typeof body.windows_reset === 'number' && Number.isInteger(body.windows_reset)
-    ? body.windows_reset
-    : undefined
-  return {
-    ...code === undefined ? {} : { code },
-    ...windowsReset === undefined ? {} : { windowsReset },
-  }
-}
-
-/**
- * Usage snapshot for pool selection. When the usage payload reports at least
- * one reset credit, also read the credit list and keep the earliest available
- * expiry. A list failure leaves the usage snapshot unchanged. This does not
- * spend a credit.
- */
-export async function fetchCodexPoolUsage(
-  session: CodexSession,
-  fetchFn: FetchFn = proxiedFetch,
-  signal?: AbortSignal,
-): Promise<ProviderUsage> {
-  const usage = await fetchCodexUsage(session, fetchFn, signal)
-  const availableCount = usage.resetCredits?.availableCount
-  if (availableCount === undefined || availableCount <= 0) return usage
-  let list: ResetCreditList
-  try {
-    list = await fetchCodexResetCredits(session, fetchFn, signal)
-  } catch {
-    return usage
-  }
-  const soonestExpiresAt = soonestAvailableCreditExpiry(list)
-  if (soonestExpiresAt === undefined) return usage
-  return {
-    ...usage,
-    resetCredits: { availableCount, soonestExpiresAt },
-  }
-}
-
-/** Earliest future expiry among available credits, epoch ms. */
-function soonestAvailableCreditExpiry(list: ResetCreditList, now = Date.now()): number | undefined {
-  let soonest: number | undefined
-  for (const credit of list.credits ?? []) {
-    if (credit.status !== 'available' || credit.expiresAt === undefined) continue
-    const expiresAt = Date.parse(credit.expiresAt)
-    if (!Number.isFinite(expiresAt) || expiresAt <= now) continue
-    if (soonest === undefined || expiresAt < soonest) soonest = expiresAt
-  }
-  return soonest
-}
-
-const CODEX_MODELS_URL = 'https://chatgpt.com/backend-api/codex/models'
+export const CODEX_MODELS_URL = 'https://chatgpt.com/backend-api/codex/models'
 
 /**
  * Client version sent on the /models catalog request. The backend gates the
@@ -675,8 +580,10 @@ export async function fetchCodexModels(
     // codex-rs ModelVisibility: only "list" is picker-visible; hide/none are
     // dropped, and an absent or unknown value is included (in doubt, include).
     if (entry.visibility === 'hide' || entry.visibility === 'none') continue
+    // "ultra" is a Codex-client mode (max reasoning + automatic sub-agent
+    // delegation), not a wire value: the Responses API rejects it with HTTP 400.
     const efforts = (entry.supported_reasoning_levels ?? [])
-      .filter(level => typeof level.effort === 'string' && level.effort.length > 0)
+      .filter(level => typeof level.effort === 'string' && level.effort.length > 0 && level.effort !== 'ultra')
       .map(level => ({
         id: ReasoningEffortId(level.effort as string),
         name: effortDisplayName(level.effort as string),
@@ -720,7 +627,7 @@ export async function fetchCodexModels(
 }
 
 /** Constructor dependencies for {@link CodexAdapter}. */
-interface CodexAdapterOptions {
+export interface CodexAdapterOptions {
   /** Catalog compatibility version; defaults to the verified stable CLI version. */
   clientVersion?: string
   /** Automatic lookup used only when no explicit compatibility version is set. */
@@ -728,27 +635,22 @@ interface CodexAdapterOptions {
   models: readonly ModelEntry[]
   streamIdleTimeoutMs: number
   tokens: AccountTokenManager<CodexSession>
-  /** Optional, user-enabled recovery before output; returns whether to retry once. */
-  recoverQuota?: (account: string, signal: AbortSignal) => Promise<boolean>
   /** Late-bound pool facade (wired after adapter construction); pools list under their first member's provider. */
   pool?: () => PoolAdapter | undefined
   /** Whether to fetch the live catalog when logged in (false when config `models` overrides). */
   discovery: boolean
   /** Warning sink for discovery failures that fall back to the static catalog. */
   onWarn?: (message: string) => void
-  /** Fetch implementation for discovery and streaming requests; defaults to the configured proxy route. */
+  /** Fetch implementation for discovery (defaults to global fetch). */
   fetchFn?: FetchFn
   /** Resolve the attachment service per request; absent means image requests fail loudly. */
   resolveAttachments?: () => AttachmentStore | undefined
-  /** Durable per-account catalogue store seeding capability metadata across restarts. */
-  catalogStore?: CatalogStoreFactory
-  /** How long a stored catalogue is trusted before an explicit refresh may replace it; defaults to 24 h. */
-  catalogMaxAgeMs?: number
-  /** Failure cooldown for a catalogue request that sent no retry-after; defaults to 60 s. */
-  cacheRetryDelayMs?: number
-  /** Called once after a refresh stored a catalogue different from the previous one. */
-  onCatalogChanged?: (provider: string) => void
-  /** Per-account catalog bound for one catalogue request (defaults to the shared discovery timeout). */
+  /** Durable catalog store seeding capability metadata across restarts. */
+  catalogStore?: CatalogPersistence
+  onCatalogChanged?: () => void
+  /** Durable store for one NON-default account's catalog (the default's lives in `catalogStore`). */
+  accountCatalogStore?: (account: string) => CatalogPersistence
+  /** Per-account catalog bound for the picker union (defaults to {@link DISCOVERY_TIMEOUT_MS}). */
   discoveryTimeoutMs?: number
   /** How long this route may hold a turn open waiting for a rate-limit window; defaults to waiting on, six-hour ceiling. */
   rateLimit?: RateLimitWait
@@ -759,16 +661,14 @@ interface CodexAdapterOptions {
    */
   defaultEffortOf?: (model: string) => string | undefined
   contextWindowOf?: (model: string) => number | undefined
+  defaultContextWindow?: () => number | undefined
+  defaultMaxTokens?: () => number | undefined
   /**
-   * Per-model speed lookup (the composer Speed toggle's host half). Returns
-   * whether this model's stored configuration selects the fast tier; absent
-   * means every request stays on standard routing. The lookup answers only for
-   * the configuration: this adapter applies the tier only where its own catalog
-   * advertises `priority`, so a stored `fast` on a model that stopped
-   * advertising the tier keeps standard routing instead of sending a service
-   * tier the model cannot honour.
+   * Per-request speed lookup (the composer Speed toggle's host half). Returns
+   * whether this session's current choice sends the model on the fast tier;
+   * absent means every request stays on standard routing.
    */
-  speedFor?: (model: string) => Promise<boolean> | boolean
+  speedFor?: (sessionId: string | undefined, model: string) => Promise<boolean> | boolean
 }
 
 const CODEX_CALL_ID_MAX_LENGTH = 64
@@ -821,6 +721,51 @@ function normalizeCodexCallIds(input: ResponsesRequestInput['input']): Responses
   })
 }
 
+/** Text marking a repaired tool output as an unknown outcome; the model must verify before retrying. */
+export const CODEX_UNKNOWN_TOOL_OUTCOME = 'The tool call has no recorded result. Its outcome is unknown; verify external state before retrying any operation that may have side effects.'
+
+/**
+ * Reconcile one Responses input's tool-call pairing after id normalization:
+ * every `function_call` gets an output and every `function_call_output`
+ * matches a call. Missing outputs become error-style outputs whose text marks
+ * the outcome unknown; orphan outputs are dropped. Duplicate calls of one id
+ * receive exactly one repair output. The request is local repair only: the
+ * durable history stays authoritative and unchanged.
+ * @param input - normalized Responses input items.
+ * @returns the same array when already balanced, otherwise a repaired array.
+ */
+export function reconcileResponsesToolCalls(input: ResponsesRequestInput['input']): ResponsesRequestInput['input'] {
+  const calls = new Set<string>()
+  const outputs = new Set<string>()
+  for (const item of input) {
+    if (item.type === 'function_call' && typeof item.call_id === 'string') calls.add(item.call_id)
+    else if (item.type === 'function_call_output' && typeof item.call_id === 'string') outputs.add(item.call_id)
+  }
+  const missing = new Set([...calls].filter(callId => !outputs.has(callId)))
+  if (missing.size === 0 && [...outputs].every(callId => calls.has(callId))) return input
+  const balanced: ResponsesRequestInput['input'] = []
+  for (const item of input) {
+    if (item.type === 'function_call_output' && (typeof item.call_id !== 'string' || !calls.has(item.call_id))) {
+      continue
+    }
+    balanced.push(item)
+    if (item.type === 'function_call' && typeof item.call_id === 'string' && missing.delete(item.call_id)) {
+      balanced.push({ type: 'function_call_output', call_id: item.call_id, output: CODEX_UNKNOWN_TOOL_OUTCOME })
+    }
+  }
+  return balanced
+}
+
+/**
+ * Match the Codex CLI's subscription request: `persistent` stays in the picker
+ * but sends `disabled` as the wire effort. Older saved `ultra` selections
+ * still send `max` even though discovery no longer lists that client mode.
+ */
+export function codexWireEffort(effort: string): string {
+  if (effort === 'persistent') return 'disabled'
+  return effort === 'ultra' ? 'max' : effort
+}
+
 /**
  * The Responses request body for one generation. A fast-tier request (the
  * composer Speed toggle, the codex CLI's fast mode) carries
@@ -843,7 +788,7 @@ export function codexRequestBody(
       ? { tools: toResponsesTools(options.tools, { strict: false }), tool_choice: 'auto', parallel_tool_calls: true }
       : {},
     ...options.reasoningEffort !== undefined
-      ? { reasoning: { effort: String(options.reasoningEffort), summary: 'auto' } }
+      ? { reasoning: { effort: codexWireEffort(String(options.reasoningEffort)), summary: 'auto' } }
       : {},
     store: false,
     stream: true,
@@ -853,29 +798,42 @@ export function codexRequestBody(
   }
 }
 
+/** Adapt the current harness's first-class tool messages at the Codex boundary. */
+export function projectCodexMessages(messages: readonly Message[]): Message[] {
+  return messages.map((message) => {
+    if (String(message.role) !== 'tool') return message
+    const current = message as Message & { toolCallId?: string; isError?: boolean }
+    const callId = current.toolCallId
+      ?? (current.source?.kind === 'tool' ? String(current.source.callId) : undefined)
+    if (callId === undefined) throw new LlmError('Codex tool result has no call id', 'INVALID_REQUEST')
+    return {
+      ...message.id === undefined ? {} : { id: message.id },
+      role: 'user',
+      source: { kind: 'tool', callId: ToolCallId(callId) },
+      content: [{
+        type: 'tool-result',
+        toolCallId: ToolCallId(callId),
+        content: [...message.content],
+        ...current.isError === undefined ? {} : { isError: current.isError },
+      }],
+    }
+  })
+}
+
 /** Codex wire adapter: one instance serves the `codex` provider route. */
-export class CodexAdapter extends PoolBackedAdapter {
-  protected readonly catalogs: ProviderCatalog
-  /**
-   * Completed reasoning captured off the response stream, replayed on the next
-   * request of the same conversation: the codex backend returns an encrypted
-   * reasoning item only because the request asked for it, and a reasoning
-   * model continuing a tool chain must get that item back or it restarts from
-   * scratch every tool round trip. The store is namespaced per
-   * ACCOUNT × CONVERSATION × MODEL, idles entries out via a sliding TTL, and
-   * is dropped on auth transitions.
-   */
-  private readonly replay = new ReasoningReplayStore()
+export class CodexAdapter extends LlmAdapter {
+  private readonly catalog: ModelCatalogCache
+  /** In-memory catalogs for non-default accounts (the persisted cache is the default's). */
+  private readonly accountCatalogs = new Map<string, ModelCatalogCache>()
+  private accountCatalogsInvalidated = false
+  private readonly invalidatedAccounts = new Set<string>()
+  /** Account whose snapshot currently lives in {@link catalog}; cleared on default change. */
+  private catalogOwner: string | undefined
 
   constructor(private readonly options: CodexAdapterOptions) {
-    super(options)
+    super()
     codexClientVersion(options.clientVersion)
-    this.catalogs = new ProviderCatalog(options, 'codex', 'codex', {
-      staticRows: provider => this.staticModels(provider),
-      fetchCatalog: (account, signal) => this.fetchCatalog(account, signal),
-      row: (provider, model) => this.listed(provider, model),
-      ...options.discoveryTimeoutMs === undefined ? {} : { timeoutMs: options.discoveryTimeoutMs },
-    })
+    this.catalog = new ModelCatalogCache(options.catalogStore, undefined, options.onCatalogChanged)
   }
 
   /** Discovery fetcher: resolves the session through the refresh-aware path. */
@@ -885,24 +843,67 @@ export class CodexAdapter extends PoolBackedAdapter {
     return fetchCodexModels(await this.options.tokens.session(account), this.options.fetchFn, signal, version)
   }
 
-  /**
-   * Drop this account's cached catalogue, memory and disk, after login/logout or
-   * an identity change, so no read can serve the previous login's plan.
-   */
+  /** Drop cached catalogs after login/logout so the next list does not reuse a stale plan. */
   clearAccountCatalog(account?: string): void {
-    this.catalogs.clearAccountCatalog(account)
+    if (account === undefined) { this.accountCatalogsInvalidated = true; this.invalidatedAccounts.clear() }
+    else this.invalidatedAccounts.add(account)
+    // invalidate() also drops the persisted snapshot, so a logged-out account
+    // cannot resurface its models from disk.
+    if (account === undefined) {
+      for (const cache of this.accountCatalogs.values()) cache.invalidate()
+      this.accountCatalogs.clear()
+    } else {
+      this.accountCatalogs.get(account)?.invalidate()
+      this.accountCatalogs.delete(account)
+    }
+    if (account === undefined || this.catalogOwner === account || this.catalogOwner === undefined) {
+      this.catalogOwner = undefined
+      this.catalog.invalidate()
+    }
+  }
+
+  /** Default and secondary accounts each seed their own persisted catalog. */
+  private async catalogFor(account?: string): Promise<ModelCatalogCache> {
+    const defaultKey = await this.options.tokens.defaultAccount()
+    const key = account ?? defaultKey
+    if (key === undefined || key === defaultKey) {
+      if (this.catalogOwner !== undefined && this.catalogOwner !== defaultKey) {
+        this.catalog.invalidate()
+      }
+      this.catalogOwner = defaultKey
+      return this.catalog
+    }
+    let cache = this.accountCatalogs.get(key)
+    if (cache === undefined) {
+      cache = new ModelCatalogCache(this.options.accountCatalogStore?.(key), undefined, this.options.onCatalogChanged)
+      const invalidated = this.invalidatedAccounts.delete(key)
+      if (this.accountCatalogsInvalidated || invalidated) cache.invalidate()
+      this.accountCatalogs.set(key, cache)
+    }
+    return cache
+  }
+
+  /** Picker rows for discovered entries (the wire id doubles as the route id). */
+  private listed(provider: string, models: readonly DiscoveredModel[]): LlmModelInfo[] {
+    return models.map(model => ({
+      provider,
+      id: model.id,
+      name: model.name,
+      ...model.description === undefined ? {} : { description: model.description },
+      inputModalities: CODEX_MODALITIES,
+      ...model.priority === undefined ? {} : { priority: model.priority },
+    } as LlmModelInfo))
   }
 
   /**
-   * Drop every captured replay entry. Lookup correctness never depends on the
-   * call — the scope already carries the account identity — but the host
-   * wiring invokes this on every codex auth transition (login, logout,
-   * credential death) so a switched account's memory never holds the previous
-   * account's encrypted reasoning at all; conversation teardown is bounded by
-   * the TTL and the caps.
+   * The last catalog one account successfully listed, without any network.
+   * Routing asks for this when live discovery times out: an account that
+   * listed a model minutes ago is still a better answer than "no models".
    */
-  clearReplayState(): void {
-    this.replay.clear()
+  async lastKnownOwnModels(provider: string, account: string): Promise<readonly LlmModelInfo[] | undefined> {
+    if (!this.options.discovery || !await this.options.tokens.hasSession(account)) return undefined
+    const known = (await this.catalogFor(account)).lastKnown()
+    return known === undefined ? undefined : this.listed(provider, known)
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -926,23 +927,93 @@ export class CodexAdapter extends PoolBackedAdapter {
     }))
   }
 
-  /** One discovered entry as a picker row, carrying its advertised priority and description. */
-  private listed(provider: string, model: DiscoveredModel): LlmModelInfo {
-    return catalogRow(provider, model, CODEX_MODALITIES, {
-      ...model.description === undefined ? {} : { description: model.description },
-      ...model.priority === undefined ? {} : { priority: model.priority },
-    })
+  override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
+    const own = await this.listOwnModels(provider, undefined, undefined, true)
+    const pool = this.options.pool?.()
+    if (pool === undefined) return own
+    const extra = await pool.modelsForProvider(provider as ProviderId)
+    const seen = new Set(own.map(model => model.id))
+    // Account pools reuse the catalog row; only configured tiers are extra.
+    return [...own, ...extra.filter(model => !seen.has(model.id))]
+  }
+
+  /** The provider's own catalog: union of every account, or one account when named. */
+  async listOwnModels(provider: string, account?: string, signal?: AbortSignal, preferCached = false): Promise<readonly LlmModelInfo[]> {
+    if (account === undefined) {
+      const accounts = (await this.options.tokens.list()).map(entry => entry.key)
+      if (accounts.length === 0) return []
+      return unionAccountCatalogs(
+        accounts,
+        (key, accountSignal) => this.listOwnModels(provider, key, accountSignal, preferCached),
+        { timeoutMs: this.options.discoveryTimeoutMs ?? DISCOVERY_TIMEOUT_MS, ...signal === undefined ? {} : { signal } },
+      )
+    }
+    if (!await this.options.tokens.hasSession(account)) {
+      return []
+    }
+    if (!this.options.discovery) return this.staticModels(provider)
+    const catalog = await this.catalogFor(account)
+    try {
+      // The fetcher runs only on a cache miss, and resolves the session
+      // through the refresh-aware path so an expired access token renews here
+      // instead of failing discovery into the static fallback.
+      const discovered = await catalog.get(() => discoverOrRetryAuth(
+        force => this.options.tokens.session(account, force),
+        catalog,
+        () => this.fetchCatalog(account, signal),
+      ), preferCached)
+      return this.listed(provider, discovered)
+    } catch (error: unknown) {
+      // A cancelled discovery must not fall back to the static catalog — the
+      // caller (pool assembly) treats abort as "this account sits out".
+      if (isDiscoveryAborted(error, signal)) throw error
+      // A permanent refresh failure deletes the stored session: the provider
+      // is logged out, so hide it instead of showing a stale static catalog.
+      if (isMissingOrInvalidCredential(error)) return []
+      // The backend rejected the token again right after a forced refresh:
+      // the login is revoked server-side. Listing the built-in catalog here
+      // would route requests to a dead account and show phantom models.
+      if (isDiscoveryAuthFailure(error)) {
+        const who = (await this.options.tokens.peek(account))?.emailAddress ?? account ?? 'default account'
+        this.options.onWarn?.(
+          `codex rejected the login of ${who}; hiding its models until it logs in again (${errorChain(error)})`,
+        )
+        return []
+      }
+      // A transient failure (network, 5xx, timeout) must not demote a
+      // working account to the built-in catalog, which lags the backend by
+      // generations: the last successful discovery is the truthful answer.
+      const known = catalog.lastKnown()
+      if (known !== undefined) {
+        this.options.onWarn?.(
+          `codex model discovery failed; using the last discovered catalog (${errorChain(error)})`,
+        )
+        return this.listed(provider, known)
+      }
+      this.options.onWarn?.(
+        `codex model discovery failed; using the built-in catalog (${errorChain(error)})`,
+      )
+      return this.staticModels(provider)
+    }
   }
 
   /**
-   * The known entry for one model, from the account caches only. A discovered
-   * entry wins over the static one because it is the provider's own statement
-   * about the model; forgetting it while a session still uses its effort would
-   * fail the call, so this never trades the last-known metadata for a request.
+   * The discovered entry for one model. Resolved through the cache's
+   * stale-while-revalidate path so capability metadata stays stable across a
+   * long conversation: a discovered-only effort (one missing from the static
+   * CODEX_EFFORTS list) selected by the user must not vanish — and fail the
+   * call — just because the TTL lapsed mid-turn.
    */
   private async discovered(model: string, account?: string): Promise<DiscoveredModel | undefined> {
     if (!this.options.discovery) return undefined
-    return await this.catalogs.findModel(model, account)
+    const accounts = account === undefined
+      ? (await this.options.tokens.list()).map(entry => entry.key)
+      : [account]
+    return discoverAcrossAccounts(accounts, async account => {
+      const catalog = await this.catalogFor(account)
+      const models = await catalog.resolve(() => this.fetchCatalog(account))
+      return models?.find(entry => entry.id === model)
+    })
   }
 
   /** Whether the discovered catalog advertises a fast tier for this model. */
@@ -950,14 +1021,38 @@ export class CodexAdapter extends PoolBackedAdapter {
     return (await this.discovered(model, account))?.fastTier === true
   }
 
-  /** Ids of every known model with a fast tier (the Speed toggle's visibility list). */
+  /** Ids of every discovered model with a fast tier (the Speed toggle's visibility list). */
   async fastCapableModels(): Promise<string[]> {
     if (!this.options.discovery) return []
     // Not logged in → no fast models, so the Speed toggle hides after logout
     // (mirrors the listModels guard above). Union every account: a fast-capable
     // model only the non-default lists (e.g. gpt-5.6-sol) must still show Speed.
-    if ((await this.options.tokens.list()).length === 0) return []
-    return await this.catalogs.fastTierIds()
+    const accounts = (await this.options.tokens.list()).map(entry => entry.key)
+    if (accounts.length === 0) return []
+    const seen = new Set<string>()
+    const ids: string[] = []
+    for (const account of accounts) {
+      try {
+        const catalog = await this.catalogFor(account)
+        const models = await catalog.resolve(() => this.fetchCatalog(account))
+        for (const model of models ?? []) {
+          if (model.fastTier !== true || seen.has(model.id)) continue
+          seen.add(model.id)
+          ids.push(model.id)
+        }
+      } catch {
+        // sit out
+      }
+    }
+    return ids
+  }
+
+  override async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+    const pool = this.options.pool?.()
+    if (pool !== undefined && await pool.owns(provider as ProviderId, model)) {
+      return pool.resolveModel(provider, model)
+    }
+    return this.resolveOwnModel(provider, model)
   }
 
   /** Capability resolution of the provider's own models (the pool resolves members here). */
@@ -983,7 +1078,7 @@ export class CodexAdapter extends PoolBackedAdapter {
       ...discovered?.description === undefined ? {} : { description: discovered.description },
       inputModalities: configured?.inputModalities ?? CODEX_MODALITIES,
       context: { contextWindow: await this.contextWindowFor(model, account) },
-      defaultMaxTokens: configured?.maxTokens ?? CODEX_DEFAULT_MAX_TOKENS,
+      defaultMaxTokens: configured?.maxTokens ?? this.options.defaultMaxTokens?.() ?? CODEX_DEFAULT_MAX_TOKENS,
       ...(reasoning === undefined ? {} : { reasoning }),
     }
   }
@@ -998,36 +1093,35 @@ export class CodexAdapter extends PoolBackedAdapter {
 
   private async contextWindowFor(model: string, account?: string): Promise<number> {
     const limits = await this.contextLimits(model, account)
-    return Math.min(this.options.contextWindowOf?.(model) ?? limits.default, limits.max)
+    const requested = this.options.contextWindowOf?.(model)
+      ?? this.options.defaultContextWindow?.()
+      ?? limits.default
+    return Math.min(requested, limits.max)
   }
 
-  protected async *streamOwn(options: GenerateOptions, account?: string): AsyncIterable<StreamChunk> {
+  async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    const pool = this.options.pool?.()
+    if (pool !== undefined && await pool.owns(options.provider as ProviderId, options.model)) {
+      yield* pool.stream(options)
+      return
+    }
+    yield* this.streamCore(options)
+  }
+
+  /** Pool seam: stream through one specific account instead of the default. */
+  streamAccount(options: GenerateOptions, account: string): AsyncIterable<StreamChunk> {
+    return this.streamCore(options, account)
+  }
+
+  private async *streamCore(options: GenerateOptions, account?: string): AsyncIterable<StreamChunk> {
     const watchdog = idleWatchdog(options.signal, this.options.streamIdleTimeoutMs)
     try {
-      const key = account ?? await this.options.tokens.defaultAccount()
-      let session = await this.options.tokens.session(key)
-      // Replay scope: account identity × conversation × model. The ChatGPT
-      // account id is the session's long-lived identity, so an access-token
-      // refresh (and the 401 retry below) reuses the same scope.
-      const scope = reasoningReplayScope(session.accountId, options)
-      let response = await this.request(options, session, watchdog.signal, scope)
+      let session = await this.options.tokens.session(account)
+      let response = await this.request(options, session, watchdog.signal)
       if (response.status === 401) {
         // One forced refresh + retry on an unexpired-but-rejected token.
-        session = await this.options.tokens.session(key, true)
-        response = await this.request(options, session, watchdog.signal, scope)
-      }
-      // Recovery spends a banked reset credit and resends the request, so it is
-      // only for a window the provider says reopens. A 429 that states a refusal
-      // the provider is final about has no window to reopen, and asking for one
-      // spends a credit on an account the provider just declined to serve.
-      if (response.status === 429
-        && this.options.recoverQuota !== undefined
-        && !await statesFinalRefusal(response)) {
-        if (key !== undefined && await this.options.recoverQuota(key, watchdog.signal)) {
-          await response.body?.cancel()
-          session = await this.options.tokens.session(key)
-          response = await this.request(options, session, watchdog.signal, scope)
-        }
+        session = await this.options.tokens.session(account, true)
+        response = await this.request(options, session, watchdog.signal)
       }
       if (!response.ok) {
         throw await httpLlmError(response, 'codex API', {
@@ -1038,13 +1132,7 @@ export class CodexAdapter extends PoolBackedAdapter {
       if (response.body === null) {
         throw new LlmError('codex API returned no response body', EMPTY_RESPONSE_CODE)
       }
-      // The transform captures each completed reasoning item behind the call
-      // ids of the response that produced it (see ReasoningCapture).
-      const capture = new ReasoningCapture((callIds, items) => { this.replay.capture(scope, callIds, items) })
-      yield* streamResponses(response.body, () => { watchdog.pulse() }, (event) => {
-        capture.push(event)
-        return event
-      })
+      yield* streamResponses(response.body, () => { watchdog.pulse() })
     } catch (error: unknown) {
       throw mapFetchFailure('codex API', error, watchdog, options.signal)
     } finally {
@@ -1052,24 +1140,12 @@ export class CodexAdapter extends PoolBackedAdapter {
     }
   }
 
-  private async request(
-    options: GenerateOptions,
-    session: CodexSession,
-    signal: AbortSignal,
-    replayScopeKey: string,
-  ): Promise<Response> {
-    const messages = await resolveImages(options.messages, this.options.resolveAttachments?.(), signal)
-    // A stored fast tier reaches the wire only for a model whose own catalog
-    // advertises `priority`; otherwise the request keeps standard routing.
-    const fast = await this.options.speedFor?.(options.model) === true
-      && await this.supportsFastTier(options.model)
-    const body = codexRequestBody(options, toResponsesInput(
-      messages,
-      options.system,
-      // Captured completed reasoning replays ahead of its tool call.
-      callId => this.replay.replayFor(replayScopeKey, callId),
-    ), fast)
-    return (this.options.fetchFn ?? proxiedFetch)(CODEX_API_URL, {
+  private async request(options: GenerateOptions, session: CodexSession, signal: AbortSignal): Promise<Response> {
+    const messages = await resolveImages(projectCodexMessages(options.messages), this.options.resolveAttachments?.(), signal)
+    const fast = this.options.speedFor !== undefined
+      && await this.options.speedFor(options.sessionId, options.model)
+    const body = codexRequestBody(options, toResponsesInput(messages, options.system), fast)
+    return proxiedFetch(CODEX_API_URL, {
       method: 'POST',
       headers: {
         'authorization': `Bearer ${session.accessToken}`,

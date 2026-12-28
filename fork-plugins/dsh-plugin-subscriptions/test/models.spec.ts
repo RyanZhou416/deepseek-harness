@@ -9,35 +9,46 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import './keep-alive.js'
 import { MessageId, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
-import type { LlmModelInfo, Message } from '@deepseek-ai/dsh-llm'
-import { CodexAdapter, codexRequestBody, fetchCodexModels } from '../src/providers/codex.js'
-import { GrokAdapter } from '../src/providers/grok.js'
-import { ClaudeAdapter, claudeThinkingBody, fetchClaudeCatalogue } from '../src/providers/claude.js'
-import { claudeBuiltInCatalogue, claudeCatalogueListing } from '../src/providers/claude-catalogue.js'
+import type { Message } from '@deepseek-ai/dsh-llm'
 import {
-  claudeDocumentedLimits,
-  claudeModelLimits,
-  claudeOneMillionModelId,
-  claudeProfileLimits,
-} from '../src/providers/claude-model-limits.js'
-import { CLAUDE_CODE_2_1_288_PROFILE } from '@tormentalabs/claude-code-wire-compat'
+  CodexAdapter,
+  codexRequestBody,
+  fetchCodexModels,
+  isCodexPermanentRefreshError,
+  projectCodexMessages,
+} from '../src/providers/codex.js'
+import { toResponsesInput } from '../src/translate/responses.js'
+import { GrokAdapter } from '../src/providers/grok.js'
+import { ClaudeAdapter, claudeRequestBody, fetchClaudeModels } from '../src/providers/claude.js'
+import { Config } from '../src/index.js'
 import { CopilotAdapter, fetchCopilotModels } from '../src/providers/copilot.js'
-import { ModelCatalogCache, OAuthEndpointError } from '../src/providers/common.js'
+import { ModelCatalogCache } from '../src/providers/common.js'
 import { AccountTokenManager } from '../src/providers/accounts.js'
-import type { AccountAwareAdapter } from '../src/providers/accounts.js'
-import type { CatalogFailure, CatalogPersistence, CatalogRecord, CatalogSnapshot, CatalogStoreFactory, FetchFn } from '../src/providers/common.js'
+import { PoolAdapter } from '../src/providers/pool.js'
+import { poolKey } from '../src/providers/pool-family.js'
+import { PoolHealthRegistry } from '../src/providers/pool-health.js'
+import { PoolUsageTracker } from '../src/providers/pool-usage.js'
+import type { CatalogPersistence, CatalogSnapshot, FetchFn } from '../src/providers/common.js'
 import type { ClaudeSession, CodexSession, CopilotSession, GrokSession } from '../src/auth/store.js'
-import { withTimeout } from '../src/providers/common.js'
+import { oauthEndpointError, withTimeout } from '../src/providers/common.js'
 
 const STATIC_CODEX = [{ id: 'gpt-5.1-codex', name: 'GPT-5.1 Codex' }]
 const STATIC_CLAUDE = [{ id: 'claude-opus-4-5', name: 'Claude Opus 4.5' }]
 const STATIC_GROK = [{ id: 'grok-4', name: 'Grok 4' }]
 
-/**
- * Older than the route's default freshness window (24 h), so an explicit
- * refresh is eligible to replace it and a read still serves it as-is.
- */
-const PAST_FRESHNESS_MS = 25 * 60 * 60_000
+test('Codex projects current harness tool messages into correlated Responses outputs', () => {
+  const messages = projectCodexMessages([{
+    id: MessageId('tool-message'),
+    role: 'tool',
+    toolCallId: 'call-current',
+    source: { kind: 'tool', callId: 'call-current' },
+    content: [{ type: 'text', text: 'done' }],
+    isError: false,
+  } as unknown as Message])
+  assert.deepEqual(toResponsesInput(messages).input, [
+    { type: 'function_call_output', call_id: 'call-current', output: 'done' },
+  ])
+})
 
 test('Codex context overrides clamp per account, restore defaults, and distrust missing maxima', async () => {
   let requested: number | undefined = 512_000
@@ -53,9 +64,6 @@ test('Codex context overrides clamp per account, restore defaults, and distrust 
       { slug: 'unknown-max', context_window: 272000 },
     ] }))) as FetchFn,
   })
-  // Each account's ceiling is discovered per account, at an explicit refresh.
-  await primeCatalog(adapter, 'codex', 'pro')
-  await primeCatalog(adapter, 'codex', 'plus')
   assert.equal((await adapter.resolveOwnModel('codex', 'm', 'pro')).context?.contextWindow, 512000)
   assert.equal((await adapter.resolveOwnModel('codex', 'm', 'plus')).context?.contextWindow, 300000)
   assert.equal((await adapter.resolveOwnModel('codex', 'unknown-max', 'pro')).context?.contextWindow, 272000)
@@ -63,6 +71,66 @@ test('Codex context overrides clamp per account, restore defaults, and distrust 
   assert.equal((await adapter.resolveOwnModel('codex', 'm', 'pro')).context?.contextWindow, 272000)
   requested = 128000
   assert.equal((await adapter.resolveOwnModel('codex', 'm', 'pro')).context?.contextWindow, 128000)
+})
+
+test('Codex provider budgets preserve saved context and static output overrides without disabling discovery', async () => {
+  let globalWindow: number | undefined = 350000
+  let globalOutput: number | undefined = 32768
+  let perModel: number | undefined
+  const session = { accessToken: 'p', refreshToken: 'r', accountId: 'p', expiresAt: Date.now() + 3600000 }
+  const adapter = new CodexAdapter({
+    models: [{ id: 'static', contextWindow: 230000, maxTokens: 8192 }], discovery: true,
+    tokens: memoryAccounts({ p: session }), streamIdleTimeoutMs: 1000,
+    defaultContextWindow: () => globalWindow, defaultMaxTokens: () => globalOutput,
+    contextWindowOf: model => model === 'static' ? perModel : undefined,
+    fetchFn: (async () => new Response(JSON.stringify({ models: [
+      { slug: 'static', context_window: 272000, max_context_window: 300000 },
+      { slug: 'new', context_window: 272000, max_context_window: 300000 },
+      { slug: 'unknown-max', context_window: 200000 },
+    ] }))) as FetchFn,
+  })
+  assert.deepEqual((await adapter.listOwnModels('codex', 'p')).map(row => row.id), ['static', 'new', 'unknown-max'])
+  assert.equal((await adapter.resolveOwnModel('codex', 'new', 'p')).context?.contextWindow, 300000)
+  assert.equal((await adapter.resolveOwnModel('codex', 'new', 'p')).defaultMaxTokens, 32768)
+  assert.equal((await adapter.resolveOwnModel('codex', 'unknown-max', 'p')).context?.contextWindow, 200000)
+  assert.equal((await adapter.resolveOwnModel('codex', 'static', 'p')).context?.contextWindow, 300000)
+  assert.equal((await adapter.resolveOwnModel('codex', 'static', 'p')).defaultMaxTokens, 8192)
+  perModel = 150000
+  assert.equal((await adapter.resolveOwnModel('codex', 'static', 'p')).context?.contextWindow, 150000)
+  perModel = undefined
+  globalWindow = undefined
+  globalOutput = undefined
+  assert.equal((await adapter.resolveOwnModel('codex', 'static', 'p')).context?.contextWindow, 272000, 'unset preserves discovery precedence')
+  assert.equal((await adapter.resolveOwnModel('codex', 'new', 'p')).defaultMaxTokens, 8_192)
+})
+
+test('Codex pool budgets intersect per-account limits and mixed-provider members', async () => {
+  const session = { accessToken: 'token', refreshToken: 'r', accountId: 'pro', expiresAt: Date.now() + 3600000 }
+  let globalWindow = 500000
+  const codex = new CodexAdapter({
+    models: [], discovery: true, tokens: memoryAccounts({ pro: session, plus: { ...session, accountId: 'plus' } }),
+    streamIdleTimeoutMs: 1000, defaultContextWindow: () => globalWindow, defaultMaxTokens: () => 32000,
+    fetchFn: (async (_url, init) => new Response(JSON.stringify({ models: [{ slug: 'm', context_window: 272000,
+      max_context_window: new Headers(init?.headers).get('chatgpt-account-id') === 'pro' ? 800000 : 300000 }] }))) as FetchFn,
+  })
+  const claude = new ClaudeAdapter({ models: [{ id: 'other', contextWindow: 250000, maxTokens: 16000 }],
+    discovery: false, tokens: memoryAccounts({ pro: claudeSession }), streamIdleTimeoutMs: 1000 })
+  const pool = new PoolAdapter({
+    adapters: { codex, claude }, health: new PoolHealthRegistry(), usage: new PoolUsageTracker(() => undefined),
+    strategy: 'priority', switchMargin: 2, defaultAccount: async () => 'pro', tiers: {}, onWarn: () => {},
+    families: async () => new Map([
+      [poolKey('codex', 'm'), { members: [{ provider: 'codex', model: 'm', account: 'pro' }, { provider: 'codex', model: 'm', account: 'plus' }] }],
+      [poolKey('codex', 'tier'), { members: [{ provider: 'codex', model: 'm', account: 'pro' }, { provider: 'claude', model: 'other', account: 'pro' }], extra: true }],
+    ]),
+  })
+  const pooled = await pool.resolveModel('codex', 'm')
+  assert.equal(pooled.context?.contextWindow, 300000)
+  assert.equal(pooled.defaultMaxTokens, 32000)
+  const mixed = await pool.resolveModel('codex', 'tier')
+  assert.equal(mixed.context?.contextWindow, 250000)
+  assert.equal(mixed.defaultMaxTokens, 16000)
+  globalWindow = 200000
+  assert.equal((await pool.resolveModel('codex', 'm')).context?.contextWindow, 200000)
 })
 
 const codexSession: CodexSession = {
@@ -163,7 +231,6 @@ function codexAdapter(overrides: {
   fetchFn?: FetchFn
   warnings?: string[]
   defaultEffortOf?: (model: string) => string | undefined
-  discoveryTimeoutMs?: number
 }): CodexAdapter {
   return new CodexAdapter({
     models: STATIC_CODEX,
@@ -175,15 +242,7 @@ function codexAdapter(overrides: {
       ? {}
       : { onWarn: (message: string) => { overrides.warnings?.push(message) } },
     ...overrides.defaultEffortOf === undefined ? {} : { defaultEffortOf: overrides.defaultEffortOf },
-    ...overrides.discoveryTimeoutMs === undefined ? {} : { discoveryTimeoutMs: overrides.discoveryTimeoutMs },
   })
-}
-
-/** One release-on-demand barrier, so a pending request is a state, not a delay. */
-function deferred(): { promise: Promise<void>; release: () => void } {
-  let release!: () => void
-  const promise = new Promise<void>((resolve) => { release = resolve })
-  return { promise, release }
 }
 
 const CODEX_MODELS_PAYLOAD = {
@@ -196,6 +255,7 @@ const CODEX_MODELS_PAYLOAD = {
       supported_reasoning_levels: [
         { effort: 'low', description: 'fast' },
         { effort: 'high', description: 'thorough' },
+        { effort: 'ultra', description: 'client-side delegation mode' },
       ],
       default_reasoning_level: 'high',
       visibility: 'list',
@@ -263,20 +323,13 @@ test('codex catalog refresh invalidates all accounts and preserves configured ve
       return new Response(JSON.stringify({ models: [{ slug: fresh ? 'gpt-6-astra' : 'gpt-5.6-sol' }] }))
     },
   })
-  /** Refresh both accounts explicitly, then read the union. */
-  const refreshed = async (): Promise<string[]> => {
-    await primeCatalog(adapter, 'codex', 'first')
-    await primeCatalog(adapter, 'codex', 'second')
-    return (await adapter.listModels('codex')).map(model => model.id)
-  }
-  assert.deepEqual(await refreshed(), ['gpt-5.6-sol'])
-  assert.equal(calls.length, 2)
+  assert.deepEqual((await adapter.listModels('codex')).map(model => model.id), ['gpt-5.6-sol'])
   fresh = true
-  assert.deepEqual(await refreshed(), ['gpt-5.6-sol'], 'a fresh entry is not re-requested')
+  assert.deepEqual((await adapter.listModels('codex')).map(model => model.id), ['gpt-5.6-sol'])
   assert.equal(calls.length, 2)
   adapter.clearAccountCatalog()
-  assert.deepEqual(await refreshed(), ['gpt-6-astra'])
-  assert.equal(calls.length, 4, 'both accounts are fetched again after their caches were dropped')
+  assert.deepEqual((await adapter.listModels('codex')).map(model => model.id), ['gpt-6-astra'])
+  assert.equal(calls.length, 4, 'both accounts are fetched again within the TTL')
 })
 
 test('codex adapter uses the automatic compatibility version for catalog requests', async () => {
@@ -290,21 +343,19 @@ test('codex adapter uses the automatic compatibility version for catalog request
       return Response.json({ models: [{ slug: 'gpt-6-astra' }] })
     },
   })
-  await primeCatalog(adapter, 'codex')
   assert.deepEqual((await adapter.listModels('codex')).map(model => model.id), ['gpt-6-astra'])
-  await primeCatalog(adapter, 'codex')
+  await adapter.listModels('codex')
   assert.equal(lookups, 1, 'a cached model list needs no version lookup')
 })
 
 test('codex discovery maps, filters hidden entries, and sorts by priority', async () => {
   const { fetchFn, calls } = fakeFetch(CODEX_MODELS_PAYLOAD)
   const adapter = codexAdapter({ session: codexSession, fetchFn })
-  await primeCatalog(adapter, 'codex')
   const models = await adapter.listModels('codex')
   assert.deepEqual(models.map(model => model.id), ['gpt-5.1-codex', 'gpt-5.2-codex'])
   assert.equal(models[1].name, 'GPT-5.2 Codex')
   assert.equal(models[1].description, 'newest')
-  // Reads never request: the one request was the explicit refresh above.
+  // The TTL cache serves the second call without another fetch.
   await adapter.listModels('codex')
   assert.equal(calls(), 1)
 })
@@ -312,12 +363,13 @@ test('codex discovery maps, filters hidden entries, and sorts by priority', asyn
 test('resolveModel prefers discovered context window and reasoning efforts', async () => {
   const { fetchFn } = fakeFetch(CODEX_MODELS_PAYLOAD)
   const adapter = codexAdapter({ session: codexSession, fetchFn })
-  await primeCatalog(adapter, 'codex')
+  await adapter.listModels('codex')
   const resolved = await adapter.resolveModel('codex', 'gpt-5.2-codex')
   assert.equal(resolved.context?.contextWindow, 500_000)
   assert.deepEqual(
     resolved.reasoning?.efforts.map(effort => effort.id),
     ['low', 'high'],
+    'the client-only ultra mode is dropped',
   )
   assert.equal(resolved.reasoning?.defaultEffort, 'high')
   // A model the catalog did not advertise falls back to static defaults.
@@ -333,7 +385,7 @@ test('a configured default effort wins over the discovered one (codex)', async (
     fetchFn,
     defaultEffortOf: model => model === 'gpt-5.2-codex' ? 'low' : undefined,
   })
-  await primeCatalog(adapter, 'codex')
+  await adapter.listModels('codex')
   const resolved = await adapter.resolveModel('codex', 'gpt-5.2-codex')
   assert.equal(resolved.reasoning?.defaultEffort, 'low')
   assert.deepEqual(resolved.reasoning?.efforts.map(effort => effort.id), ['low', 'high'])
@@ -352,7 +404,7 @@ test('a configured default the discovered catalog dropped does not reach the wir
     fetchFn,
     defaultEffortOf: () => 'max',
   })
-  await primeCatalog(adapter, 'codex')
+  await adapter.listModels('codex')
   const resolved = await adapter.resolveModel('codex', 'gpt-5.2-codex')
   assert.deepEqual(resolved.reasoning?.efforts.map(effort => effort.id), ['low', 'high'],
     'an unadvertised level is not invented into the capability set')
@@ -399,67 +451,19 @@ test('a configured default cannot invent a reasoning block for claude', async ()
   assert.equal((await plain.resolveModel('claude', 'claude-opus-4-5')).reasoning, undefined)
 })
 
-test('the pinned catalogue is what advertises claude reasoning efforts', async () => {
-  // The effort levels come from the pinned profile, not from discovery: the adapter below
-  // never reads a catalog, and the settings surface still has to offer what the model accepts.
-  const claude = new ClaudeAdapter({
-    models: STATIC_CLAUDE,
-    streamIdleTimeoutMs: 1000,
-    tokens: memoryTokens(claudeSession),
-    discovery: false,
-  })
-  // `effort` carries low/medium/high, `xhigh_effort` adds xhigh and `max_effort` adds max.
-  const sonnet5 = await claude.resolveModel('claude', 'claude-sonnet-5')
-  assert.deepEqual(sonnet5.reasoning?.efforts.map(effort => effort.id), ['low', 'medium', 'high', 'xhigh', 'max'])
-  assert.equal(sonnet5.reasoning?.efforts[3].name, 'Extra High')
-  // The catalogue's own `default_effort` is what the picker preselects.
-  assert.equal(sonnet5.reasoning?.defaultEffort, 'high')
-  const sonnet46 = await claude.resolveModel('claude', 'claude-sonnet-4-6')
-  assert.deepEqual(sonnet46.reasoning?.efforts.map(effort => effort.id), ['low', 'medium', 'high', 'max'])
-  assert.equal(sonnet46.reasoning?.defaultEffort, undefined, 'a model the catalogue gives no default keeps none')
-  assert.equal((await claude.resolveModel('claude', 'claude-opus-5-5')).reasoning?.defaultEffort, 'medium')
-  // A model whose entry carries no effort flag advertises none, so a level cannot be chosen
-  // for it in the first place.
-  assert.equal((await claude.resolveModel('claude', 'claude-opus-4-5')).reasoning, undefined)
-  assert.equal((await claude.resolveModel('claude', 'claude-3-7-sonnet')).reasoning, undefined)
-})
-
-test('a dotted, dated or marked spelling advertises the catalogued model effort set', async () => {
-  // The effort flags are read from the catalogue entry, and the entry key is the wire library's
-  // normalization: a spelling that missed the key advertised no effort at all.
-  const claude = new ClaudeAdapter({
-    models: STATIC_CLAUDE,
-    streamIdleTimeoutMs: 1000,
-    tokens: memoryTokens(claudeSession),
-    discovery: false,
-  })
-  const plain = await claude.resolveModel('claude', 'claude-sonnet-4-6')
-  for (const spelled of ['claude-sonnet-4.6', 'claude-sonnet-4-6-20250929', 'claude-sonnet-4.6[1m]']) {
-    assert.deepEqual((await claude.resolveModel('claude', spelled)).reasoning, plain.reasoning, spelled)
-  }
-  const opus48 = await claude.resolveModel('claude', 'claude-opus-4-8')
-  assert.deepEqual(
-    (await claude.resolveModel('claude', 'claude-opus-4.8')).reasoning?.efforts.map(effort => effort.id),
-    opus48.reasoning?.efforts.map(effort => effort.id),
-  )
-})
-
 test('codex discovery failure falls back to the static catalog with a warning', async () => {
   const warnings: string[] = []
   const { fetchFn } = fakeFetch({ error: 'boom' }, 500)
   const adapter = codexAdapter({ session: codexSession, fetchFn, warnings })
-  await primeCatalog(adapter, 'codex')
   const models = await adapter.listModels('codex')
   assert.deepEqual(models.map(model => model.id), ['gpt-5.1-codex'])
   assert.equal(warnings.length, 1)
-  assert.match(warnings[0], /codex model catalogue refresh failed/)
+  assert.match(warnings[0], /codex model discovery failed/)
 })
 
 test('codex config override wins over discovery entirely', async () => {
   const { fetchFn, calls } = fakeFetch(CODEX_MODELS_PAYLOAD)
   const adapter = codexAdapter({ session: codexSession, fetchFn, discovery: false })
-  // Even an explicit refresh is a no-op: the configured catalog is the answer.
-  await primeCatalog(adapter, 'codex')
   const models = await adapter.listModels('codex')
   assert.deepEqual(models.map(model => model.id), ['gpt-5.1-codex'])
   assert.equal(calls(), 0)
@@ -474,9 +478,83 @@ test('grok discovery maps the data array', async () => {
     discovery: true,
     fetchFn,
   })
-  await primeCatalog(adapter, 'grok')
   const models = await adapter.listModels('grok')
   assert.deepEqual(models.map(model => model.id), ['grok-4-1', 'grok-code-2'])
+})
+
+test('grok discovery exposes catalog context tiers and clamps the requested window', async () => {
+  // Both the api.x.ai list and the CLI catalog read the same injected payload:
+  // the ids come from the former, the window metadata from the latter.
+  const payload = {
+    data: [
+      { id: 'grok-4.7', name: 'Grok 4.7', context_window: 256_000, context_windows: [500_000, 256_000, 500_000, 0, -1, 1.5] },
+      { id: 'grok-4.6', name: 'Grok 4.6', context_window: 256_000, context_windows: [500_000] },
+      { id: 'grok-4.3', name: 'Grok 4.3', context_window: 256_000 },
+    ],
+  }
+  let requested: number | undefined = 872_000
+  const adapter = new GrokAdapter({
+    models: STATIC_GROK,
+    streamIdleTimeoutMs: 1000,
+    tokens: memoryTokens(grokSession),
+    discovery: true,
+    fetchFn: fakeFetch(payload).fetchFn,
+    contextWindowOf: () => requested,
+  })
+  const models = await adapter.listModels('grok')
+  assert.deepEqual(models.map(model => model.id), ['grok-4.7', 'grok-4.6', 'grok-4.3'])
+  // The catalog's tiers are the only source of the ceiling (issue #149).
+  assert.deepEqual(await adapter.contextLimits('grok-4.7'), {
+    default: 256_000, max: 500_000, options: [256_000, 500_000],
+  })
+  // A single extra tier combines with the scalar default so the choice is preserved.
+  assert.deepEqual(await adapter.contextLimits('grok-4.6'), {
+    default: 256_000, max: 500_000, options: [256_000, 500_000],
+  })
+  assert.deepEqual(await adapter.contextLimits('grok-4.3'), { default: 256_000, max: 256_000 })
+  // A request above the largest tier is capped; following the provider stays
+  // on the advertised default; a smaller request is honoured as-is.
+  assert.equal((await adapter.resolveModel('grok', 'grok-4.7')).context?.contextWindow, 500_000)
+  // Models without a tier list can shrink but never grow past the default.
+  assert.equal((await adapter.resolveModel('grok', 'grok-4.3')).context?.contextWindow, 256_000)
+  requested = undefined
+  assert.equal((await adapter.resolveModel('grok', 'grok-4.7')).context?.contextWindow, 256_000)
+  requested = 500_000
+  assert.equal((await adapter.resolveModel('grok', 'grok-4.7')).context?.contextWindow, 500_000)
+  requested = 128_000
+  assert.equal((await adapter.resolveModel('grok', 'grok-4.7')).context?.contextWindow, 128_000)
+})
+
+test('grok contextLimits and resolveOwnModel scope lookups to the named account', async () => {
+  const accounts = new Map<string, GrokSession>([
+    ['alice', { ...grokSession, accessToken: 'tok-alice', account: 'alice@example.com' }],
+    ['bob', { ...grokSession, accessToken: 'tok-bob', account: 'bob@example.com' }],
+  ])
+  const tokens = {
+    async list() { return [...accounts.entries()].map(([key, session]) => ({ key, session })) },
+    async defaultAccount() { return 'alice' },
+    async hasSession(account?: string) { return accounts.has(account ?? 'alice') },
+    async session(account?: string) { return accounts.get(account ?? 'alice')! },
+  } as unknown as AccountTokenManager<GrokSession>
+  const fetchFn: FetchFn = async (_url, init) => {
+    const auth = (init?.headers as Record<string, string> | undefined)?.authorization
+    const data = auth === 'Bearer tok-alice'
+      ? [{ id: 'grok-4.7', name: 'Grok 4.7', context_window: 256_000 }]
+      : [{ id: 'grok-4.7', name: 'Grok 4.7', context_window: 256_000, context_windows: [256_000, 500_000] }]
+    return new Response(JSON.stringify({ data }), { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+  const adapter = new GrokAdapter({
+    models: STATIC_GROK,
+    streamIdleTimeoutMs: 1000,
+    tokens,
+    discovery: true,
+    fetchFn,
+    contextWindowOf: () => 500_000,
+  })
+  assert.deepEqual(await adapter.contextLimits('grok-4.7', 'alice'), { default: 256_000, max: 256_000 })
+  assert.deepEqual(await adapter.contextLimits('grok-4.7', 'bob'), { default: 256_000, max: 500_000, options: [256_000, 500_000] })
+  assert.equal((await adapter.resolveOwnModel('grok', 'grok-4.7', 'alice')).context?.contextWindow, 256_000)
+  assert.equal((await adapter.resolveOwnModel('grok', 'grok-4.7', 'bob')).context?.contextWindow, 500_000)
 })
 
 test('claude logged in returns the static catalog', async () => {
@@ -490,350 +568,50 @@ test('claude logged in returns the static catalog', async () => {
   assert.deepEqual(models.map(model => model.id), ['claude-opus-4-5'])
 })
 
-// The endpoint carries additions to the catalogue the client already holds, under the
-// field name `additional_model_options` beside `additional_model_costs`.
-const CLAUDE_BOOTSTRAP_PAYLOAD = {
-  client_data: null,
-  additional_model_options: [
-    { model: 'claude-opus-5-5', name: 'Claude Opus 5.5', description: 'newest' },
-    { model: 'claude-bare' },
-    { model: 'claude-retired', name: 'Retired', disabled_reason: 'no longer offered' },
-    { name: 'nameless' },
+// The subscription endpoint advertises each model's limits (#101).
+const CLAUDE_MODELS_PAYLOAD = {
+  data: [
+    { type: 'model', id: 'claude-opus-5-5', display_name: 'Claude Opus 5.5', max_input_tokens: 1_000_000, max_tokens: 128_000 },
+    { type: 'model', id: 'claude-opus-4-5', display_name: 'Claude Opus 4.5', max_input_tokens: 200_000, max_tokens: 64_000 },
+    { type: 'model', id: 'claude-bare', display_name: 'Bare' },
+    { type: 'model', id: 'claude-odd', display_name: 'Odd', max_input_tokens: '1e6', max_tokens: -5 },
   ],
 }
 
-test('claudeThinkingBody refuses a manual budget on Opus 5.5', () => {
-  assert.deepEqual(
-    claudeThinkingBody('claude-opus-5-5', 'enabled', 32_000),
-    { type: 'adaptive' },
-  )
-  assert.deepEqual(
-    claudeThinkingBody('claude-opus-5-5', undefined, 32_000),
-    { type: 'adaptive' },
-  )
-  assert.deepEqual(
-    claudeThinkingBody('claude-opus-4-5', 'enabled', 32_000),
-    { type: 'enabled', budgetTokens: 16_000 },
-  )
-  assert.equal(claudeThinkingBody('claude-opus-4-5', undefined, 32_000), undefined)
-})
-
-test('a dotted, dated or marked spelling of Opus 5.5 still refuses the manual budget', () => {
-  // The refusal is keyed on the catalogue id. A raw literal comparison let every other spelling
-  // of the same model through, and a manual budget on Opus 5.5 is an API error in all of them.
-  for (const model of ['claude-opus-5.5', 'claude-opus-5.5[1m]', 'claude-opus-5-5-20260101']) {
-    assert.deepEqual(claudeThinkingBody(model, 'enabled', 32_000), { type: 'adaptive' }, model)
-  }
-  // A model that only has the same shape keeps the manual budget its entry allows.
-  assert.deepEqual(claudeThinkingBody('claude-opus-4.8', 'enabled', 32_000), { type: 'enabled', budgetTokens: 16_000 })
-})
-
-test('the thinking budget stays strictly under the output cap it is derived from', () => {
-  // `budget_tokens >= max_tokens` is an API error in extended thinking, so the derived budget
-  // has to stay below whatever cap a model now resolves to — including the 128K a flagship
-  // reports, which is four times the pair this route used to report for every model.
-  for (const model of ['claude-opus-4-5', 'claude-haiku-4-5', 'claude-fable-5']) {
-    for (const maxTokens of [8_192, 32_000, 64_000, 128_000]) {
-      const thinking = claudeThinkingBody(model, 'enabled', maxTokens)
-      if (thinking?.budgetTokens === undefined) continue
-      assert.ok(thinking.budgetTokens < maxTokens, `${model} at ${String(maxTokens)} keeps the budget under the cap`)
-    }
-  }
-  assert.deepEqual(claudeThinkingBody('claude-opus-4-5', 'enabled', 128_000), { type: 'enabled', budgetTokens: 64_000 })
-})
-
-test('the documented limit outranks the catalogue window, which outranks the conservative pair', () => {
-  // A native-1M flagship reports the documented window, which is also the catalogue's.
-  assert.deepEqual(claudeModelLimits('claude-opus-5'), { contextWindow: 1_000_000, maxOutputTokens: 128_000 })
-  // Sonnet 4.6's documented 1M needs the long-context beta this route never sends, so the
-  // catalogue's own window is what a request can use and what the picker reports. The output
-  // ceiling is not beta-gated and stays as documented.
-  assert.deepEqual(claudeDocumentedLimits('claude-sonnet-4-6'), { contextWindow: 1_000_000, maxOutputTokens: 128_000 })
-  assert.deepEqual(claudeModelLimits('claude-sonnet-4-6'), { contextWindow: 200_000, maxOutputTokens: 128_000 })
-  assert.deepEqual(claudeModelLimits('claude-opus-4-6'), { contextWindow: 200_000, maxOutputTokens: 128_000 })
-  // Haiku 4.5 is the one model the documentation states below the flagship pair.
-  assert.deepEqual(claudeDocumentedLimits('claude-haiku-4-5'), { contextWindow: 200_000, maxOutputTokens: 64_000 })
-  // A model the documentation does not name takes the pinned catalogue's entry...
-  assert.equal(claudeDocumentedLimits('claude-3-7-sonnet'), undefined)
-  assert.deepEqual(claudeProfileLimits('claude-3-7-sonnet'), { contextWindow: 200_000, maxOutputTokens: 32_000 })
-  // ...and only an id neither source carries takes the conservative pair.
-  assert.equal(claudeProfileLimits('claude-unknown'), undefined)
-  assert.deepEqual(claudeModelLimits('claude-unknown'), { contextWindow: 200_000, maxOutputTokens: 32_000 })
-})
-
-test('a documented window is reported only where a request can reach it without the 1M beta', () => {
-  for (const id of ['claude-sonnet-4-6', 'claude-opus-4-6']) {
-    const context = CLAUDE_CODE_2_1_288_PROFILE.supportedModels[id]?.context
-    // The catalogue marks these two with the 1M beta and a 200000 window, and a plain id
-    // composes no beta, so the documented million is withheld from the resolved limit.
-    assert.equal(context?.supports1mBeta, true, id)
-    assert.equal(context?.native1m, undefined, id)
-    assert.equal(claudeModelLimits(id).contextWindow, 200_000, id)
-  }
-  // Every documented window a request can reach is reported as documented, and no other model
-  // loses its documented window to the beta rule.
-  for (const [id, entry] of Object.entries(CLAUDE_CODE_2_1_288_PROFILE.supportedModels)) {
-    const documented = claudeDocumentedLimits(id)
-    if (documented === undefined) continue
-    if (entry.context?.supports1mBeta === true && entry.context.native1m !== true) continue
-    assert.equal(claudeModelLimits(id).contextWindow, documented.contextWindow, id)
-  }
-})
-
-test('the 1M marker is the one channel that reports the beta window, and it clamps where the pin denies it', () => {
-  // Every entry the profile marks with the 1M beta and a below-1M window is one the marker
-  // raises, and it is the only id under which that window is reported.
-  const raised = Object.entries(CLAUDE_CODE_2_1_288_PROFILE.supportedModels)
-    .filter(([, entry]) => entry.context?.supports1mBeta === true && entry.context.native1m !== true)
-    .map(([id]) => id)
-  assert.deepEqual(raised, ['claude-sonnet-4-0', 'claude-sonnet-4-5', 'claude-sonnet-4-6', 'claude-opus-4-6'])
-  for (const id of raised) {
-    const marked = `${id}[1m]`
-    assert.equal(claudeModelLimits(marked).contextWindow, 1_000_000, id)
-    assert.equal(claudeModelLimits(id).contextWindow, 200_000, id)
-    // The output ceiling is not beta-gated and does not move with the marker.
-    assert.equal(claudeModelLimits(marked).maxOutputTokens, claudeModelLimits(id).maxOutputTokens, id)
-  }
-  // A marked id the pin does not declare the beta for is clamped back to the plain window: a
-  // window a request cannot reach is never reported.
-  assert.equal(claudeModelLimits('claude-haiku-4-5[1m]').contextWindow, 200_000)
-  assert.equal(claudeModelLimits('claude-3-7-sonnet[1m]').contextWindow, 200_000)
-  assert.equal(claudeModelLimits('claude-unknown[1m]').contextWindow, 200_000)
-})
-
-test('a dated, dotted or upper-case spelling reports the catalogue spelling capacity', () => {
-  // The catalogue key is the wire library's normalization, not a local `[1m]` strip, so the
-  // spellings a real request carries all read one entry.
-  const spellings: readonly (readonly [string, string])[] = [
-    ['claude-opus-4.8', 'claude-opus-4-8'],
-    ['CLAUDE-OPUS-4.8', 'claude-opus-4-8'],
-    ['claude-sonnet-4.5-20250929', 'claude-sonnet-4-5'],
-    ['claude-sonnet-4-5-20250929[1m]', 'claude-sonnet-4-5[1m]'],
-    ['claude-sonnet-4.6', 'claude-sonnet-4-6'],
-  ]
-  for (const [spelled, plain] of spellings) {
-    assert.deepEqual(claudeDocumentedLimits(spelled), claudeDocumentedLimits(plain), spelled)
-    assert.deepEqual(claudeProfileLimits(spelled), claudeProfileLimits(plain), spelled)
-    assert.deepEqual(claudeModelLimits(spelled), claudeModelLimits(plain), spelled)
-  }
-  // The marked dated spelling composes the beta and reports its million, exactly as the marked
-  // catalogue spelling does; unmarked it reports the catalogue window.
-  assert.equal(claudeModelLimits('claude-sonnet-4-5-20250929[1m]').contextWindow, 1_000_000)
-  assert.equal(claudeModelLimits('claude-sonnet-4-5-20250929').contextWindow, 200_000)
-  assert.equal(claudeModelLimits('claude-opus-4.8').contextWindow, 1_000_000)
-  // The 1M row derivation reads the same key, so a dotted spelling raises the same variant.
-  assert.equal(claudeOneMillionModelId('claude-sonnet-4.6'), 'claude-sonnet-4.6[1m]')
-})
-
-test('the catalogue lists a 1M row for exactly the models the marker buys a window for', () => {
-  const rows = claudeCatalogueListing()
-  // One variant per raised model, listed directly after its own model, named for its window
-  // and inheriting everything else from the row it is derived from.
-  assert.deepEqual(
-    rows.filter(row => row.id.includes('[1m]')).map(row => row.id),
-    ['claude-sonnet-4-0[1m]', 'claude-sonnet-4-5[1m]', 'claude-sonnet-4-6[1m]', 'claude-opus-4-6[1m]'],
-  )
-  assert.deepEqual(
-    rows.slice(rows.findIndex(row => row.id === 'claude-sonnet-4-6'), rows.findIndex(row => row.id === 'claude-sonnet-4-6') + 2),
-    [
-      { id: 'claude-sonnet-4-6', name: 'Sonnet 4.6' },
-      { id: 'claude-sonnet-4-6[1m]', name: 'Sonnet 4.6 (1M)' },
-    ],
-  )
-  // The plain table is unchanged: the variants are a listing, not a second membership rule.
-  assert.deepEqual(claudeBuiltInCatalogue().map(row => row.id), Object.keys(CLAUDE_CODE_2_1_288_PROFILE.supportedModels))
-})
-
-test('a disabled account model carries its 1M row into the listing', async () => {
-  const payload = {
-    client_data: null,
-    additional_model_options: [{ model: 'claude-sonnet-4-6', disabled_reason: 'org disabled' }],
-  }
-  const rows = await fetchClaudeCatalogue(claudeSession, [], fakeFetch(payload).fetchFn)
-  assert.deepEqual(rows.find(row => row.id === 'claude-sonnet-4-6[1m]'), {
-    id: 'claude-sonnet-4-6[1m]',
-    name: 'Sonnet 4.6 (1M)',
-    disabledReason: 'org disabled',
-  })
-})
-
-test('the documented limits name catalogue models and never fall below the catalogue entry', () => {
-  const catalogue = CLAUDE_CODE_2_1_288_PROFILE.supportedModels
-  const documented = Object.keys(catalogue).filter(id => claudeDocumentedLimits(id) !== undefined)
-  // The documentation's current-model table: its flagships plus the one Haiku exception.
-  assert.deepEqual(documented, [
-    'claude-haiku-4-5',
-    'claude-sonnet-4-6', 'claude-sonnet-5', 'claude-sonnet-5-5',
-    'claude-opus-4-6', 'claude-opus-4-7', 'claude-opus-4-8', 'claude-opus-5', 'claude-opus-5-5',
-    'claude-fable-5', 'claude-fable-5-1', 'claude-mythos-5', 'claude-mythos-5-1',
+test('fetchClaudeModels carries the advertised context window and output cap', async () => {
+  const models = await fetchClaudeModels(claudeSession, fakeFetch(CLAUDE_MODELS_PAYLOAD).fetchFn)
+  assert.deepEqual(models, [
+    { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', contextWindow: 1_000_000, maxOutputTokens: 128_000 },
+    { id: 'claude-opus-4-5', name: 'Claude Opus 4.5', contextWindow: 200_000, maxOutputTokens: 64_000 },
+    { id: 'claude-bare', name: 'Bare' },
+    // Malformed limits are dropped rather than poisoning the catalog.
+    { id: 'claude-odd', name: 'Odd' },
   ])
-  for (const [id, entry] of Object.entries(catalogue)) {
-    const stated = claudeDocumentedLimits(id)
-    if (stated === undefined) continue
-    // The documented figure is the model's limit and the catalogue's is a policy window, so
-    // the documentation can never state less than the catalogue reports.
-    assert.ok(stated.contextWindow >= (entry.context?.window ?? 0), `${id} states at least the catalogue window`)
-    assert.ok(stated.maxOutputTokens >= (entry.maxOutputTokens?.default ?? 0), `${id} states at least the catalogue output`)
-  }
 })
 
-test('the built-in catalogue lists the pinned profile with the client display names and no request', () => {
-  const rows = claudeBuiltInCatalogue()
-  // Membership is the pinned profile's own table, in the catalogue's own order.
-  assert.deepEqual(rows.map(row => row.id), Object.keys(CLAUDE_CODE_2_1_288_PROFILE.supportedModels))
-  assert.ok(rows.length > 0)
-  assert.equal(rows.find(row => row.id === 'claude-sonnet-5')?.name, 'Sonnet 5')
-  assert.equal(rows.find(row => row.id === 'claude-3-5-haiku')?.name, 'Haiku 3.5')
-  // Every id the pinned profile carries has display text of its own; a bare id here means
-  // the transcribed table fell behind the profile.
-  assert.deepEqual(rows.filter(row => row.name === row.id), [])
-})
-
-test('the account options add to the built-in catalogue rather than replacing it', async () => {
-  const rows = await fetchClaudeCatalogue(claudeSession, [], fakeFetch(CLAUDE_BOOTSTRAP_PAYLOAD).fetchFn)
-  const base = claudeCatalogueListing()
-  // Every built-in model survives in its catalogue position, with the account's own addition appended.
-  assert.deepEqual(rows.map(row => row.id), [...base.map(row => row.id), 'claude-bare', 'claude-retired'])
-  assert.deepEqual(rows.slice(base.length), [
-    { id: 'claude-bare', name: 'claude-bare' },
-    { id: 'claude-retired', name: 'Retired', disabledReason: 'no longer offered' },
-  ])
-  // An option naming a built-in model replaces that row's display text in place, once, and
-  // leaves the capability the pinned catalogue gave it standing.
-  const opus = rows.filter(row => row.id === 'claude-opus-5-5')
-  assert.deepEqual(opus, [
-    { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', fastTier: true, description: 'newest' },
-  ])
-  // An option naming no model is not a row.
-  assert.equal(rows.some(row => row.id === 'nameless'), false)
-})
-
-test('a disabled option surfaces as a disabled row instead of disappearing', async () => {
-  const rows = await fetchClaudeCatalogue(claudeSession, [], fakeFetch(CLAUDE_BOOTSTRAP_PAYLOAD).fetchFn)
-  assert.deepEqual(rows.find(row => row.id === 'claude-retired'), {
-    id: 'claude-retired',
-    name: 'Retired',
-    disabledReason: 'no longer offered',
-  })
-  assert.equal(rows.find(row => row.id === 'claude-bare')?.disabledReason, undefined)
-  // The picker row keeps the state the endpoint declared.
+test('claude resolveModel serves discovered limits for models newer than the bundled catalog', async () => {
   const claude = new ClaudeAdapter({
     models: STATIC_CLAUDE,
     streamIdleTimeoutMs: 1000,
     tokens: memoryTokens(claudeSession),
     discovery: true,
-    fetchFn: fakeFetch(CLAUDE_BOOTSTRAP_PAYLOAD).fetchFn,
+    fetchFn: fakeFetch(CLAUDE_MODELS_PAYLOAD).fetchFn,
   })
-  await primeCatalog(claude, 'claude')
-  const listed = await claude.listModels('claude') as readonly (LlmModelInfo & { disabledReason?: string })[]
-  assert.equal(listed.find(row => row.id === 'claude-retired')?.disabledReason, 'no longer offered')
-  assert.equal(listed.find(row => row.id === 'claude-bare')?.disabledReason, undefined)
-})
-
-test('a response that is not the document leaves the built-in catalogue standing', async () => {
-  const base = claudeCatalogueListing()
-  const malformed = await fetchClaudeCatalogue(
-    claudeSession, [], fakeFetch({ unexpected: true }).fetchFn,
-  )
-  assert.deepEqual(malformed, base)
-  const refused = await fetchClaudeCatalogue(
-    claudeSession, [],
-    (async () => new Response('{}', { status: 500 })) as never,
-  )
-  assert.deepEqual(refused, base)
-})
-
-test('claude discovery lists the built-in catalogue when the options read is refused', async () => {
-  const claude = new ClaudeAdapter({
-    models: STATIC_CLAUDE,
-    streamIdleTimeoutMs: 1000,
-    tokens: memoryTokens(claudeSession),
-    discovery: true,
-    fetchFn: (async () => new Response('{}', { status: 500 })) as never,
-  })
-  await primeCatalog(claude, 'claude')
-  const ids = (await claude.listModels('claude')).map(row => row.id)
-  assert.ok(ids.length > 1)
-  assert.equal(ids.includes('claude-sonnet-5'), true)
-})
-
-test('a cold claude menu is the pinned catalogue, not the configured shortlist', async () => {
-  const { fetchFn, calls } = fakeFetch(CLAUDE_BOOTSTRAP_PAYLOAD)
-  const claude = new ClaudeAdapter({
-    models: STATIC_CLAUDE,
-    streamIdleTimeoutMs: 1000,
-    tokens: memoryTokens(claudeSession),
-    discovery: true,
-    fetchFn,
-  })
-  const pinned = claudeCatalogueListing().map(row => row.id)
-  const rows = await claude.listModels('claude')
-  assert.equal(pinned.length, 25, 'the pinned table carries its 1M rows')
-  assert.deepEqual(rows.map(row => row.id), pinned, 'a cold menu offers every pinned model')
-  assert.ok(rows.some(row => row.id.endsWith('[1m]')), 'the 1M variants are listed')
-  assert.equal(calls(), 0, 'a cold menu must not ask the provider')
-  // An explicit configuration is the operator's decision: it is listed as given.
-  const configured = new ClaudeAdapter({
-    models: STATIC_CLAUDE,
-    streamIdleTimeoutMs: 1000,
-    tokens: memoryTokens(claudeSession),
-    discovery: false,
-  })
-  assert.deepEqual((await configured.listModels('claude')).map(row => row.id), ['claude-opus-4-5'])
-})
-
-test('the options read carries the desktop client headers', async () => {
-  let seen: Record<string, string> = {}
-  const fetchFn = (async (_url: unknown, init?: { headers?: Record<string, string> }) => {
-    seen = init?.headers ?? {}
-    return new Response(JSON.stringify(CLAUDE_BOOTSTRAP_PAYLOAD), { status: 200 })
-  }) as never
-  await fetchClaudeCatalogue(claudeSession, [['anthropic-client-platform', 'desktop_app']], fetchFn)
-  assert.equal(seen['anthropic-client-platform'], 'desktop_app')
-  assert.equal(seen['content-type'], 'application/json')
-  assert.equal(seen['anthropic-beta'], 'oauth-2025-04-20')
-  assert.equal(seen['authorization']?.startsWith('Bearer '), true)
-})
-
-test('claude reports the documented capacity for each model the documentation names', async () => {
-  const claude = new ClaudeAdapter({
-    models: STATIC_CLAUDE,
-    streamIdleTimeoutMs: 1000,
-    tokens: memoryTokens(claudeSession),
-    discovery: true,
-    fetchFn: fakeFetch(CLAUDE_BOOTSTRAP_PAYLOAD).fetchFn,
-  })
-  // The options endpoint names models; it does not describe them. The documented per-model
-  // limits therefore answer, and every native-1M flagship the documentation lists is 1M/128K.
-  const flagship = await claude.resolveModel('claude', 'claude-opus-5-5')
-  assert.equal(flagship.context?.contextWindow, 1_000_000)
-  assert.equal(flagship.defaultMaxTokens, 128_000)
-  const fable = await claude.resolveModel('claude', 'claude-fable-5')
-  assert.equal(fable.context?.contextWindow, 1_000_000)
-  assert.equal(fable.defaultMaxTokens, 128_000)
-  // These two are documented at 1M too, but only inside the long-context beta this route never
-  // sends, so the picker reports the window a request is actually served at.
-  const sonnet46 = await claude.resolveModel('claude', 'claude-sonnet-4-6')
-  assert.equal(sonnet46.context?.contextWindow, 200_000)
-  assert.equal(sonnet46.defaultMaxTokens, 128_000)
-  const opus46 = await claude.resolveModel('claude', 'claude-opus-4-6')
-  assert.equal(opus46.context?.contextWindow, 200_000)
-  assert.equal(opus46.defaultMaxTokens, 128_000)
-  // The one model the documentation states at 200K/64K.
-  const haiku = await claude.resolveModel('claude', 'claude-haiku-4-5')
-  assert.equal(haiku.context?.contextWindow, 200_000)
-  assert.equal(haiku.defaultMaxTokens, 64_000)
-  // A model the documentation does not name keeps the pinned catalogue's own entry.
-  const legacy = await claude.resolveModel('claude', 'claude-3-5-haiku')
-  assert.equal(legacy.context?.contextWindow, 200_000)
-  assert.equal(legacy.defaultMaxTokens, 8_192)
-  // An id neither source carries is the only thing the conservative pair answers for.
+  // Not in the configured catalog: the endpoint's numbers win over the 200k/32k fallbacks.
+  const fresh = await claude.resolveModel('claude', 'claude-opus-5-5')
+  assert.equal(fresh.context?.contextWindow, 1_000_000)
+  assert.equal(fresh.defaultMaxTokens, 128_000)
+  // Discovered but silent on limits: the fallbacks still apply.
+  const bare = await claude.resolveModel('claude', 'claude-bare')
+  assert.equal(bare.context?.contextWindow, 200_000)
+  assert.equal(bare.defaultMaxTokens, 32_000)
+  // Unknown to discovery and configuration alike: unchanged behaviour.
   const unknown = await claude.resolveModel('claude', 'claude-unknown')
   assert.equal(unknown.context?.contextWindow, 200_000)
   assert.equal(unknown.defaultMaxTokens, 32_000)
 })
 
-test('claude honours the configured output cap and the catalogue window', async () => {
+test('claude configured output cap may lower but never exceed the discovered ceiling', async () => {
   const configured = [
     { id: 'claude-opus-4-5', name: 'Claude Opus 4.5', maxTokens: 16_000 },
     { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', maxTokens: 256_000, contextWindow: 400_000 },
@@ -842,17 +620,13 @@ test('claude honours the configured output cap and the catalogue window', async 
     models: configured,
     streamIdleTimeoutMs: 1000,
     tokens: memoryTokens(claudeSession),
-    // No options read: this is about what the adapter does with the catalogue alone.
-    discovery: false,
+    discovery: true,
+    fetchFn: fakeFetch(CLAUDE_MODELS_PAYLOAD).fetchFn,
   })
-  // The operator's cap is their decision and stands on its own: the ceiling it used to be
-  // clamped against came from an endpoint the genuine client never calls on this path.
   assert.equal((await claude.resolveModel('claude', 'claude-opus-4-5')).defaultMaxTokens, 16_000)
-  assert.equal((await claude.resolveModel('claude', 'claude-opus-5-5')).defaultMaxTokens, 256_000)
-  // The configured entry is authoritative for the models it names; the pinned catalogue
-  // still answers for everything it does not, which is where the fallbacks below come from.
-  const window = await claude.resolveModel('claude', 'claude-opus-5-5')
-  assert.equal(window.context?.contextWindow, 400_000)
+  const capped = await claude.resolveModel('claude', 'claude-opus-5-5')
+  assert.equal(capped.defaultMaxTokens, 128_000)
+  assert.equal(capped.context?.contextWindow, 1_000_000, 'discovery outranks a stale configured window')
 })
 
 test('fetchCodexModels tolerates entries without visibility or priority', async () => {
@@ -887,7 +661,6 @@ test('codex discovery flags models whose catalog advertises a fast service tier'
     ],
   })
   const adapter = codexAdapter({ session: codexSession, fetchFn })
-  await primeCatalog(adapter, 'codex')
   assert.deepEqual(await adapter.fastCapableModels(), ['gpt-5.2-codex'])
   assert.equal(await adapter.supportsFastTier('gpt-5.2-codex'), true)
   assert.equal(await adapter.supportsFastTier('gpt-5.1-codex'), false)
@@ -900,50 +673,6 @@ test('codex discovery flags models whose catalog advertises a fast service tier'
   assert.deepEqual(await loggedOut.fastCapableModels(), [])
 })
 
-test('claude fast capability comes from the pinned catalogue, not from discovery', async () => {
-  // Every catalogue row carries the tier the profile's own `fast_mode` string gives it.
-  const rows = claudeCatalogueListing()
-  assert.deepEqual(
-    rows.filter(row => row.fastTier === true).map(row => row.id),
-    Object.entries(CLAUDE_CODE_2_1_288_PROFILE.supportedModels)
-      .filter(([, entry]) => entry.capabilities.includes('fast_mode'))
-      .map(([id]) => id),
-    'the flag is the profile capability itself',
-  )
-  assert.deepEqual(rows.filter(row => row.fastTier === true).map(row => row.id), [
-    'claude-opus-4-8', 'claude-opus-5', 'claude-opus-5-5',
-  ])
-  assert.equal(rows.find(row => row.id === 'claude-fable-5')?.fastTier, undefined)
-
-  // Discovery is off and no request is issued: the capability is compiled in, so the picker
-  // offers the tier while the options read is unavailable.
-  const claude = new ClaudeAdapter({
-    models: STATIC_CLAUDE,
-    streamIdleTimeoutMs: 1000,
-    tokens: memoryTokens(claudeSession),
-    discovery: false,
-  })
-  assert.deepEqual(await claude.fastCapableModels(), ['claude-opus-4-8', 'claude-opus-5', 'claude-opus-5-5'])
-  assert.equal(claude.supportsFastTier('claude-opus-5-5'), true)
-  assert.equal(claude.supportsFastTier('claude-opus-5-5[1m]'), true, 'the marker is not part of the catalogue key')
-  assert.equal(claude.supportsFastTier('claude-fable-5'), false)
-  assert.equal(claude.supportsFastTier('claude-not-a-model'), false)
-  // The tier is read from the catalogue entry, whose key is the wire library's normalization:
-  // the dotted, dated and marked spellings all keep the tier the catalogue spelling carries.
-  for (const spelled of ['claude-opus-4.8', 'claude-opus-4-8-20260101', 'claude-opus-5.5[1m]']) {
-    assert.equal(claude.supportsFastTier(spelled), true, spelled)
-  }
-
-  // Logged out: no fast models, so the Speed toggle hides after logout.
-  const loggedOut = new ClaudeAdapter({
-    models: STATIC_CLAUDE,
-    streamIdleTimeoutMs: 1000,
-    tokens: memoryTokens<ClaudeSession>(undefined),
-    discovery: false,
-  })
-  assert.deepEqual(await loggedOut.fastCapableModels(), [])
-})
-
 test('codexRequestBody sends service_tier priority only on the fast tier', () => {
   const base = codexRequestBody(
     { provider: 'codex', model: 'gpt-5.1-codex', messages: [] },
@@ -952,6 +681,8 @@ test('codexRequestBody sends service_tier priority only on the fast tier', () =>
   )
   assert.equal(base.model, 'gpt-5.1-codex')
   assert.equal('service_tier' in base, false)
+  const withReservation = codexRequestBody({ provider: 'codex', model: 'gpt-5.1-codex', messages: [], maxTokens: 32768 }, { input: [] }, false)
+  assert.equal('max_output_tokens' in withReservation, false, 'the local reservation is not a Codex wire limit')
 
   const fast = codexRequestBody(
     {
@@ -966,6 +697,44 @@ test('codexRequestBody sends service_tier priority only on the fast tier', () =>
   assert.equal(fast.model, 'gpt-5.1-codex')
   assert.equal(fast.service_tier, 'priority')
   assert.deepEqual(fast.reasoning, { effort: 'high', summary: 'auto' })
+})
+
+test('Codex keeps Persistent in discovery but sends disabled on initial and tool follow-up requests', async () => {
+  const model = 'gpt-6.3-astra'
+  const { fetchFn } = fakeFetch({ models: [{ slug: model, supported_reasoning_levels: [{ effort: 'persistent' }] }] })
+  const [discovered] = await fetchCodexModels(codexSession, fetchFn)
+  const reasoningEffort = discovered.reasoning?.efforts[0]?.id
+  assert.equal(reasoningEffort, 'persistent')
+  const continuation = [
+    { type: 'function_call', call_id: 'call_1', name: 'echo', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'call_1', output: 'ok' },
+  ]
+  for (const input of [[], continuation]) {
+    const body = codexRequestBody({ provider: 'codex', model, messages: [], reasoningEffort }, { input }, false)
+    assert.deepEqual(body.reasoning, { effort: 'disabled', summary: 'auto' })
+    assert.deepEqual(body.input, input)
+  }
+})
+
+test('codexRequestBody lowers the client-only "ultra" effort to "max" on the wire', () => {
+  // A preference saved before discovery stopped listing "ultra" must not
+  // reach the Responses API verbatim (HTTP 400); Codex itself sends "max".
+  const ultra = codexRequestBody(
+    { provider: 'codex', model: 'gpt-6-sol', messages: [], reasoningEffort: ReasoningEffortId('ultra') },
+    { input: [] },
+    false,
+  )
+  assert.deepEqual(ultra.reasoning, { effort: 'max', summary: 'auto' })
+
+  // Every other effort is forwarded unchanged.
+  for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
+    const body = codexRequestBody(
+      { provider: 'codex', model: 'gpt-6-sol', messages: [], reasoningEffort: ReasoningEffortId(effort) },
+      { input: [] },
+      false,
+    )
+    assert.deepEqual(body.reasoning, { effort, summary: 'auto' })
+  }
 })
 
 test('codexRequestBody reconciles orphaned tool calls before dispatch', () => {
@@ -1051,6 +820,148 @@ test('codexRequestBody bounds tool-call ids without losing their pairings', () =
   assert.notEqual(collisionIds[0], collisionIds[2])
 })
 
+/** One text-only message of any role, for request-body assembly. */
+function claudeMessage(id: string, role: Exclude<Message['role'], 'tool'>, text: string): Message {
+  const content = [{ type: 'text' as const, text }]
+  if (role === 'assistant') return {
+    id: MessageId(id), role, content,
+    source: { kind: 'model', provider: 'claude', model: 'claude-opus-5' },
+  }
+  if (role === 'system') return { id: MessageId(id), role, content, source: { kind: 'system-prompt' } }
+  return { id: MessageId(id), role, content, source: { kind: 'user' } }
+}
+
+test('claudeRequestBody ships the cache breakpoints and never exceeds four', () => {
+  const history: Message[] = [claudeMessage('s0', 'system', 'opening')]
+  for (let turn = 0; turn < 16; turn++) {
+    history.push(claudeMessage(`u${turn}`, 'user', `q${turn}`))
+    history.push(claudeMessage(`a${turn}`, 'assistant', `r${turn}`))
+  }
+  history.push(claudeMessage('u16', 'user', 'q16'))
+  const body = claudeRequestBody(
+    {
+      provider: 'claude',
+      model: 'claude-opus-5',
+      messages: history,
+      system: 'explicit',
+      tools: [
+        { name: 'write', description: 'write a file', parameters: { type: 'object' } },
+        { name: 'bash', description: 'run', parameters: { type: 'object' } },
+      ],
+    },
+    history,
+    32_000,
+    { type: 'adaptive', display: 'summarized' },
+    'high',
+  )
+  const system = body.system as Record<string, unknown>[]
+  const messages = body.messages as { content: Record<string, unknown>[] }[]
+  const marked = [...system, ...messages.flatMap(entry => entry.content)]
+    .filter(block => block.cache_control !== undefined)
+  assert.equal(marked.length, 4, 'one on system plus three across the history is Anthropic\'s maximum')
+  assert.deepEqual(system[system.length - 1].cache_control, { type: 'ephemeral' }, 'the tools+system prefix is cached')
+  assert.deepEqual(
+    (body.tools as { name: string }[]).map(tool => tool.name),
+    ['bash', 'write'],
+    'tools ride in name order',
+  )
+  assert.deepEqual(body.thinking, { type: 'adaptive', display: 'summarized' })
+  assert.deepEqual(body.output_config, { effort: 'high' })
+  assert.equal(body.stream, true)
+})
+
+/** A long enough history that the request places all four breakpoints. */
+function claudeHistory(turns: number): Message[] {
+  const history: Message[] = [claudeMessage('s0', 'system', 'opening')]
+  for (let turn = 0; turn < turns; turn++) {
+    history.push(claudeMessage(`u${turn}`, 'user', `q${turn}`))
+    history.push(claudeMessage(`a${turn}`, 'assistant', `r${turn}`))
+  }
+  history.push(claudeMessage(`u${turns}`, 'user', `q${turns}`))
+  return history
+}
+
+/** Every `cache_control` marker in a request body, in wire order (tools, system, messages). */
+function cacheMarkers(body: Record<string, unknown>): unknown[] {
+  const system = body.system as Record<string, unknown>[]
+  const messages = body.messages as { content: Record<string, unknown>[] }[]
+  return [...system, ...messages.flatMap(entry => entry.content)]
+    .filter(block => block.cache_control !== undefined)
+    .map(block => block.cache_control)
+}
+
+test('claudeRequestBody without a TTL is byte-identical to the five-minute request', () => {
+  const history = claudeHistory(16)
+  const options = { provider: 'claude', model: 'claude-opus-5', messages: history, system: 'explicit' }
+  const implicit = claudeRequestBody(options, history, 32_000)
+  const explicit = claudeRequestBody(options, history, 32_000, undefined, undefined, '5m')
+  assert.equal(JSON.stringify(explicit), JSON.stringify(implicit), 'opting in to 5m changes nothing on the wire')
+  assert.deepEqual(cacheMarkers(implicit), Array(4).fill({ type: 'ephemeral' }))
+  assert.equal(JSON.stringify(implicit).includes('"ttl"'), false, 'no ttl field is sent by default')
+})
+
+test('claudeRequestBody marks every breakpoint one-hour when asked, and only the marker changes', () => {
+  const history = claudeHistory(16)
+  const options = { provider: 'claude', model: 'claude-opus-5', messages: history, system: 'explicit' }
+  const short = claudeRequestBody(options, history, 32_000)
+  const long = claudeRequestBody(options, history, 32_000, undefined, undefined, '1h')
+  assert.deepEqual(cacheMarkers(long), Array(4).fill({ type: 'ephemeral', ttl: '1h' }))
+  // Dropping the ttl field must give back exactly the five-minute request, so
+  // nothing else about the body (tools, ordering, thinking, metadata) moved.
+  assert.equal(JSON.stringify(long).replaceAll(',"ttl":"1h"', ''), JSON.stringify(short))
+})
+
+test('claudeRequestBody never puts a one-hour mark after a five-minute one', () => {
+  // Anthropic answers 400 to that ordering, so one TTL per request is the invariant.
+  for (const ttl of ['5m', '1h'] as const) {
+    const history = claudeHistory(16)
+    const body = claudeRequestBody(
+      { provider: 'claude', model: 'claude-opus-5', messages: history, system: 'explicit' },
+      history, 32_000, undefined, undefined, ttl,
+    )
+    const ttls = new Set(cacheMarkers(body).map(marker => (marker as { ttl?: string }).ttl ?? '5m'))
+    assert.deepEqual([...ttls], [ttl])
+  }
+})
+
+test('claudeRequestBody keeps auxiliary calls (compaction, session titles) on five minutes even when 1h is set', () => {
+  // Preserve the existing auxiliary-request TTL rather than applying the 1h option.
+  for (const purpose of ['compaction', 'session-title'] as const) {
+    const history = claudeHistory(16)
+    const body = claudeRequestBody(
+      { provider: 'claude', model: 'claude-opus-5', messages: history, system: 'explicit', purpose },
+      history, 32_000, undefined, undefined, '1h',
+    )
+    assert.deepEqual(cacheMarkers(body), Array(4).fill({ type: 'ephemeral' }), purpose)
+  }
+  const history = claudeHistory(16)
+  const ordinary = claudeRequestBody(
+    { provider: 'claude', model: 'claude-opus-5', messages: history, system: 'explicit' },
+    history, 32_000, undefined, undefined, '1h',
+  )
+  assert.deepEqual(cacheMarkers(ordinary), Array(4).fill({ type: 'ephemeral', ttl: '1h' }), 'ordinary requests still get 1h')
+})
+
+test('the plugin Config accepts 5m and 1h for claudePromptCacheTtl, defaults to 5m, and rejects the rest', () => {
+  const parse = Config as unknown as (value: unknown) => { claudePromptCacheTtl?: string }
+  assert.equal(parse({}).claudePromptCacheTtl, '5m')
+  assert.equal(parse({ claudePromptCacheTtl: '5m' }).claudePromptCacheTtl, '5m')
+  assert.equal(parse({ claudePromptCacheTtl: '1h' }).claudePromptCacheTtl, '1h')
+  for (const invalid of ['2h', '1H', '60m', '', 3600, true]) {
+    assert.throws(() => parse({ claudePromptCacheTtl: invalid }), /claudePromptCacheTtl/, `rejects ${JSON.stringify(invalid)}`)
+  }
+})
+
+test('claudeRequestBody omits tools, thinking and effort when the request carries none', () => {
+  const history: Message[] = [claudeMessage('u0', 'user', 'hi')]
+  const body = claudeRequestBody({ provider: 'claude', model: 'claude-opus-5', messages: history }, history, 32_000)
+  assert.equal('tools' in body, false)
+  assert.equal('thinking' in body, false)
+  assert.equal('output_config' in body, false)
+  assert.equal('metadata' in body, false)
+  assert.equal(body.max_tokens, 32_000)
+})
+
 test('modalities: codex and claude declare image input; grok gates text-only models', async () => {
   const codex = codexAdapter({ session: codexSession, discovery: false })
   const codexModels = await codex.listModels('codex')
@@ -1109,7 +1020,6 @@ test('grok discovery drops generation and embedding models', async () => {
     discovery: true,
     fetchFn,
   })
-  await primeCatalog(adapter, 'grok')
   const models = await adapter.listModels('grok')
   assert.deepEqual(models.map(model => model.id), ['grok-4.6', 'grok-build-0.1'])
 })
@@ -1171,26 +1081,61 @@ test('grok discovery merges CLI-catalog reasoning metadata by model id', async (
     discovery: true,
     fetchFn: grokDualFetch(),
   })
-  await primeCatalog(adapter, 'grok')
   const models = await adapter.listModels('grok')
   assert.deepEqual(models.map(model => model.name), ['Grok 4.6', 'Grok 4.5', 'grok-build-0.1'])
   assert.equal(models[0].description, 'frontier')
 
   const g46 = await adapter.resolveModel('grok', 'grok-4.6')
-  assert.deepEqual(g46.reasoning?.efforts.map(effort => effort.id), ['xhigh', 'high', 'medium', 'low'])
-  assert.equal(g46.reasoning?.efforts[1].name, 'High Effort')
-  assert.equal(g46.reasoning?.efforts[1].description, 'extensive reasoning')
+  // The CLI lists levels strongest-first; the harness contract is weakest-first.
+  assert.deepEqual(g46.reasoning?.efforts.map(effort => effort.id), ['low', 'medium', 'high', 'xhigh'])
+  assert.equal(g46.reasoning?.efforts[2].name, 'High Effort')
+  assert.equal(g46.reasoning?.efforts[2].description, 'extensive reasoning')
   // The top-level reasoning_effort wins over the double default flags.
   assert.equal(g46.reasoning?.defaultEffort, 'high')
   assert.equal(g46.context?.contextWindow, 500_000)
 
   const g45 = await adapter.resolveModel('grok', 'grok-4.5')
-  assert.deepEqual(g45.reasoning?.efforts.map(effort => effort.id), ['high', 'medium', 'low'])
+  assert.deepEqual(g45.reasoning?.efforts.map(effort => effort.id), ['low', 'medium', 'high'])
 
   // A model the CLI catalog does not cover exposes no efforts.
   const build = await adapter.resolveModel('grok', 'grok-build-0.1')
   assert.equal(build.reasoning, undefined)
   assert.equal(build.context?.contextWindow, 256_000)
+})
+
+test('grok discovery orders CLI efforts weakest-first and keeps unknown ids last', async () => {
+  const adapter = new GrokAdapter({
+    models: STATIC_GROK,
+    streamIdleTimeoutMs: 1000,
+    tokens: memoryTokens(grokSession),
+    discovery: true,
+    fetchFn: grokDualFetch({
+      data: [{
+        id: 'grok-4.6',
+        supports_reasoning_effort: true,
+        reasoning_effort: 'high',
+        reasoning_efforts: [
+          { value: 'turbo' },
+          { value: 'max' },
+          { value: 'constructor' },
+          { value: 'xhigh' },
+          { value: 'high' },
+          { value: 'minimal' },
+          { value: 'medium' },
+          { value: 'low' },
+        ],
+      }],
+    }),
+  })
+  await adapter.listModels('grok')
+  const g46 = await adapter.resolveModel('grok', 'grok-4.6')
+  // Unknown ids (including Object.prototype keys) sort after the known tiers
+  // and keep their catalog order; the default is untouched by the reorder.
+  assert.deepEqual(
+    g46.reasoning?.efforts.map(effort => effort.id),
+    ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'turbo', 'constructor'],
+  )
+  assert.equal(g46.reasoning?.defaultEffort, 'high')
 })
 
 test('grok discovery survives a CLI catalog failure with a warning', async () => {
@@ -1203,7 +1148,6 @@ test('grok discovery survives a CLI catalog failure with a warning', async () =>
     fetchFn: grokDualFetch({ error: 'boom' }, 500),
     onWarn: message => warnings.push(message),
   })
-  await primeCatalog(adapter, 'grok')
   const models = await adapter.listModels('grok')
   assert.deepEqual(models.map(model => model.id), ['grok-4.6', 'grok-4.5', 'grok-build-0.1'])
   assert.equal(warnings.length, 1)
@@ -1214,7 +1158,7 @@ test('grok discovery survives a CLI catalog failure with a warning', async () =>
 test('grok discovery keeps last-known reasoning when the CLI catalog fails', async () => {
   const warnings: string[] = []
   const store = memoryCatalogStore({
-    at: Date.now() - PAST_FRESHNESS_MS,
+    at: Date.now() - 3_600_000,
     models: [{
       id: 'grok-4.6',
       name: 'Grok 4.6',
@@ -1237,7 +1181,7 @@ test('grok discovery keeps last-known reasoning when the CLI catalog fails', asy
     onWarn: message => warnings.push(message),
     catalogStore: store,
   })
-  await primeCatalog(adapter, 'grok')
+  await adapter.listOwnModels('grok')
   const resolved = await adapter.resolveModel('grok', 'grok-4.6')
   assert.deepEqual(resolved.reasoning?.efforts.map(effort => effort.id), ['xhigh', 'high'])
   assert.equal(resolved.reasoning?.defaultEffort, 'high')
@@ -1249,7 +1193,7 @@ test('grok discovery keeps last-known reasoning when the CLI catalog fails', asy
 
 test('grok discovery keeps last-known reasoning when the CLI catalog omits a model', async () => {
   const store = memoryCatalogStore({
-    at: Date.now() - PAST_FRESHNESS_MS,
+    at: Date.now() - 3_600_000,
     models: [{
       id: 'grok-4.6',
       name: 'Grok 4.6',
@@ -1270,11 +1214,11 @@ test('grok discovery keeps last-known reasoning when the CLI catalog omits a mod
     fetchFn: grokDualFetch({ data: GROK_CLI_PAYLOAD.data.filter(entry => entry.id === 'grok-4.5') }),
     catalogStore: store,
   })
-  await primeCatalog(adapter, 'grok')
+  await adapter.listOwnModels('grok')
   const g46 = await adapter.resolveModel('grok', 'grok-4.6')
   assert.deepEqual(g46.reasoning?.efforts.map(effort => effort.id), ['xhigh', 'high'])
   const g45 = await adapter.resolveModel('grok', 'grok-4.5')
-  assert.deepEqual(g45.reasoning?.efforts.map(effort => effort.id), ['high', 'medium', 'low'])
+  assert.deepEqual(g45.reasoning?.efforts.map(effort => effort.id), ['low', 'medium', 'high'])
 })
 
 test('grok entries without reasoning support expose no efforts', async () => {
@@ -1291,7 +1235,7 @@ test('grok entries without reasoning support expose no efforts', async () => {
     discovery: true,
     fetchFn: grokDualFetch(cliPayload),
   })
-  await primeCatalog(adapter, 'grok')
+  await adapter.listModels('grok')
   assert.equal((await adapter.resolveModel('grok', 'grok-4.6')).reasoning, undefined)
   assert.equal((await adapter.resolveModel('grok', 'grok-4.5')).reasoning, undefined)
 })
@@ -1300,20 +1244,19 @@ test('empty discovery payload falls back to the static catalog with a warning', 
   const warnings: string[] = []
   const { fetchFn } = fakeFetch({ models: [] })
   const adapter = codexAdapter({ session: codexSession, fetchFn, warnings })
-  await primeCatalog(adapter, 'codex')
   const models = await adapter.listModels('codex')
   assert.deepEqual(models.map(model => model.id), ['gpt-5.1-codex'])
   assert.equal(warnings.length, 1)
   assert.match(warnings[0], /empty catalog/)
 })
 
-/** An in-memory per-account CatalogStoreFactory fake with a snapshot inspection hook. */
-function memoryCatalogStore(initial?: CatalogSnapshot): CatalogStoreFactory & {
+/** An in-memory CatalogPersistence fake with a snapshot inspection hook. */
+function memoryCatalogStore(initial?: CatalogSnapshot): CatalogPersistence & {
   saved: () => CatalogSnapshot | undefined
 } {
   let stored = initial
-  const factory = (_account: string): CatalogPersistence => ({
-    load: () => Promise.resolve(stored === undefined ? undefined : { snapshot: stored }),
+  return {
+    load: () => Promise.resolve(stored),
     save: (snapshot) => {
       stored = snapshot
       return Promise.resolve()
@@ -1322,255 +1265,79 @@ function memoryCatalogStore(initial?: CatalogSnapshot): CatalogStoreFactory & {
       stored = undefined
       return Promise.resolve()
     },
-  })
-  return Object.assign(factory, { saved: () => stored })
+    saved: () => stored,
+  }
 }
 
-/** An in-memory store that keeps one record per account, as the durable one does. */
-function memoryAccountStore(): CatalogStoreFactory & {
-  snapshot: (account: string) => CatalogSnapshot | undefined
-  failure: (account: string) => CatalogFailure | undefined
-} {
-  const entries = new Map<string, CatalogRecord>()
-  const factory = (account: string): CatalogPersistence => ({
-    load: () => Promise.resolve(entries.get(account)),
-    save: (snapshot) => {
-      entries.set(account, { snapshot })
-      return Promise.resolve()
-    },
-    saveFailure: (failure) => {
-      entries.set(account, { ...entries.get(account), failure })
-      return Promise.resolve()
-    },
-    clear: () => {
-      entries.delete(account)
-      return Promise.resolve()
-    },
-  })
-  return Object.assign(factory, {
-    snapshot: (account: string) => entries.get(account)?.snapshot,
-    failure: (account: string) => entries.get(account)?.failure,
-  })
-}
-
-/**
- * Prime one account's catalogue the way an explicit event does. Listing and
- * capability reads are cache-only, so a test that wants discovered rows has to
- * ask the provider for them first — exactly as the host does.
- */
-async function primeCatalog(adapter: AccountAwareAdapter, provider: string, account?: string): Promise<void> {
-  await adapter.refreshOwnCatalog?.(provider, account)
-}
-
-/** Let fire-and-forget promise chains (a detached refresh, a write-through) settle. */
+/** Let fire-and-forget promise chains (background refresh, write-through) settle. */
 function settle(): Promise<void> {
   return new Promise(resolve => setImmediate(resolve))
 }
 
-test('ModelCatalogCache reads are pure: no read starts a request, stale included', async () => {
-  const cache = new ModelCatalogCache({ maxAgeMs: 0 })
-  let calls = 0
-  const fetchOnce = (): Promise<{ id: string; name: string }[]> => {
-    calls += 1
-    return Promise.resolve([{ id: 'a', name: 'A' }])
-  }
-  assert.equal(await cache.read(), undefined)
-  assert.equal(cache.stale(), true)
-  assert.deepEqual(cache.lastKnown(), undefined)
-  assert.equal(calls, 0, 'a cold read must not request anything')
-
-  // Only an explicit refresh asks; every later read answers from what it stored.
-  assert.equal((await cache.refresh(fetchOnce)).status, 'fetched')
-  assert.equal(calls, 1)
-  assert.deepEqual((await cache.read())?.map(model => model.id), ['a'])
+test('ModelCatalogCache keeps last-known metadata until a scheduled or explicit refresh', async () => {
+  const cache = new ModelCatalogCache(undefined, 0)
+  const first = await cache.resolve(() => Promise.resolve([{ id: 'a', name: 'A' }]))
+  assert.deepEqual(first?.map(model => model.id), ['a'])
+  let reads = 0
+  const second = await cache.resolve(async () => { reads++; return [{ id: 'b', name: 'B' }] })
+  assert.deepEqual(second?.map(model => model.id), ['a'])
+  assert.equal(reads, 0)
+  await assert.rejects(cache.get(() => Promise.reject(new Error('offline'))))
   assert.deepEqual(cache.lastKnown()?.map(model => model.id), ['a'])
-  assert.equal(calls, 1, 'a read after a refresh must not request anything')
-  // maxAgeMs 0 makes the stored entry instantly stale and the read still answers
-  // it: freshness decides when a refresh MAY run, never what a read returns.
-  assert.equal(cache.stale(), true)
-  assert.deepEqual((await cache.read())?.map(model => model.id), ['a'])
-  assert.equal(calls, 1)
+  await cache.get(() => Promise.resolve([{ id: 'b', name: 'B' }]))
+  const fourth = await cache.resolve(() => Promise.reject(new Error('unused')))
+  assert.deepEqual(fourth?.map(model => model.id), ['b'])
 })
 
-test('ModelCatalogCache refresh coalesces concurrent callers into one request', async () => {
+test('ModelCatalogCache resolve on a cold cache without persistence awaits one fetch', async () => {
   const cache = new ModelCatalogCache()
-  let calls = 0
-  let finish!: (models: { id: string; name: string }[]) => void
-  const fetchOnce = (): Promise<{ id: string; name: string }[]> => {
-    calls += 1
-    return new Promise(resolve => { finish = resolve })
-  }
-  const first = cache.refresh(fetchOnce)
-  await settle()
-  const second = cache.refresh(fetchOnce)
-  await settle()
-  assert.equal(calls, 1, 'the second caller must join the request in flight')
-  finish([{ id: 'a', name: 'A' }])
-  assert.deepEqual((await first).status, 'fetched')
-  assert.deepEqual((await second).status, 'fetched')
-  assert.equal(calls, 1)
+  assert.equal(await cache.resolve(() => Promise.reject(new Error('offline'))), undefined)
+  const models = await cache.resolve(() => Promise.resolve([{ id: 'a', name: 'A' }]))
+  assert.deepEqual(models?.map(model => model.id), ['a'])
 })
 
-test('ModelCatalogCache refresh skips a fresh entry and a cooling-down failure', async () => {
-  const cache = new ModelCatalogCache()
-  let calls = 0
-  const ok = (): Promise<{ id: string; name: string }[]> => {
-    calls += 1
-    return Promise.resolve([{ id: 'a', name: 'A' }])
-  }
-  assert.equal((await cache.refresh(ok)).status, 'fetched')
-  assert.deepEqual(await cache.refresh(ok), { status: 'skipped', reason: 'fresh' })
-  assert.equal(calls, 1)
-  // `force` re-requests a fresh SUCCESS, which is what an explicit refresh means.
-  assert.equal((await cache.refresh(ok, { force: true })).status, 'fetched')
-  assert.equal(calls, 2)
-})
-
-test('ModelCatalogCache honours a failure cooldown, and force never bypasses it', async () => {
-  const cache = new ModelCatalogCache({ maxAgeMs: 0, retryDelayMs: 60_000 })
-  let calls = 0
-  const fail = (): Promise<{ id: string; name: string }[]> => {
-    calls += 1
-    return Promise.reject(new Error('offline'))
-  }
-  await assert.rejects(() => cache.refresh(fail))
-  assert.equal(calls, 1)
-  assert.deepEqual(await cache.refresh(fail), { status: 'skipped', reason: 'cooldown' })
-  assert.deepEqual(await cache.refresh(fail, { force: true }), { status: 'skipped', reason: 'cooldown' })
-  assert.equal(calls, 1, 'a failing provider must not be queried on every action')
-})
-
-test('a catalogue failure that disclosed retry-after cools down for that long, force included', async () => {
-  const realNow = Date.now
-  const cache = new ModelCatalogCache({ maxAgeMs: 0, retryDelayMs: 60_000 })
-  let calls = 0
-  const fail = (): Promise<{ id: string; name: string }[]> => {
-    calls += 1
-    return Promise.reject(new OAuthEndpointError('slow down', 429, undefined, 600_000))
-  }
-  let now = realNow()
-  try {
-    Date.now = () => now
-    await assert.rejects(() => cache.refresh(fail))
-    assert.equal(calls, 1)
-    // Five minutes on: a default cooldown would have lapsed, the disclosed ten
-    // minutes have not, and a manual (forced) refresh waits it out too.
-    now += 5 * 60_000
-    assert.deepEqual(await cache.refresh(fail), { status: 'skipped', reason: 'cooldown' })
-    assert.deepEqual(await cache.refresh(fail, { force: true }), { status: 'skipped', reason: 'cooldown' })
-    assert.equal(calls, 1, 'the disclosed delay outlasts the configured default')
-    now += 6 * 60_000
-    await assert.rejects(() => cache.refresh(fail, { force: true }))
-    assert.equal(calls, 2, 'once the disclosed delay lapses the request may run again')
-  } finally {
-    Date.now = realNow
-  }
-})
-
-test('ModelCatalogCache keeps the last good snapshot when a refresh fails', async () => {
-  const cache = new ModelCatalogCache()
-  assert.equal((await cache.refresh(() => Promise.resolve([{ id: 'a', name: 'A' }]), { force: true })).status, 'fetched')
-  await assert.rejects(() => cache.refresh(
-    () => Promise.reject(new Error('offline')),
-    { force: true },
-  ))
-  assert.deepEqual((await cache.read())?.map(model => model.id), ['a'])
-})
-
-test('ModelCatalogCache cancellation detaches one waiter and not the shared request', async () => {
-  const cache = new ModelCatalogCache()
-  const controller = new AbortController()
-  let finish!: (models: { id: string; name: string }[]) => void
-  let calls = 0
-  const fetchOnce = (): Promise<{ id: string; name: string }[]> => {
-    calls += 1
-    return new Promise(resolve => { finish = resolve })
-  }
-  const detaching = cache.refresh(fetchOnce, { signal: controller.signal })
-  await settle()
-  const joined = cache.refresh(fetchOnce)
-  controller.abort()
-  assert.deepEqual(await detaching, { status: 'cancelled' })
-  assert.equal(calls, 1, 'the cancelled waiter owns no separate request')
-  finish([{ id: 'a', name: 'A' }])
-  assert.equal((await joined).status, 'fetched')
-  // The cancelled waiter did not abort what the other one awaited.
-  assert.deepEqual((await cache.read())?.map(model => model.id), ['a'])
+test('ModelCatalogCache lastKnown ignores TTL', async () => {
+  const cache = new ModelCatalogCache(undefined, 0)
+  assert.equal(cache.lastKnown(), undefined)
+  await cache.get(() => Promise.resolve([{ id: 'a', name: 'A' }]))
+  assert.deepEqual(cache.lastKnown()?.map(model => model.id), ['a'])
+  assert.equal(cache.cached(), undefined)
 })
 
 test('ModelCatalogCache invalidate drops in-flight work so it cannot write back', async () => {
   const cache = new ModelCatalogCache()
   let finishFirst!: (models: { id: string; name: string }[]) => void
-  const first = cache.refresh(() => new Promise(resolve => { finishFirst = resolve }), { force: true })
+  const first = cache.get(() => new Promise(resolve => {
+    finishFirst = resolve
+  }))
   await settle()
   cache.invalidate()
-  const second = cache.refresh(() => Promise.resolve([{ id: 'good', name: 'Good' }]), { force: true })
+  const second = cache.get(() => Promise.resolve([{ id: 'good', name: 'Good' }]))
   finishFirst([{ id: 'expired', name: 'Expired' }])
-  assert.equal((await first).status, 'fetched')
-  assert.equal((await second).status, 'fetched')
+  assert.deepEqual((await first).map(model => model.id), ['expired'])
+  assert.deepEqual((await second).map(model => model.id), ['good'])
   assert.deepEqual(cache.lastKnown()?.map(model => model.id), ['good'])
 })
 
-test('ModelCatalogCache persists per account and reports an unreadable file once', async () => {
-  const store = memoryAccountStore()
-  const alpha = new ModelCatalogCache({ persistence: store('alpha') })
-  const beta = new ModelCatalogCache({ persistence: store('beta') })
-  await alpha.refresh(() => Promise.resolve([{ id: 'a', name: 'A' }]), { force: true })
-  await beta.refresh(() => Promise.resolve([{ id: 'b', name: 'B' }]), { force: true })
-  assert.deepEqual(store.snapshot('alpha')?.models.map(model => model.id), ['a'])
-  assert.deepEqual(store.snapshot('beta')?.models.map(model => model.id), ['b'])
-  // A second cache over the same entry seeds from disk, exactly as a restart does.
-  const reloaded = new ModelCatalogCache({ persistence: store('alpha') })
-  assert.deepEqual((await reloaded.read())?.map(model => model.id), ['a'])
-
-  const warnings: string[] = []
-  const broken = new ModelCatalogCache({
-    persistence: {
-      load: () => Promise.reject(new Error('EACCES')),
-      save: () => Promise.resolve(),
-      clear: () => Promise.resolve(),
-    },
-    onWarn: message => warnings.push(message),
-    label: 'codex',
-  })
-  assert.equal(await broken.read(), undefined)
-  assert.equal(warnings.length, 1, 'an unreadable cache is reported, not silently treated as the provider answer')
-  assert.match(warnings[0], /codex catalogue cache could not be read/)
-})
-
-test('grok resolveModel never fetches: a cold cache answers from the built-in metadata', async () => {
-  let calls = 0
-  const dual = grokDualFetch()
-  const counting: FetchFn = ((input: RequestInfo | URL, init?: RequestInit) => {
-    calls += 1
-    return dual(input, init)
-  }) as FetchFn
+test('grok resolveModel on a cold cache fetches the catalog itself', async () => {
   const adapter = new GrokAdapter({
     models: STATIC_GROK,
     streamIdleTimeoutMs: 1000,
     tokens: memoryTokens(grokSession),
     discovery: true,
-    fetchFn: counting,
+    fetchFn: grokDualFetch(),
   })
-  // No refresh first: after a restart, a resumed session's prepareCall can be
-  // the first caller, and it must not turn a capability read into discovery.
+  // No listModels first: after a restart, a resumed session's prepareCall can
+  // be the first caller.
   const resolved = await adapter.resolveModel('grok', 'grok-4.6')
-  assert.equal(calls, 0, 'resolveModel started a provider request')
-  assert.equal(resolved.reasoning, undefined, 'nothing was discovered yet, so no effort is claimed')
-  assert.equal(resolved.context?.contextWindow, 256_000)
-  // An explicit refresh is what discovers, and the read then serves it.
-  await primeCatalog(adapter, 'grok')
-  assert.equal(calls, 2, 'the refresh is the one place a catalogue request happens')
-  const discovered = await adapter.resolveModel('grok', 'grok-4.6')
-  assert.deepEqual(discovered.reasoning?.efforts.map(effort => effort.id), ['xhigh', 'high', 'medium', 'low'])
-  assert.equal(discovered.reasoning?.defaultEffort, 'high')
+  assert.deepEqual(resolved.reasoning?.efforts.map(effort => effort.id), ['low', 'medium', 'high', 'xhigh'])
+  assert.equal(resolved.reasoning?.defaultEffort, 'high')
 })
 
 test('grok resolveModel falls back to the persisted catalog when discovery fails', async () => {
   const store = memoryCatalogStore({
-    // Past the freshness window, and still what a read serves: freshness only
-    // decides when a refresh MAY run.
-    at: Date.now() - PAST_FRESHNESS_MS,
+    // One hour old: well past the TTL, so only the fallback path can serve it.
+    at: Date.now() - 3_600_000,
     models: [{
       id: 'grok-4.6',
       name: 'Grok 4.6',
@@ -1622,16 +1389,17 @@ test('grok discovery writes the fetched catalog through to the store', async () 
     fetchFn: grokDualFetch(),
     catalogStore: store,
   })
-  await primeCatalog(adapter, 'grok')
+  await adapter.listModels('grok')
+  await settle()
   const snapshot = store.saved()
   assert.notEqual(snapshot, undefined)
   const g46 = snapshot?.models.find(model => model.id === 'grok-4.6')
   assert.equal(g46?.reasoning?.defaultEffort, 'high')
 })
 
-test('an explicit refresh retries a 401 after a forced token refresh before invalidating', async () => {
+test('grok scheduled discovery retries a 401 after a forced refresh before invalidating', async () => {
   const store = memoryCatalogStore({
-    at: Date.now() - PAST_FRESHNESS_MS,
+    at: Date.now() - 3_600_000,
     models: [{
       id: 'grok-4.6',
       name: 'Grok 4.6',
@@ -1661,17 +1429,17 @@ test('an explicit refresh retries a 401 after a forced token refresh before inva
     fetchFn,
     catalogStore: store,
   })
-  await primeCatalog(adapter, 'grok')
-  const models = await adapter.listModels('grok')
+  const models = await adapter.listOwnModels('grok')
   assert.deepEqual(models.map(model => model.id), ['grok-4.6', 'grok-4.5', 'grok-build-0.1'])
   assert.equal(modelsCalls, 2)
+  await settle()
   assert.notEqual(store.saved(), undefined)
   assert.equal((await adapter.resolveModel('grok', 'grok-4.6')).reasoning?.defaultEffort, 'high')
 })
 
-test('a 401 that survives the forced refresh drops the catalog instead of serving it', async () => {
+test('grok scheduled discovery invalidates the catalog after a 401 that survives forced refresh', async () => {
   const store = memoryCatalogStore({
-    at: Date.now() - PAST_FRESHNESS_MS,
+    at: Date.now() - 3_600_000,
     models: [{
       id: 'grok-4.6',
       name: 'Grok 4.6',
@@ -1681,15 +1449,6 @@ test('a 401 that survives the forced refresh drops the catalog instead of servin
       },
     }],
   })
-  let saved: CatalogSnapshot | undefined
-  const storeWithSpy: CatalogStoreFactory = account => {
-    const persistence = store(account)
-    return {
-      load: persistence.load,
-      save: (snapshot) => { saved = snapshot; return persistence.save(snapshot) },
-      clear: persistence.clear,
-    }
-  }
   const fetchFn: FetchFn = ((url: unknown) => {
     const isCli = String(url).includes('cli-chat-proxy')
     return Promise.resolve(new Response(
@@ -1703,26 +1462,20 @@ test('a 401 that survives the forced refresh drops the catalog instead of servin
     tokens: memoryTokens(grokSession),
     discovery: true,
     fetchFn,
-    catalogStore: storeWithSpy,
+    catalogStore: store,
   })
-  await primeCatalog(adapter, 'grok')
-  const models = await adapter.listModels('grok')
+  const models = await adapter.listOwnModels('grok')
   assert.deepEqual(models.map(model => model.id), ['grok-4'])
-  assert.equal(saved, undefined, 'an auth failure must not persist a catalogue')
-  assert.equal(store.saved(), undefined, 'the dropped entry does not come back')
+  await settle()
+  assert.equal(store.saved(), undefined)
 })
 
-test('codex resolveModel never fetches: a cold cache answers the built-in capabilities', async () => {
-  const { fetchFn, calls } = fakeFetch(CODEX_MODELS_PAYLOAD)
+test('codex resolveModel on a cold cache fetches the catalog itself', async () => {
+  const { fetchFn } = fakeFetch(CODEX_MODELS_PAYLOAD)
   const adapter = codexAdapter({ session: codexSession, fetchFn })
   const resolved = await adapter.resolveModel('codex', 'gpt-5.2-codex')
-  assert.equal(calls(), 0, 'resolveModel started a provider request')
-  assert.equal(resolved.context?.contextWindow, 400_000)
-  await primeCatalog(adapter, 'codex')
-  assert.equal(calls(), 1)
-  const discovered = await adapter.resolveModel('codex', 'gpt-5.2-codex')
-  assert.deepEqual(discovered.reasoning?.efforts.map(effort => effort.id), ['low', 'high'])
-  assert.equal(discovered.context?.contextWindow, 500_000)
+  assert.deepEqual(resolved.reasoning?.efforts.map(effort => effort.id), ['low', 'high'])
+  assert.equal(resolved.context?.contextWindow, 500_000)
 })
 
 const STATIC_COPILOT = [{
@@ -1803,7 +1556,6 @@ test('copilot listModels returns [] when logged out', async () => {
 test('copilot listModels maps the discovered catalog and filters unusable entries', async () => {
   const { fetchFn } = fakeFetch(COPILOT_MODELS_PAYLOAD)
   const adapter = copilotAdapter({ session: copilotSession, fetchFn })
-  await primeCatalog(adapter, 'copilot')
   const models = await adapter.listModels('copilot')
   assert.deepEqual(models.map(model => model.id), ['gpt-4.1', 'o4-mini', 'gpt-5.6-sol'])
   // Vision support from the catalog becomes the model's input modalities.
@@ -1879,7 +1631,7 @@ test('copilot discovery tolerates duplicate, empty, and null effort entries', as
 test('copilot resolveModel serves discovered reasoning efforts', async () => {
   const { fetchFn } = fakeFetch(COPILOT_MODELS_PAYLOAD)
   const adapter = copilotAdapter({ session: copilotSession, fetchFn })
-  await primeCatalog(adapter, 'copilot')
+  await adapter.listModels('copilot')
   const resolved = await adapter.resolveModel('copilot', 'o4-mini')
   assert.deepEqual(resolved.reasoning?.efforts.map(effort => effort.id), ['low', 'medium', 'high'])
   const sol = await adapter.resolveModel('copilot', 'gpt-5.6-sol')
@@ -1894,21 +1646,81 @@ test('copilot resolveModel serves discovered reasoning efforts', async () => {
 test('copilot resolveModel serves discovered context windows and modalities', async () => {
   const { fetchFn } = fakeFetch(COPILOT_MODELS_PAYLOAD)
   const adapter = copilotAdapter({ session: copilotSession, fetchFn })
-  await primeCatalog(adapter, 'copilot')
   const resolved = await adapter.resolveModel('copilot', 'gpt-4.1')
   assert.equal(resolved.context?.contextWindow, 1_000_000)
   assert.deepEqual(resolved.inputModalities, ['text', 'image'])
+  assert.equal(resolved.defaultMaxTokens, 16_000)
   // A model the catalog filtered out falls back to static/defaults.
   const missing = await adapter.resolveModel('copilot', 'policy-disabled')
   assert.equal(missing.context?.contextWindow, 128_000)
   assert.deepEqual(missing.inputModalities, ['text'])
+  assert.equal(missing.defaultMaxTokens, 16_000)
+})
+
+test('copilot discovery reads max_output_tokens and clamps defaultMaxTokens', async () => {
+  const payload = {
+    data: [
+      {
+        id: 'gemini-4-hydrogen',
+        name: 'Gemini 4 Hydrogen',
+        model_picker_enabled: true,
+        policy: { state: 'enabled' },
+        supported_endpoints: ['/chat/completions'],
+        capabilities: {
+          supports: { vision: true },
+          limits: { max_context_window_tokens: 1_000_000, max_output_tokens: 8_192 },
+        },
+      },
+      {
+        id: 'claude-sonnet-5.5',
+        name: 'Claude Sonnet 5.5',
+        model_picker_enabled: true,
+        policy: { state: 'enabled' },
+        supported_endpoints: ['/chat/completions'],
+        capabilities: {
+          supports: { vision: true },
+          limits: { max_context_window_tokens: 200_000, max_output_tokens: 64_000 },
+        },
+      },
+      {
+        id: 'odd-cap',
+        name: 'Odd Cap',
+        model_picker_enabled: true,
+        policy: { state: 'enabled' },
+        supported_endpoints: ['/chat/completions'],
+        capabilities: {
+          limits: { max_output_tokens: -10 },
+        },
+      },
+    ],
+  }
+  const discovered = await fetchCopilotModels(copilotSession, fakeFetch(payload).fetchFn)
+  assert.equal(discovered[0]?.maxOutputTokens, 8_192)
+  assert.equal(discovered[1]?.maxOutputTokens, 64_000)
+  assert.equal(discovered[2]?.maxOutputTokens, undefined)
+
+  const adapter = new CopilotAdapter({
+    models: [
+      { id: 'gemini-4-hydrogen', maxTokens: 32_000 },
+      { id: 'claude-sonnet-5.5', maxTokens: 12_000 },
+    ],
+    streamIdleTimeoutMs: 1000,
+    tokens: memoryTokens(copilotSession),
+    discovery: true,
+    fetchFn: fakeFetch(payload).fetchFn,
+  })
+  assert.equal((await adapter.resolveModel('copilot', 'gemini-4-hydrogen')).defaultMaxTokens, 8_192,
+    'discovered max_output_tokens clamps a higher configured cap')
+  assert.equal((await adapter.resolveModel('copilot', 'claude-sonnet-5.5')).defaultMaxTokens, 12_000,
+    'configured maxTokens may lower below discovered max_output_tokens')
+  assert.equal((await adapter.resolveModel('copilot', 'odd-cap')).defaultMaxTokens, 16_000,
+    'invalid/missing max_output_tokens falls back to default')
 })
 
 test('copilot listModels falls back to the static catalog on discovery failure', async () => {
   const { fetchFn } = fakeFetch({ message: 'boom' }, 500)
   const warnings: string[] = []
   const adapter = copilotAdapter({ session: copilotSession, fetchFn, warnings })
-  await primeCatalog(adapter, 'copilot')
   const models = await adapter.listModels('copilot')
   assert.deepEqual(models.map(model => model.id), ['gpt-4o'])
   assert.deepEqual(models[0].inputModalities, ['text', 'image'])
@@ -1919,7 +1731,6 @@ test('copilot listModels treats an empty discovered catalog as a failure', async
   const { fetchFn } = fakeFetch({ data: [] })
   const warnings: string[] = []
   const adapter = copilotAdapter({ session: copilotSession, fetchFn, warnings })
-  await primeCatalog(adapter, 'copilot')
   const models = await adapter.listModels('copilot')
   assert.deepEqual(models.map(model => model.id), ['gpt-4o'])
   assert.equal(warnings.length, 1)
@@ -1991,7 +1802,7 @@ function abortableHang(): { fetchFn: FetchFn; signals: AbortSignal[] } {
   return { fetchFn, signals }
 }
 
-test('a healthy account catalogue survives the default account failing its refresh', async () => {
+test('listModels keeps a healthy account catalog when the default account is expired', async () => {
   const expired = { ...codexSession, accountId: 'expired', expiresAt: Date.now() - 1_000 }
   const good = { ...codexSession, accountId: 'good' }
   const solPayload = {
@@ -2012,9 +1823,6 @@ test('a healthy account catalogue survives the default account failing its refre
     fetchFn,
     discoveryTimeoutMs: 50,
   })
-  // One account's failed refresh sits that account out; the sibling still lists.
-  await primeCatalog(adapter, 'codex', 'expired')
-  await primeCatalog(adapter, 'codex', 'good')
   const models = await adapter.listModels('codex')
   assert.ok(models.some(model => model.id === 'gpt-5.6-sol'), models.map(model => model.id).join(','))
 })
@@ -2049,8 +1857,6 @@ test('listModels orders the account union by catalog priority', async () => {
     discovery: true,
     fetchFn,
   })
-  await primeCatalog(adapter, 'codex', 'plus')
-  await primeCatalog(adapter, 'codex', 'pro')
   const models = await adapter.listModels('codex')
   assert.deepEqual(models.map(model => model.id), [
     'gpt-5.6-sol',
@@ -2108,8 +1914,6 @@ test('resolveModel and Speed use a non-default account catalog for a model only 
     discovery: true,
     fetchFn,
   })
-  await primeCatalog(adapter, 'codex', 'plus')
-  await primeCatalog(adapter, 'codex', 'pro')
   const resolved = await adapter.resolveModel('codex', 'gpt-5.6-sol')
   assert.deepEqual(resolved.reasoning?.efforts.map(effort => effort.id), [
     'low',
@@ -2124,7 +1928,7 @@ test('resolveModel and Speed use a non-default account catalog for a model only 
   assert.deepEqual(await adapter.fastCapableModels(), ['gpt-5.6-sol'])
 })
 
-test('a hanging account is bounded by its own refresh, and its sibling still lists', async () => {
+test('listModels sits out a hanging non-default account instead of blocking the picker', async () => {
   const plus = { ...codexSession, accountId: 'plus' }
   const max = { ...codexSession, accountId: 'max' }
   const fetchFn = ((_url: string, init?: RequestInit) => {
@@ -2153,17 +1957,12 @@ test('a hanging account is bounded by its own refresh, and its sibling still lis
     discoveryTimeoutMs: 20,
   })
   const started = Date.now()
-  // The hanging account's own request is bounded by the route's timeout, so the
-  // explicit refresh reports it failed instead of blocking the caller.
-  const hung = await adapter.refreshOwnCatalog('codex', 'max')
-  assert.deepEqual(hung.failed, ['max'])
-  await primeCatalog(adapter, 'codex', 'plus')
   const models = await adapter.listModels('codex')
   assert.deepEqual(models.map(model => model.id), ['gpt-5.1-codex', 'gpt-5.2-codex'])
   assert.ok(Date.now() - started < 500)
 })
 
-test('clearAccountCatalog drops a non-default account cache so the next refresh requests again', async () => {
+test('clearAccountCatalog drops a non-default account cache so the next list refetches', async () => {
   const plus = { ...codexSession, accountId: 'plus' }
   const max = { ...codexSession, accountId: 'max' }
   const { fetchFn, calls } = fakeFetch(CODEX_MODELS_PAYLOAD)
@@ -2174,46 +1973,24 @@ test('clearAccountCatalog drops a non-default account cache so the next refresh 
     discovery: true,
     fetchFn,
   })
-  await primeCatalog(adapter, 'codex', 'max')
   const first = await adapter.listOwnModels('codex', 'max')
   assert.deepEqual(first.map(model => model.id), ['gpt-5.1-codex', 'gpt-5.2-codex'])
-  await primeCatalog(adapter, 'codex', 'max')
+  await adapter.listOwnModels('codex', 'max')
   assert.equal(calls(), 1)
   adapter.clearAccountCatalog('max')
-  assert.deepEqual(
-    (await adapter.listOwnModels('codex', 'max')).map(model => model.id),
-    ['gpt-5.1-codex'],
-    'a dropped catalogue serves the built-in rows until the next refresh',
-  )
-  await primeCatalog(adapter, 'codex', 'max')
+  await adapter.listOwnModels('codex', 'max')
   assert.equal(calls(), 2)
 })
 
-test('clearAccountCatalog invalidates one account and leaves its sibling cached', async () => {
-  const plus = { ...codexSession, accountId: 'plus' }
-  const pro = { ...codexSession, accountId: 'pro' }
+test('clearAccountCatalog invalidates the default persisted catalog', async () => {
   const { fetchFn, calls } = fakeFetch(CODEX_MODELS_PAYLOAD)
-  const adapter = new CodexAdapter({
-    models: STATIC_CODEX,
-    streamIdleTimeoutMs: 1000,
-    tokens: memoryAccounts({ plus, pro }),
-    discovery: true,
-    fetchFn,
-  })
-  await primeCatalog(adapter, 'codex', 'plus')
-  await primeCatalog(adapter, 'codex', 'pro')
+  const adapter = codexAdapter({ session: codexSession, fetchFn })
+  await adapter.listOwnModels('codex', 'acct')
+  await adapter.listOwnModels('codex', 'acct')
+  assert.equal(calls(), 1)
+  adapter.clearAccountCatalog('acct')
+  await adapter.listOwnModels('codex', 'acct')
   assert.equal(calls(), 2)
-  adapter.clearAccountCatalog('pro')
-  assert.deepEqual(
-    (await adapter.listOwnModels('codex', 'plus')).map(model => model.id),
-    ['gpt-5.1-codex', 'gpt-5.2-codex'],
-  )
-  assert.deepEqual(
-    (await adapter.listOwnModels('codex', 'pro')).map(model => model.id),
-    ['gpt-5.1-codex'],
-  )
-  await primeCatalog(adapter, 'codex', 'pro')
-  assert.equal(calls(), 3, 'only the dropped account requests again')
 })
 
 test('fetchCodexModels forwards the abort signal and rejects when it fires', async () => {
@@ -2226,58 +2003,27 @@ test('fetchCodexModels forwards the abort signal and rejects when it fires', asy
   assert.equal(signals[0].aborted, true)
 })
 
-test('a read is local: it answers from the built-in rows and ignores caller cancellation', async () => {
+test('listOwnModels rethrows abort instead of falling back to the static catalog', async () => {
   const warnings: string[] = []
   const { fetchFn } = abortableHang()
   const adapter = codexAdapter({ session: codexSession, fetchFn, warnings })
-  // Nothing is known yet, so the built-in rows stand in — without any request.
-  assert.deepEqual(
-    (await adapter.listOwnModels('codex', 'acct')).map(model => model.id),
-    ['gpt-5.1-codex'],
-  )
-  // A caller that already cancelled gets no rows for that account rather than an
-  // error the picker would have to report.
   const controller = new AbortController()
+  const pending = adapter.listOwnModels('codex', 'acct', controller.signal)
   controller.abort()
-  assert.deepEqual(await adapter.listOwnModels('codex', 'acct', controller.signal), [])
+  await assert.rejects(pending)
   assert.deepEqual(warnings, [])
 })
 
-test('a cancelled waiter leaves the shared catalogue refresh running for its sibling', async () => {
-  const gate = deferred()
-  const calls: string[] = []
-  const fetchFn: FetchFn = (async (_url: string, init?: RequestInit) => {
-    calls.push('catalogue')
-    await gate.promise
-    init?.signal?.throwIfAborted()
-    return new Response(JSON.stringify(CODEX_MODELS_PAYLOAD), { status: 200 })
-  }) as FetchFn
-  const adapter = codexAdapter({ session: codexSession, fetchFn })
-  const controller = new AbortController()
-  const detaching = adapter.refreshOwnCatalog('codex', 'acct', { signal: controller.signal })
-  await settle()
-  const joined = adapter.refreshOwnCatalog('codex', 'acct')
-  await settle()
-  assert.equal(calls.length, 1, 'the two callers share one request')
-  controller.abort()
-  assert.deepEqual((await detaching).cancelled, ['acct'])
-  gate.release()
-  assert.deepEqual((await joined).fetched, ['acct'], 'the sibling waiter still gets the result')
-  await adapter.drainOwnCatalogs()
-  assert.deepEqual(
-    (await adapter.listOwnModels('codex', 'acct')).map(model => model.id),
-    ['gpt-5.1-codex', 'gpt-5.2-codex'],
-  )
-})
-
-test('withTimeout bounds a catalogue refresh and the request it started is aborted', async () => {
+test('withTimeout returns undefined and aborts a hanging catalog fetch', async () => {
   const { fetchFn, signals } = abortableHang()
-  const adapter = codexAdapter({ session: codexSession, fetchFn, discoveryTimeoutMs: 20 })
-  const report = await adapter.refreshOwnCatalog('codex', 'acct')
-  assert.deepEqual(report.failed, ['acct'])
+  const adapter = codexAdapter({ session: codexSession, fetchFn })
+  const models = await withTimeout(
+    signal => adapter.listOwnModels('codex', 'acct', signal),
+    20,
+  )
+  assert.equal(models, undefined)
   assert.equal(signals.length, 1)
-  assert.equal(signals[0].aborted, true, 'a bounded request is aborted, not left running')
-  await adapter.drainOwnCatalogs()
+  assert.equal(signals[0].aborted, true)
 })
 
 test('withTimeout still settles when work ignores the abort signal', async () => {
@@ -2288,4 +2034,152 @@ test('withTimeout still settles when work ignores the abort signal', async () =>
 test('withTimeout returns the value when work finishes in time', async () => {
   const models = await withTimeout(async () => ['ok'], 50)
   assert.deepEqual(models, ['ok'])
+})
+
+const STALE_CODEX_SNAPSHOT: CatalogSnapshot = {
+  at: 1,
+  models: [{ id: 'gpt-6-astra', name: 'GPT-6 Astra', priority: 1 }, { id: 'gpt-5.5', name: 'GPT-5.5', priority: 12 }],
+}
+
+test('codex discovery failure serves the last discovered catalog instead of the built-in one', async () => {
+  // The default account's persisted snapshot is stale (TTL lapsed), so the
+  // list refetches; the network is down. The account listed gpt-6-astra
+  // last time, and the built-in catalog does not know that model at all:
+  // demoting to it would fail every request with "No eligible account".
+  const warnings: string[] = []
+  const { fetchFn } = fakeFetch({ error: 'boom' }, 500)
+  const adapter = new CodexAdapter({
+    models: STATIC_CODEX,
+    streamIdleTimeoutMs: 1000,
+    tokens: memoryTokens(codexSession),
+    discovery: true,
+    fetchFn,
+    catalogStore: memoryCatalogStore(STALE_CODEX_SNAPSHOT),
+    onWarn: message => { warnings.push(message) },
+  })
+  const models = await adapter.listOwnModels('codex', 'acct')
+  assert.deepEqual(models.map(model => model.id), ['gpt-6-astra', 'gpt-5.5'])
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /using the last discovered catalog/)
+  assert.deepEqual(await adapter.lastKnownOwnModels('codex', 'acct').then(known => known?.map(model => model.id)), ['gpt-6-astra', 'gpt-5.5'])
+})
+
+test('codex hides an account whose token is rejected again after a forced refresh', async () => {
+  // A revoked login: the refresh grant still answers, but /models rejects
+  // the new token too. Listing the built-in catalog would route requests to
+  // the dead account and show phantom rows in the picker.
+  const warnings: string[] = []
+  const { fetchFn, calls } = fakeFetch({ error: { code: 'token_revoked' } }, 401)
+  const store = memoryCatalogStore(STALE_CODEX_SNAPSHOT)
+  const adapter = new CodexAdapter({
+    models: STATIC_CODEX,
+    streamIdleTimeoutMs: 1000,
+    tokens: memoryTokens(codexSession),
+    discovery: true,
+    fetchFn,
+    catalogStore: store,
+    onWarn: message => { warnings.push(message) },
+  })
+  assert.deepEqual(await adapter.listOwnModels('codex', 'acct'), [])
+  assert.equal(calls(), 2, 'one attempt, one retry after the forced refresh')
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /rejected the login/)
+  assert.equal(store.saved(), undefined, 'the invalidated catalog is dropped from disk too')
+  assert.equal(await adapter.lastKnownOwnModels('codex', 'acct'), undefined)
+})
+
+test('codex persists a non-default account catalog and reads it back when discovery fails', async () => {
+  const stores = new Map<string, ReturnType<typeof memoryCatalogStore>>()
+  const storeFor = (account: string): ReturnType<typeof memoryCatalogStore> => {
+    const existing = stores.get(account)
+    if (existing !== undefined) return existing
+    const store = memoryCatalogStore()
+    stores.set(account, store)
+    return store
+  }
+  const live = new CodexAdapter({
+    models: STATIC_CODEX,
+    streamIdleTimeoutMs: 1000,
+    tokens: memoryTokens(codexSession),
+    discovery: true,
+    fetchFn: fakeFetch(CODEX_MODELS_PAYLOAD).fetchFn,
+    catalogStore: memoryCatalogStore(),
+    accountCatalogStore: storeFor,
+  })
+  // 'other' is not the default ('acct'), so its snapshot lands in its own store.
+  const discovered = await live.listOwnModels('codex', 'other')
+  assert.ok(discovered.length > 0)
+  assert.deepEqual(stores.get('other')?.saved()?.models.map(model => model.id), discovered.map(model => model.id))
+  assert.equal(stores.has('acct'), false, 'the default account keeps using the provider entry')
+
+  // A restart with the network down: the persisted snapshot is stale, the
+  // refetch fails, and the account still lists what it listed before.
+  const warnings: string[] = []
+  stores.get('other')!.save({ ...stores.get('other')!.saved()!, at: 1 })
+  const restarted = new CodexAdapter({
+    models: STATIC_CODEX,
+    streamIdleTimeoutMs: 1000,
+    tokens: memoryTokens(codexSession),
+    discovery: true,
+    fetchFn: fakeFetch({ error: 'boom' }, 500).fetchFn,
+    catalogStore: memoryCatalogStore(),
+    accountCatalogStore: storeFor,
+    onWarn: message => { warnings.push(message) },
+  })
+  assert.deepEqual((await restarted.listOwnModels('codex', 'other')).map(model => model.id), discovered.map(model => model.id))
+  assert.match(warnings[0], /last discovered catalog/)
+
+  // Logging the account out drops its snapshot from disk as well.
+  restarted.clearAccountCatalog('other')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(stores.get('other')?.saved(), undefined)
+})
+
+test('codex lastKnownOwnModels is empty before any discovery and after logout', async () => {
+  const adapter = codexAdapter({ session: codexSession, fetchFn: fakeFetch(CODEX_MODELS_PAYLOAD).fetchFn })
+  assert.equal(await adapter.lastKnownOwnModels('codex', 'acct'), undefined)
+  await adapter.listOwnModels('codex', 'acct')
+  assert.ok((await adapter.lastKnownOwnModels('codex', 'acct'))!.length > 0)
+  const loggedOut = codexAdapter({ fetchFn: fakeFetch(CODEX_MODELS_PAYLOAD).fetchFn })
+  assert.equal(await loggedOut.lastKnownOwnModels('codex', 'acct'), undefined)
+})
+
+test('oauthEndpointError reads the code from both the RFC 6749 and the OpenAI envelope shapes', async () => {
+  const rfc = await oauthEndpointError(
+    new Response(JSON.stringify({ error: 'invalid_grant', error_description: 'gone' }), { status: 400 }),
+    'codex',
+  )
+  assert.equal(rfc.oauthCode, 'invalid_grant')
+  assert.match(rfc.message, /HTTP 400\): gone/)
+  assert.equal(isCodexPermanentRefreshError(rfc), true)
+
+  // auth.openai.com answers a burned refresh token like this (observed
+  // 2026-09-24); the plugin must log the account out instead of retrying
+  // "token refresh failed" forever.
+  const envelope = await oauthEndpointError(
+    new Response(JSON.stringify({ error: {
+      message: 'Your refresh token has already been used to generate a new access token. Please try signing in again.',
+      type: 'invalid_request_error',
+      param: null,
+      code: 'refresh_token_reused',
+    } }), { status: 401 }),
+    'codex',
+  )
+  assert.equal(envelope.oauthCode, 'refresh_token_reused')
+  assert.match(envelope.message, /already been used/)
+  assert.equal(isCodexPermanentRefreshError(envelope), true)
+
+  const ended = await oauthEndpointError(
+    new Response(JSON.stringify({ error: { message: 'Your session has ended. Please log in again.', code: 'refresh_token_invalidated' } }), { status: 401 }),
+    'codex',
+  )
+  assert.equal(isCodexPermanentRefreshError(ended), true)
+
+  // A transient rejection or an unparsable body stays non-permanent.
+  const transient = await oauthEndpointError(new Response(JSON.stringify({ error: { code: 'token_expired' } }), { status: 401 }), 'codex')
+  assert.equal(transient.oauthCode, 'token_expired')
+  assert.equal(isCodexPermanentRefreshError(transient), false)
+  const garbage = await oauthEndpointError(new Response('<html>', { status: 502 }), 'codex')
+  assert.equal(garbage.oauthCode, undefined)
+  assert.match(garbage.message, /HTTP 502\)$/)
 })

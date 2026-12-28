@@ -4,7 +4,7 @@
  * Responses-style endpoint.
  */
 
-import { attributionHeaders, EMPTY_RESPONSE_CODE, errorChain, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { attributionHeaders, EMPTY_RESPONSE_CODE, errorChain, LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions,
   LlmModelInfo,
@@ -15,32 +15,34 @@ import type {
 import { decodeJwtPayload } from '../auth/jwt.js'
 import type { FlowSpec } from '../auth/oauth-flow.js'
 import type { GrokSession } from '../auth/store.js'
+import type { ProviderId } from '../auth/store.js'
 import type { PoolAdapter } from './pool.js'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { resolveImages } from '../translate/resolved.js'
 import { streamResponses, toResponsesInput, toResponsesTools } from '../translate/responses.js'
-import { reconcileResponsesToolCalls } from '../translate/tool-pairing.js'
 import type { ResponsesRequestInput } from '../translate/responses.js'
 import {
   httpLlmError,
   idleWatchdog,
   mapFetchFailure,
   mergeReasoning,
+  ModelCatalogCache,
+  discoverAcrossAccounts,
+  discoverOrRetryAuth,
   isDiscoveryAborted,
+  isMissingOrInvalidCredential,
   oauthEndpointError,
   OAuthEndpointError,
 } from './common.js'
-import { AccountTokenManager } from './accounts.js'
+import { AccountTokenManager, DISCOVERY_TIMEOUT_MS, unionAccountCatalogs } from './accounts.js'
 import type {
-  CatalogStoreFactory,
+  CatalogPersistence,
   DiscoveredModel,
   FetchFn,
   ModelEntry,
   ProviderUsage,
   UsageWindow,
 } from './common.js'
-import { ProviderCatalog, catalogRow } from './provider-catalog.js'
-import { PoolBackedAdapter } from './pool-delegation.js'
 import { proxiedFetch } from '../http.js'
 import {
   DEFAULT_RATE_LIMIT_WAIT,
@@ -51,8 +53,8 @@ import {
 } from './rate-limit.js'
 import type { RateLimitResetReader, RateLimitWait } from './rate-limit.js'
 
-const GROK_CLIENT_ID = 'b1a00492-073a-47ea-816f-4c329264a828'
-const GROK_DISCOVERY_URL = 'https://auth.x.ai/.well-known/openid-configuration'
+export const GROK_CLIENT_ID = 'b1a00492-073a-47ea-816f-4c329264a828'
+export const GROK_DISCOVERY_URL = 'https://auth.x.ai/.well-known/openid-configuration'
 export const GROK_API_URL = 'https://api.x.ai/v1/responses'
 const GROK_SCOPE = 'openid profile email offline_access grok-cli:access api:access'
 const GROK_CALLBACK_PATH = '/callback'
@@ -78,7 +80,7 @@ export const grokRateLimitReset: RateLimitResetReader = (_response, body, now) =
   resetFromFields(jsonBody(body), GROK_RESET_FIELDS, now)
 
 /** Discovered OIDC endpoints for the xAI authorization server. */
-interface GrokDiscovery {
+export interface GrokDiscovery {
   authorizationEndpoint: string
   tokenEndpoint: string
 }
@@ -104,7 +106,7 @@ let discoveryCache: GrokDiscovery | undefined
  * Resolve the xAI OIDC endpoints (cached after the first fetch).
  * @returns validated authorization and token endpoints.
  */
-async function grokDiscovery(): Promise<GrokDiscovery> {
+export async function grokDiscovery(): Promise<GrokDiscovery> {
   if (discoveryCache !== undefined) return discoveryCache
   const response = await proxiedFetch(GROK_DISCOVERY_URL)
   if (!response.ok) throw await oauthEndpointError(response, 'grok OIDC discovery')
@@ -238,8 +240,6 @@ export async function exchangeGrokCode(
 ): Promise<GrokSession> {
   const discovery = await grokDiscovery()
   const response = await proxiedFetch(discovery.tokenEndpoint, {
-    // A redirect would replay the authorization code to another origin.
-    redirect: 'error',
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
@@ -270,8 +270,6 @@ export async function exchangeGrokCode(
  */
 export async function refreshGrok(session: GrokSession): Promise<GrokSession> {
   const response = await proxiedFetch(session.tokenEndpoint, {
-    // A redirect would replay the refresh token to another origin.
-    redirect: 'error',
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
@@ -303,7 +301,7 @@ export function isGrokPermanentRefreshError(error: unknown): boolean {
  * `/usage` "Usage limit" panel; see xai-org/grok-build
  * `extensions/billing.rs`). Forwards to the backend `GetGrokCreditsConfig`.
  */
-const GROK_BILLING_URL = 'https://cli-chat-proxy.grok.com/v1/billing?format=credits'
+export const GROK_BILLING_URL = 'https://cli-chat-proxy.grok.com/v1/billing?format=credits'
 
 /** RFC3339 timestamp → epoch ms, or undefined when absent/unparsable. */
 function grokResetsAt(value: unknown): number | undefined {
@@ -363,7 +361,10 @@ export async function fetchGrokUsage(
     const usedPercent = typeof config.creditUsagePercent === 'number' && Number.isFinite(config.creditUsagePercent)
       ? config.creditUsagePercent
       : 0
-    windows.push({ kind, usedPercent, ...resetsAt === undefined ? {} : { resetsAt } })
+    const start = grokResetsAt(config.currentPeriod?.start)
+    windows.push({ kind, usedPercent,
+      ...(start !== undefined && resetsAt !== undefined && resetsAt > start ? { durationMs: resetsAt - start } : {}),
+      ...resetsAt === undefined ? {} : { resetsAt } })
   } else if (typeof config.monthlyLimit?.val === 'number' && config.monthlyLimit.val > 0) {
     const used = typeof config.used?.val === 'number' ? config.used.val : 0
     const resetsAt = grokResetsAt(config.billingPeriodEnd)
@@ -386,7 +387,7 @@ export async function fetchGrokUsage(
   }
 }
 
-const GROK_MODELS_URL = 'https://api.x.ai/v1/models'
+export const GROK_MODELS_URL = 'https://api.x.ai/v1/models'
 
 /**
  * Input modalities for one grok model: chat models (grok-4 family) accept
@@ -403,7 +404,7 @@ function grokModalities(id: string): readonly ('text' | 'image')[] {
  * effort metadata must come from here (the same source the official CLI's
  * picker uses).
  */
-const GROK_CLI_MODELS_URL = 'https://cli-chat-proxy.grok.com/v1/models'
+export const GROK_CLI_MODELS_URL = 'https://cli-chat-proxy.grok.com/v1/models'
 
 /** The CLI catalog `/v1/models` entry subset this plugin reads. */
 interface GrokCliWireModel {
@@ -411,13 +412,37 @@ interface GrokCliWireModel {
   name?: string
   description?: string
   context_window?: number
+  context_windows?: number[]
   supports_reasoning_effort?: boolean
   reasoning_effort?: string
   reasoning_efforts?: { value?: string; label?: string; description?: string }[]
 }
 
 /** Per-model metadata the CLI catalog contributes to a discovered model. */
-type GrokCliModelMeta = Partial<Pick<DiscoveredModel, 'name' | 'description' | 'contextWindow' | 'reasoning'>>
+type GrokCliModelMeta = Partial<Pick<DiscoveredModel, 'name' | 'description' | 'contextWindow' | 'contextWindowOptions' | 'reasoning'>>
+
+/**
+ * Strength rank of the well-known effort ids, weakest first. The harness
+ * treats `LlmModelReasoningInfo.efforts` as weakest-to-strongest (the order
+ * the claude/codex catalogs already use), so effort pickers that place
+ * levels by array position need it; the CLI catalog lists levels
+ * strongest-first. A Map (not an object literal) so an unknown id can never
+ * hit an `Object.prototype` key such as `constructor`.
+ */
+const EFFORT_STRENGTH: ReadonlyMap<string, number> = new Map([
+  ['off', 0],
+  ['minimal', 1],
+  ['low', 2],
+  ['medium', 3],
+  ['high', 4],
+  ['xhigh', 5],
+  ['max', 6],
+])
+
+/** Rank of one effort id; unknown ids sort after every known tier. */
+function effortStrength(id: string): number {
+  return EFFORT_STRENGTH.get(id) ?? Number.MAX_SAFE_INTEGER
+}
 
 /** Map one CLI catalog entry's reasoning fields, or undefined when unsupported. */
 function grokCliReasoning(entry: GrokCliWireModel): NonNullable<DiscoveredModel['reasoning']> | undefined {
@@ -431,6 +456,8 @@ function grokCliReasoning(entry: GrokCliWireModel): NonNullable<DiscoveredModel[
         ? { description: level.description }
         : {},
     }))
+    // Weakest first; Array#sort is stable, so unknown ids keep catalog order.
+    .sort((left, right) => effortStrength(left.id) - effortStrength(right.id))
   if (efforts.length === 0) return undefined
   // The per-entry `default` flags are unreliable (the live catalog marks
   // several levels default at once), so the top-level `reasoning_effort`
@@ -442,6 +469,19 @@ function grokCliReasoning(entry: GrokCliWireModel): NonNullable<DiscoveredModel[
   return { efforts, ...defaultEffort === undefined ? {} : { defaultEffort } }
 }
 
+/** Selectable context-window tiers from one CLI catalog entry, ascending; [] when it offers no choice. */
+function grokCliContextWindows(entry: GrokCliWireModel): number[] {
+  if (!Array.isArray(entry.context_windows)) return []
+  const valid = entry.context_windows.filter(option => Number.isSafeInteger(option) && option > 0)
+  if (valid.length === 0) return []
+  if (typeof entry.context_window === 'number' && Number.isSafeInteger(entry.context_window) && entry.context_window > 0) {
+    valid.push(entry.context_window)
+  }
+  const options = [...new Set(valid)].sort((left, right) => left - right)
+  // One tier is not a choice: the scalar context_window already covers it.
+  return options.length > 1 ? options : []
+}
+
 /**
  * Fetch the CLI catalog and index its per-model metadata by model id.
  * @param session - the stored session (used as-is; never refreshed here).
@@ -449,7 +489,7 @@ function grokCliReasoning(entry: GrokCliWireModel): NonNullable<DiscoveredModel[
  * @param signal - caller cancellation (pool-assembly timeout).
  * @returns model id → contributed metadata.
  */
-async function fetchGrokCliCatalog(
+export async function fetchGrokCliCatalog(
   session: GrokSession,
   fetchFn: FetchFn = proxiedFetch,
   signal?: AbortSignal,
@@ -471,6 +511,7 @@ async function fetchGrokCliCatalog(
   for (const entry of payload.data) {
     if (typeof entry.id !== 'string' || entry.id.length === 0) continue
     const reasoning = grokCliReasoning(entry)
+    const windowOptions = grokCliContextWindows(entry)
     catalog.set(entry.id, {
       ...typeof entry.name === 'string' && entry.name.length > 0 ? { name: entry.name } : {},
       ...typeof entry.description === 'string' && entry.description.length > 0
@@ -479,6 +520,7 @@ async function fetchGrokCliCatalog(
       ...typeof entry.context_window === 'number' && entry.context_window > 0
         ? { contextWindow: entry.context_window }
         : {},
+      ...windowOptions.length === 0 ? {} : { contextWindowOptions: windowOptions },
       ...reasoning === undefined ? {} : { reasoning },
     })
   }
@@ -506,6 +548,7 @@ function grokPriorMeta(prior: DiscoveredModel | undefined): GrokCliModelMeta {
     ...(prior.name.length > 0 ? { name: prior.name } : {}),
     ...(prior.description === undefined ? {} : { description: prior.description }),
     ...(prior.contextWindow === undefined ? {} : { contextWindow: prior.contextWindow }),
+    ...(prior.contextWindowOptions === undefined ? {} : { contextWindowOptions: [...prior.contextWindowOptions] }),
     ...(prior.reasoning === undefined ? {} : { reasoning: prior.reasoning }),
   }
 }
@@ -526,7 +569,7 @@ function grokPriorMeta(prior: DiscoveredModel | undefined): GrokCliModelMeta {
  * @param signal - caller cancellation (pool-assembly timeout).
  * @returns discovered chat models in endpoint order.
  */
-async function fetchGrokModels(
+export async function fetchGrokModels(
   session: GrokSession,
   fetchFn: FetchFn = proxiedFetch,
   onWarn?: (message: string) => void,
@@ -582,9 +625,6 @@ async function fetchGrokModels(
  * A reported xAI 400 invalid-argument on tool-less calls motivated omitting
  * tool controls when no tools are supplied. Keep this endpoint-specific
  * compatibility measure separate from assumptions about other backends.
- * Tool-call pairing is repaired here, as on every Responses route: the input
- * schema rejects a `function_call` without its output and an output without
- * its call.
  */
 export function grokRequestBody(
   options: GenerateOptions,
@@ -593,7 +633,7 @@ export function grokRequestBody(
   return {
     model: options.model,
     ...resolved.instructions === undefined ? {} : { instructions: resolved.instructions },
-    input: reconcileResponsesToolCalls(resolved.input),
+    input: resolved.input,
     ...options.tools !== undefined && options.tools.length > 0
       ? { tools: toResponsesTools(options.tools), tool_choice: 'auto', parallel_tool_calls: true }
       : {},
@@ -615,7 +655,7 @@ export function grokRequestBody(
 }
 
 /** Constructor dependencies for {@link GrokAdapter}. */
-interface GrokAdapterOptions {
+export interface GrokAdapterOptions {
   models: readonly ModelEntry[]
   streamIdleTimeoutMs: number
   tokens: AccountTokenManager<GrokSession>
@@ -625,44 +665,64 @@ interface GrokAdapterOptions {
   discovery: boolean
   /** Warning sink for discovery failures that fall back to the static catalog. */
   onWarn?: (message: string) => void
-  /** Fetch implementation for discovery and streaming requests; defaults to the configured proxy route. */
+  /** Fetch implementation for discovery (defaults to global fetch). */
   fetchFn?: FetchFn
   /** Resolve the attachment service per request; absent means image requests fail loudly. */
   resolveAttachments?: () => AttachmentStore | undefined
-  /** Durable per-account catalogue store seeding capability metadata across restarts. */
-  catalogStore?: CatalogStoreFactory
-  /** How long a stored catalogue is trusted before an explicit refresh may replace it; defaults to 24 h. */
-  catalogMaxAgeMs?: number
-  /** Failure cooldown for a catalogue request that sent no retry-after; defaults to 60 s. */
-  cacheRetryDelayMs?: number
-  /** Called once after a refresh stored a catalogue different from the previous one. */
-  onCatalogChanged?: (provider: string) => void
+  /** Durable catalog store seeding capability metadata across restarts. */
+  catalogStore?: CatalogPersistence
+  onCatalogChanged?: () => void
+  accountCatalogStore?: (account: string) => CatalogPersistence
   /**
    * Per-model default reasoning effort override (the Settings page's picker).
    * Returns the user-configured default for one model, or undefined to follow
    * the provider's own default.
    */
   defaultEffortOf?: (model: string) => string | undefined
+  /**
+   * Per-model requested context window (the Settings page's picker). Returns
+   * the user-selected number of tokens, or undefined to follow the provider's
+   * advertised default.
+   */
+  contextWindowOf?: (model: string) => number | undefined
   /** How long this route may hold a turn open waiting for a rate-limit window; defaults to waiting on, six-hour ceiling. */
   rateLimit?: RateLimitWait
 }
 
+/** Advertised default window, largest selectable tier, and tiers for one resolved model. */
+function grokContextBounds(
+  discovered: DiscoveredModel | undefined,
+  configured: ModelEntry | undefined,
+): { default: number; max: number; options?: number[] } {
+  const fallback = discovered?.contextWindow ?? configured?.contextWindow ?? GROK_CONTEXT_WINDOW
+  const options = discovered?.contextWindowOptions ?? []
+  return {
+    default: fallback,
+    max: Math.max(fallback, ...options),
+    ...options.length === 0 ? {} : { options: [...options] },
+  }
+}
+
 /** Grok wire adapter: one instance serves the `grok` provider route. */
-export class GrokAdapter extends PoolBackedAdapter {
-  protected readonly catalogs: ProviderCatalog
+export class GrokAdapter extends LlmAdapter {
+  private readonly catalog: ModelCatalogCache
+  /** In-memory catalogs for non-default accounts (the persisted cache is the default's). */
+  private readonly accountCatalogs = new Map<string, ModelCatalogCache>()
+  private accountCatalogsInvalidated = false
+  private readonly invalidatedAccounts = new Set<string>()
+  /** Account whose snapshot currently lives in {@link catalog}; cleared on default change. */
+  private catalogOwner: string | undefined
 
   constructor(private readonly options: GrokAdapterOptions) {
-    super(options)
-    this.catalogs = new ProviderCatalog(options, 'grok', 'grok', {
-      staticRows: provider => this.staticModels(provider),
-      fetchCatalog: (account, signal) => this.fetchCatalog(account, signal),
-      row: (provider, model) => this.listed(provider, model),
-    })
+    super()
+    this.catalog = new ModelCatalogCache(options.catalogStore, undefined, options.onCatalogChanged)
   }
 
   /** Discovery fetcher: resolves the session through the refresh-aware path. */
   private async fetchCatalog(account?: string, signal?: AbortSignal): Promise<DiscoveredModel[]> {
-    const lastKnown = await this.catalogs.lastKnown(account)
+    const lastKnown = account === undefined || account === await this.options.tokens.defaultAccount()
+      ? this.catalog.lastKnown()
+      : this.accountCatalogs.get(account)?.lastKnown()
     return fetchGrokModels(
       await this.options.tokens.session(account),
       this.options.fetchFn,
@@ -672,19 +732,52 @@ export class GrokAdapter extends PoolBackedAdapter {
     )
   }
 
-  /**
-   * Drop this account's cached catalogue, memory and disk, after login/logout or
-   * an identity change, so no read can serve the previous login's plan.
-   */
+  /** Drop cached catalogs after login/logout so the next list does not reuse a stale plan. */
   clearAccountCatalog(account?: string): void {
-    this.catalogs.clearAccountCatalog(account)
+    if (account === undefined) { this.accountCatalogsInvalidated = true; this.invalidatedAccounts.clear() }
+    else this.invalidatedAccounts.add(account)
+    if (account === undefined) {
+      for (const cache of this.accountCatalogs.values()) cache.invalidate()
+      this.accountCatalogs.clear()
+    } else {
+      this.accountCatalogs.get(account)?.invalidate()
+      this.accountCatalogs.delete(account)
+    }
+    if (account === undefined || this.catalogOwner === account || this.catalogOwner === undefined) {
+      this.catalogOwner = undefined
+      this.catalog.invalidate()
+    }
   }
 
-  /** One discovered entry as a picker row; modality follows the model's own input support. */
-  private listed(provider: string, model: DiscoveredModel): LlmModelInfo {
-    return catalogRow(provider, model, grokModalities(model.id), {
+  /** Default and secondary accounts each seed their own persisted catalog. */
+  private async catalogFor(account?: string): Promise<ModelCatalogCache> {
+    const defaultKey = await this.options.tokens.defaultAccount()
+    const key = account ?? defaultKey
+    if (key === undefined || key === defaultKey) {
+      if (this.catalogOwner !== undefined && this.catalogOwner !== defaultKey) {
+        this.catalog.invalidate()
+      }
+      this.catalogOwner = defaultKey
+      return this.catalog
+    }
+    let cache = this.accountCatalogs.get(key)
+    if (cache === undefined) {
+      cache = new ModelCatalogCache(this.options.accountCatalogStore?.(key), undefined, this.options.onCatalogChanged)
+      const invalidated = this.invalidatedAccounts.delete(key)
+      if (this.accountCatalogsInvalidated || invalidated) cache.invalidate()
+      this.accountCatalogs.set(key, cache)
+    }
+    return cache
+  }
+
+  private listed(provider: string, discovered: readonly DiscoveredModel[]): LlmModelInfo[] {
+    return discovered.map(model => ({
+      provider,
+      id: model.id,
+      name: model.name,
       ...model.description === undefined ? {} : { description: model.description },
-    })
+      inputModalities: grokModalities(model.id),
+    }))
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -708,22 +801,100 @@ export class GrokAdapter extends PoolBackedAdapter {
     }))
   }
 
+  override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
+    const own = await this.listOwnModels(provider, undefined, undefined, true)
+    const pool = this.options.pool?.()
+    if (pool === undefined) return own
+    const extra = await pool.modelsForProvider(provider as ProviderId)
+    const seen = new Set(own.map(model => model.id))
+    // Account pools reuse the catalog row; only configured tiers are extra.
+    return [...own, ...extra.filter(model => !seen.has(model.id))]
+  }
+
+  /** The provider's own catalog: union of every account, or one account when named. */
+  async listOwnModels(provider: string, account?: string, signal?: AbortSignal, preferCached = false): Promise<readonly LlmModelInfo[]> {
+    if (account === undefined) {
+      const accounts = (await this.options.tokens.list()).map(entry => entry.key)
+      if (accounts.length === 0) return []
+      return unionAccountCatalogs(
+        accounts,
+        (key, accountSignal) => this.listOwnModels(provider, key, accountSignal, preferCached),
+        { timeoutMs: DISCOVERY_TIMEOUT_MS, ...signal === undefined ? {} : { signal } },
+      )
+    }
+    if (!await this.options.tokens.hasSession(account)) {
+      return []
+    }
+    if (!this.options.discovery) return this.staticModels(provider)
+    const catalog = await this.catalogFor(account)
+    try {
+      // The fetcher runs only on a cache miss, and resolves the session
+      // through the refresh-aware path so an expired access token renews here
+      // instead of failing discovery into the static fallback.
+      return this.listed(provider, await catalog.get(() => discoverOrRetryAuth(
+        force => this.options.tokens.session(account, force),
+        catalog,
+        () => this.fetchCatalog(account, signal),
+      ), preferCached))
+    } catch (error: unknown) {
+      if (isDiscoveryAborted(error, signal)) throw error
+      // A permanent refresh failure deletes the stored session: the provider
+      // is logged out, so hide it instead of showing a stale static catalog.
+      if (isMissingOrInvalidCredential(error)) return []
+      this.options.onWarn?.(
+        `grok model discovery failed; using the built-in catalog (${errorChain(error)})`,
+      )
+      return this.staticModels(provider)
+    }
+  }
+
   /**
-   * The known entry for one model, from the account caches only: capability
-   * metadata must stay stable across a long conversation — a session that
-   * selected a reasoning effort calls this on EVERY step, and forgetting the
-   * efforts would fail the call with UNSUPPORTED_REASONING_EFFORT before
-   * provider I/O.
+   * The discovered entry for one model. Resolved through the cache's
+   * stale-while-revalidate path: capability metadata must stay stable across
+   * a long conversation — a session that selected a reasoning effort calls
+   * this on EVERY step, and forgetting the efforts just because the TTL
+   * lapsed mid-turn would fail the call with UNSUPPORTED_REASONING_EFFORT
+   * before provider I/O.
    */
-  private async discovered(model: string): Promise<DiscoveredModel | undefined> {
+  private async discovered(model: string, account?: string): Promise<DiscoveredModel | undefined> {
     if (!this.options.discovery) return undefined
-    return await this.catalogs.findModel(model)
+    const accounts = account === undefined
+      ? (await this.options.tokens.list()).map(entry => entry.key)
+      : [account]
+    return discoverAcrossAccounts(accounts, async account => {
+      const catalog = await this.catalogFor(account)
+      const models = await catalog.resolve(() => this.fetchCatalog(account))
+      return models?.find(entry => entry.id === model)
+    })
+  }
+
+  /**
+   * The advertised default window, the largest selectable tier, and the tiers
+   * themselves for one model (optionally scoped to one account). The tiers
+   * come from the live CLI catalog; an absent list means the advertised
+   * default is the only choice, so a user override can only shrink the budget
+   * in that case.
+   */
+  async contextLimits(model: string, account?: string): Promise<{ default: number; max: number; options?: number[] }> {
+    return grokContextBounds(
+      await this.discovered(model, account),
+      this.options.models.find(entry => entry.id === model),
+    )
+  }
+
+  override async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+    const pool = this.options.pool?.()
+    if (pool !== undefined && await pool.owns(provider as ProviderId, model)) {
+      return pool.resolveModel(provider, model)
+    }
+    return this.resolveOwnModel(provider, model)
   }
 
   /** Capability resolution of the provider's own models (the pool resolves members here). */
-  async resolveOwnModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
-    const discovered = await this.discovered(model)
+  async resolveOwnModel(provider: string, model: string, account?: string): Promise<LlmResolvedModelInfo> {
+    const discovered = await this.discovered(model, account)
     const configured = this.options.models.find(entry => entry.id === model)
+    const bounds = grokContextBounds(discovered, configured)
     // Efforts come from the discovered CLI catalog; models it does not
     // cover expose none, so the harness rejects explicit efforts before
     // provider I/O instead of the API 400ing. A configured default effort
@@ -736,13 +907,27 @@ export class GrokAdapter extends PoolBackedAdapter {
       name: discovered?.name ?? configured?.name ?? model,
       ...discovered?.description === undefined ? {} : { description: discovered.description },
       inputModalities: configured?.inputModalities ?? grokModalities(model),
-      context: { contextWindow: discovered?.contextWindow ?? configured?.contextWindow ?? GROK_CONTEXT_WINDOW },
+      context: { contextWindow: Math.min(this.options.contextWindowOf?.(model) ?? bounds.default, bounds.max) },
       defaultMaxTokens: configured?.maxTokens ?? GROK_DEFAULT_MAX_TOKENS,
       ...reasoning === undefined ? {} : { reasoning },
     }
   }
 
-  protected async *streamOwn(options: GenerateOptions, account?: string): AsyncIterable<StreamChunk> {
+  async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    const pool = this.options.pool?.()
+    if (pool !== undefined && await pool.owns(options.provider as ProviderId, options.model)) {
+      yield* pool.stream(options)
+      return
+    }
+    yield* this.streamCore(options)
+  }
+
+  /** Pool seam: stream through one specific account instead of the default. */
+  streamAccount(options: GenerateOptions, account: string): AsyncIterable<StreamChunk> {
+    return this.streamCore(options, account)
+  }
+
+  private async *streamCore(options: GenerateOptions, account?: string): AsyncIterable<StreamChunk> {
     const watchdog = idleWatchdog(options.signal, this.options.streamIdleTimeoutMs)
     try {
       let session = await this.options.tokens.session(account)
@@ -772,7 +957,7 @@ export class GrokAdapter extends PoolBackedAdapter {
   private async request(options: GenerateOptions, session: GrokSession, signal: AbortSignal): Promise<Response> {
     const messages = await resolveImages(options.messages, this.options.resolveAttachments?.(), signal)
     const body = grokRequestBody(options, toResponsesInput(messages, options.system))
-    return (this.options.fetchFn ?? proxiedFetch)(GROK_API_URL, {
+    return proxiedFetch(GROK_API_URL, {
       method: 'POST',
       headers: {
         'authorization': `Bearer ${session.accessToken}`,

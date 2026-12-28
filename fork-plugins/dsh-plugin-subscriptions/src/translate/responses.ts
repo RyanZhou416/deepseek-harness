@@ -96,6 +96,19 @@ export function toResponsesInput(
       }
       continue
     }
+    // Current harness tool results are first-class role=tool messages.
+    // Responses represents their text as function_call_output items.
+    if (message.role === 'tool') {
+      const callId = message.toolCallId ?? message.tool_call_id
+        ?? (message.source?.kind === 'tool' ? String(message.source.callId) : undefined)
+      if (callId === undefined) throw new LlmError('tool result has no call id', 'INVALID_REQUEST')
+      input.push({
+        type: 'function_call_output',
+        call_id: callId,
+        output: message.content.map(block => block.type === 'text' ? block.text : '').join(''),
+      })
+      continue
+    }
     const role = message.role
     let content: Record<string, unknown>[] = []
     const flushMessage = (): void => {
@@ -214,16 +227,24 @@ export interface ResponsesStreamEvent {
   }
   response?: {
     status?: string
+    output?: NonNullable<ResponsesStreamEvent['item']>[]
     usage?: ResponsesUsage
-    error?: { code?: string; message?: string }
+    error?: { code?: string; message?: string; headers?: unknown }
     incomplete_details?: { reason?: string }
   }
   code?: string
   message?: string
+  /**
+   * Present on `error` events: the provider nests the real failure inside it
+   * (`{"type":"error","error":{"code","message","headers"}}`). The top-level
+   * `code`/`message` above stay for the flat shape Copilot and some gateways
+   * emit, so read both.
+   */
+  error?: { code?: string; message?: string; headers?: unknown }
 }
 
 /** Responses `usage` object shape. */
-interface ResponsesUsage {
+export interface ResponsesUsage {
   input_tokens: number
   output_tokens: number
   input_tokens_details?: { cached_tokens?: number }
@@ -236,7 +257,7 @@ interface ResponsesUsage {
  * @param usage - wire usage from `response.completed`.
  * @returns harness token usage.
  */
-function mapResponsesUsage(usage: ResponsesUsage): TokenUsage {
+export function mapResponsesUsage(usage: ResponsesUsage): TokenUsage {
   const cached = usage.input_tokens_details?.cached_tokens
   const reasoning = usage.output_tokens_details?.reasoning_tokens
   return {
@@ -248,25 +269,58 @@ function mapResponsesUsage(usage: ResponsesUsage): TokenUsage {
 }
 
 /**
+ * Read the provider's own backoff hint off a Responses error payload.
+ *
+ * Overload shedding arrives as
+ * `{"error":{"code":"server_is_overloaded","headers":{"retry-after":"317","retry-after-ms":"317000"}}}`.
+ * The retry plugin honours `providerRetryAfterMs` for every retryable code
+ * (see `httpLlmError`), so surfacing it here replaces a blind exponential
+ * backoff with the delay upstream actually asked for.
+ * @param headers - the error payload's `headers` member, when present.
+ * @returns the wait in ms, or undefined when the payload carried none.
+ */
+function retryAfterMsFromPayload(headers: unknown): number | undefined {
+  if (typeof headers !== 'object' || headers === null) return undefined
+  const record = headers as Record<string, unknown>
+  for (const [name, multiplier] of [['retry-after-ms', 1], ['retry-after', 1000]] as const) {
+    const raw = record[name]
+    if (typeof raw !== 'number' && typeof raw !== 'string') continue
+    const value = Number(raw)
+    if (!Number.isFinite(value) || value <= 0) continue
+    const delay = Math.max(1, Math.round(value * multiplier))
+    if (Number.isSafeInteger(delay) && delay <= 2_147_483_647) return delay
+  }
+  return undefined
+}
+
+/**
  * Classify a Responses failure payload into a thrown LlmError.
  * @param code - provider error code, when present.
  * @param message - provider error message, when present.
+ * @param headers - the payload's `headers` member, carrying `retry-after`.
  * @returns the mapped error (context overflow, quota, otherwise SERVER).
  */
-function responsesFailure(code: string | undefined, message: string | undefined): LlmError {
+export function responsesFailure(
+  code: string | undefined,
+  message: string | undefined,
+  headers?: unknown,
+): LlmError {
   const text = message ?? code ?? 'the provider reported a failed response'
   const detail = `${code ?? ''} ${message ?? ''}`
+  const retryAfterMs = retryAfterMsFromPayload(headers)
+  const extra = retryAfterMs === undefined ? {} : { providerRetryAfterMs: retryAfterMs }
   if (code === 'context_window_exceeded' || isContextWindowExceededError(detail)) {
-    return new LlmError(text, CONTEXT_WINDOW_EXCEEDED_CODE)
+    return new LlmError(text, CONTEXT_WINDOW_EXCEEDED_CODE, extra)
   }
   if ((code !== undefined && /insufficient|quota/i.test(code)) || isQuotaExceededError(detail)) {
-    return new LlmError(text, QUOTA_EXCEEDED_CODE)
+    return new LlmError(text, QUOTA_EXCEEDED_CODE, extra)
   }
-  return new LlmError(text, 'SERVER')
+  return new LlmError(text, 'SERVER', extra)
 }
 
 /** One open harness block under assembly. */
 interface OpenBlock {
+  key: string
   index: number
   kind: 'text' | 'reasoning' | 'tool-call'
   text: string
@@ -303,11 +357,15 @@ export class ResponsesStreamTranslator {
   private order: OpenBlock[] = []
   private nextIndex = 0
   private sawToolCall = false
+  // Declarations are not executable calls until a tool-call block was assembled.
+  private declaredCalls = new Set<string>()
+  private completedCallItems = new Set<string>()
   /** Set once `response.completed` produced the terminal finish chunk. */
   terminated = false
 
   private open(key: string, kind: OpenBlock['kind'], chunks: StreamChunk[], callId = '', name?: string): OpenBlock {
     const block: OpenBlock = {
+      key,
       index: this.nextIndex++,
       kind,
       text: '',
@@ -365,6 +423,13 @@ export class ResponsesStreamTranslator {
   push(event: ResponsesStreamEvent): StreamChunk[] {
     if (this.terminated) return []
     const chunks: StreamChunk[] = []
+    if ((event.type === 'response.output_item.added' || event.type === 'response.output_item.done')
+      && event.item?.type === 'function_call') {
+      this.declaredCalls.add(typeof event.item.call_id === 'string' ? event.item.call_id : '')
+    }
+    if (event.type === 'response.function_call_arguments.done') {
+      this.completedCallItems.add(typeof event.item_id === 'string' ? `${event.item_id}:call` : '')
+    }
     switch (event.type) {
       case 'response.output_item.added': {
         const item = event.item
@@ -431,7 +496,8 @@ export class ResponsesStreamTranslator {
           if (![...this.blocks.keys()].some(key => key.startsWith(`${item.id}:text:`))) {
             // No deltas arrived for this item; synthesize blocks from the done payload.
             for (const [partIndex, part] of (item.content ?? []).entries()) {
-              if (part?.type !== 'output_text' || typeof part.text !== 'string' || part.text.length === 0) continue
+              // An explicit empty string is valid silent output, just like an empty delta.
+              if (part?.type !== 'output_text' || typeof part.text !== 'string') continue
               const block = this.open(`${item.id}:text:${partIndex}`, 'text', chunks)
               block.text = part.text
               this.close(`${item.id}:text:${partIndex}`, chunks)
@@ -444,11 +510,31 @@ export class ResponsesStreamTranslator {
         return chunks
       }
       case 'response.completed': {
+        // Do not let an empty text block hide a call that was declared but never
+        // assembled. Compare call_id, not item.id: gateways may rewrite item IDs.
+        for (const item of event.response?.output ?? []) {
+          if (item.type === 'function_call') {
+            this.declaredCalls.add(typeof item.call_id === 'string' ? item.call_id : '')
+          }
+        }
+        const callBlocks = this.order.filter(block => block.kind === 'tool-call')
+        const representedCalls = new Set(callBlocks.map(block => block.callId))
+        const representedItems = new Set(callBlocks.map(block => block.key))
+        const missingCall = [...this.declaredCalls].some(id => id.length === 0 || !representedCalls.has(id))
+          || [...this.completedCallItems].some(key => key.length === 0 || !representedItems.has(key))
         this.terminated = true
         this.closeAll(chunks)
         const usage = event.response?.usage
         if (usage !== undefined) chunks.push({ type: 'usage', usage: mapResponsesUsage(usage) })
-        if (this.order.length === 0) {
+        if (missingCall) {
+          chunks.push({
+            type: 'finish',
+            reason: {
+              kind: 'error',
+              failure: { message: 'completed response contains an unassembled function call', code: 'MALFORMED_RESPONSE' },
+            },
+          })
+        } else if (this.order.length === 0) {
           chunks.push({
             type: 'finish',
             reason: {
@@ -462,7 +548,11 @@ export class ResponsesStreamTranslator {
         return chunks
       }
       case 'response.failed':
-        throw responsesFailure(event.response?.error?.code, event.response?.error?.message)
+        throw responsesFailure(
+          event.response?.error?.code,
+          event.response?.error?.message,
+          event.response?.error?.headers,
+        )
       case 'response.incomplete':
         throw responsesFailure(
           event.response?.incomplete_details?.reason,
@@ -470,7 +560,15 @@ export class ResponsesStreamTranslator {
             ?? `the provider reported an incomplete response (${event.response?.incomplete_details?.reason ?? 'unknown reason'})`,
         )
       case 'error':
-        throw responsesFailure(event.code, event.message)
+        // The wire shape is `{"type":"error","error":{"code","message","headers"}}`.
+        // Reading `event.code` / `event.message` here yielded undefined for both,
+        // so every streamed upstream failure collapsed to the generic "the
+        // provider reported a failed response" and lost its retry hint.
+        throw responsesFailure(
+          event.error?.code ?? event.code,
+          event.error?.message ?? event.message,
+          event.error?.headers,
+        )
       default:
         // response.created, response.in_progress, content_part events, etc.: no chunks.
         return chunks
@@ -504,8 +602,5 @@ export async function* streamResponses(
     yield* translator.push(event)
     if (translator.terminated) return
   }
-  // The body ended without its terminal event: the wire dropped mid-response, which the
-  // client retries as a dropped connection, so this takes the retryable transport code.
-  // A payload that cannot be parsed is a different failure and keeps MALFORMED_RESPONSE.
-  throw new LlmError('Responses SSE stream ended before response.completed', 'TRANSPORT')
+  throw new LlmError('Responses SSE stream ended before response.completed', 'STREAM_CLOSED')
 }

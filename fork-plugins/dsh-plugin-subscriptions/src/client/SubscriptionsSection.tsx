@@ -2,187 +2,59 @@
  * Subscriptions settings section: one card per subscription provider with an
  * OAuth login/logout flow driven by the node half's `/subscriptions-auth` RPC
  * channel. Login state lives server-side; the page polls `status` only while
- * a login attempt is busy, so an idle page never polls. The provider roster
- * and every account's usage come from the plugin application's shared cache
- * (`subscriptions-cache.ts`), which the composer badge reads too: this page
- * asks for a local snapshot on mount and only an explicit Refresh asks the
- * node half for a refreshed one.
+ * a login attempt is busy, so an idle page never polls. Usage snapshots also synchronize
+ * through a connection-local memory cache shared with the badge.
  *
  * Every color resolves through a `--dsw-alias-*` design token (the ui-theme
  * design-platform.css values flip under `body[data-ds-dark-theme]`), and
  * every user-visible string goes through the locale-bound `t` of the
  * 'settings.subscriptions' namespace. Buttons and inputs take the
- * ModelsSection vocabulary minus hover rules, which inline styles cannot
- * express.
+ * native settings vocabulary with shared, scoped control states.
  */
-import { useCallback, useEffect, useRef, useState } from 'react'
-import type { CSSProperties, Dispatch, SetStateAction } from 'react'
+import { creditBalanceText, GoogleModelUsage, quotaIsStale, quotaPercent, quotaText, UsageFreshness, useQuotaClock } from './quota-display.js'
+import { useQuotaDisplayMode } from './usage-badge-preferences.js'
+import { readUsageCache, subscribeUsage } from './usage-cache.js'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import type { CSSProperties } from 'react'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-api-remotes/client'
-import type { InjectFace } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type { GoogleOAuthView } from '../auth/rpc.js'
 import { en } from './locales.js'
-import { formatDateTime } from './format.js'
+import {
+  resetActionBlock,
+  resetActionTarget,
+  resetConfirmationPercents,
+  resetConfirmationWarningKey,
+  resetConsumeMessageKey,
+} from './reset-action.js'
+import type { ResetConfirmationDetails } from './reset-action.js'
 import { ProviderAccountManager } from './ProviderAccountManager.js'
-import { ResetCredits } from './ResetCredits.js'
+import { ProviderActionIcon } from './ProviderActionIcon.js'
+import { ProviderRefreshButton } from './ProviderRefreshButton.js'
+import { SettingHelp } from './SettingHelp.js'
+import { SubscriptionTabs } from './SubscriptionTabs.js'
+import { providerSettingsCss } from './provider-settings-styles.js'
+import { UsageBadgeDisplaySetting } from './UsageBadgeDisplaySetting.js'
+import { PoolCooldownSetting } from './PoolCooldownSetting.js'
 import type { SubscriptionsKey } from './locales.js'
+import type { ProviderUsage as ProviderUsageSnapshot, UsageWindow } from '../providers/common.js'
+import { usageWindowLabel } from './usage-format.js'
+export type { UsageWindow } from '../providers/common.js'
 
-import { callSubscriptionsAuth, SubscriptionsAuthError } from './subscriptions-rpc.js'
+import { callSubscriptionsAuth, messageOf, SubscriptionsAuthError } from './subscriptions-rpc.js'
 export { callSubscriptionsAuth } from './subscriptions-rpc.js'
-import { errorLine, withActionError, withPollError } from './provider-errors.js'
-import type { ProviderErrorState } from './provider-errors.js'
-import type {
-  CachedUsage, ObservableSnapshot, StatusRead, StatusRoster, SubscriptionsCacheState, UsageReadMode,
-} from './subscriptions-cache.js'
 
 /** Poll cadence while a provider login attempt is busy. */
 const POLL_INTERVAL_MS = 2000
 
+/**
+ * Model count above which the expanded default-effort list also offers a name
+ * filter; below it the list is short enough to scan.
+ */
+const MODEL_FILTER_THRESHOLD = 8
+
 /** Subscription provider ids, fixed by the node half's OAuth adapters. */
-export type SubscriptionProvider = 'codex' | 'claude' | 'grok' | 'copilot' | 'antigravity' | 'cursor'
-
-/**
- * Credential dimension of one account, mirrored from the node half's `CredentialStatus`.
- * `until` is the instant the owner's own record expires; `nextCheckAt` its next check.
- */
-export interface CredentialStatus {
-  state:
-    | 'ready'
-    | 'refreshing'
-    | 'reauth_required'
-    | 'missing'
-    | 'unknown-expiry'
-    | 'maintenance-unsupported'
-    | 'external-coordination-unproven'
-  code?: 'REAUTH_REQUIRED'
-  until?: number
-  nextCheckAt?: number
-}
-
-/**
- * Credential ownership of one Claude account, mirrored from the node half's
- * `CredentialOwnershipStatus`. It states provenance and write authority only, never which
- * OAuth client issued the credential.
- */
-export interface CredentialOwnershipStatus {
-  mode: 'legacy-writeback' | 'read-only-import' | 'independent-oauth'
-  /** Whether a store outside this plugin holds the credential. */
-  external: boolean
-  /** Present only for `legacy-writeback`: coordination with the external holder is unproven. */
-  coordinationUnproven?: true
-}
-
-/** Quota / temporary-availability dimension of one account. */
-export interface AvailabilityStatus {
-  state: 'available' | 'cooling' | 'transient' | 'refused'
-  code?:
-    | 'QUOTA_EXHAUSTED'
-    | 'RATE_LIMITED'
-    | 'ENFORCEMENT_REFUSAL'
-    | 'PROVIDER_UNAVAILABLE'
-    | 'REQUEST_TIMEOUT'
-    | 'MODEL_UNAVAILABLE'
-    | 'PROVIDER_ERROR'
-  until?: number
-}
-
-/** Protocol-compatibility dimension of one account's frozen wire profile. */
-export interface ProtocolStatus {
-  state: 'current' | 'upgrade_required' | 'unsupported_response'
-  code?: 'CLIENT_VERSION_UNSUPPORTED' | 'UNSUPPORTED_RESPONSE'
-  profileId?: string
-  since?: number
-}
-
-/** Account-profile freshness dimension. */
-export interface ProfileStatus {
-  state: 'fresh' | 'stale' | 'missing' | 'unavailable'
-  capturedAt?: number
-  /** Whether the retained profile carries every field the current protocol requires. */
-  complete?: boolean
-}
-
-/** Managed-policy dimension of one account. */
-export interface PolicyStatus {
-  state: 'ineligible' | 'loading' | 'current' | 'stale' | 'unavailable' | 'consent-required' | 'blocked'
-  code?: 'POLICY_UNSUPPORTED' | 'POLICY_INVALID_VALUE' | 'POLICY_CONSENT_REQUIRED'
-  scope?: 'tool' | 'model' | 'mcp' | 'execution' | 'network' | 'unknown'
-  fetchedAt?: number
-}
-
-/** Fixed reason codes the Claude policy-limits dimension may carry. */
-export type PolicyLimitsCode =
-  | 'CREDENTIAL_UNAVAILABLE'
-  | 'AUTH_REJECTED'
-  | 'REQUEST_FAILED'
-  | 'PARSE_FAILED'
-  | 'RESPONSE_OVER_LIMIT'
-
-/** Fixed blocker codes the Claude policy-limits dimension may carry. */
-export type PolicyLimitsBlocker =
-  | 'policy_limits_state_unavailable'
-  | 'policy_limits_unknown_keys'
-  | 'policy_limits_core_skills_unstored'
-  | 'policy_limits_lossy_taints'
-
-/**
- * The monitoring notice the node half read from the accepted document. Its text
- * is rendered as text, and its url is a destination the user opens deliberately.
- */
-export interface PolicyLimitsNotice {
-  text: string
-  /** The notice's https url, when the server stated a usable one. */
-  url?: string
-}
-
-/**
- * Whether one control obligation is in force for the account's limits document:
- * `active` means the document requires it, `not-enforced` means it does not, and
- * `unknown` means the document answered nothing — never a refusal.
- */
-export type ControlRequirement = 'active' | 'not-enforced' | 'unknown'
-
-/** One observed control, in the plugin's own vocabulary rather than the server's key. */
-export type UnsupportedActiveControl = 'trusted-devices' | 'web-search-mcp-isolation'
-
-/** The control obligations the account's limits document states. */
-export interface ControlRequirements {
-  /** `require_trusted_devices`. */
-  trustedDevices: ControlRequirement
-  /** `enforce_web_search_mcp_isolation`. */
-  webSearchMcpIsolation: ControlRequirement
-  /** The controls in force that this client provides no capability for; it refuses nothing. */
-  unsupportedActiveControls: readonly UnsupportedActiveControl[]
-}
-
-/**
- * Claude `policy_limits` dimension of one account, mirrored from the node
- * half's `PolicyLimitsStatus`. Independent of the managed {@link PolicyStatus}:
- * the two documents have separate caches and neither replaces the other. Only
- * fixed codes, counts, booleans and the normalized notice arrive; the document,
- * its defaults, its taints and its key names stay on the node half.
- */
-export interface PolicyLimitsStatus {
-  state: 'ineligible' | 'loading' | 'current' | 'stale' | 'unavailable' | 'blocked'
-  code?: PolicyLimitsCode
-  /** Blockers in force; while any is present every verdict is refused. */
-  blockers?: readonly PolicyLimitsBlocker[]
-  fetchedAt?: number
-  /** Registered keys the node half cannot enforce exactly. */
-  unknownCount?: number
-  /** Keys the retained document refuses; the key names themselves are not sent. */
-  deniedCount?: number
-  /** Compliance taints in force; the taint values themselves are not sent. */
-  taintCount?: number
-  /** Configured capabilities the node half does not provide. */
-  unsupportedScopeCount?: number
-  /** Control obligations the retained document states, when it states any; absent otherwise. */
-  controlRequirements?: ControlRequirements
-  /** Whether a monitoring notice is in force; a notice restricts no key. */
-  notice?: boolean
-  /** The notice's text and url, once the node half has read them; absent while only its presence is known. */
-  noticeContent?: PolicyLimitsNotice
-  /** What the verdicts are answered from: a confirmed document, a retained one, or nothing. */
-  fallback: 'live' | 'stale' | 'none'
-}
+export type SubscriptionProvider = 'codex' | 'claude' | 'grok' | 'copilot' | 'google-ai-ultra' | 'kimi' | 'glm' | 'qwen'
+export type UsageProvider = Exclude<SubscriptionProvider, 'copilot'>
 
 /** One logged-in account as answered by the `status` endpoint. */
 export interface AccountStatus {
@@ -191,134 +63,106 @@ export interface AccountStatus {
   expiresAt?: number
   plan?: string
   isDefault: boolean
-  /** Credential dimension; always reported. */
-  credential: CredentialStatus
-  /** Credential ownership; absent for routes without the concept (reported for Claude only). */
-  credentialOwnership?: CredentialOwnershipStatus
-  /** Quota / temporary availability; absent while nothing has parked this account. */
-  availability?: AvailabilityStatus
-  /** Protocol compatibility; absent for routes without a recorded protocol state. */
-  protocol?: ProtocolStatus
-  /** Account-profile freshness; absent for routes without profile maintenance. */
-  profile?: ProfileStatus
-  /** Managed policy; absent until eligibility for this account was evaluated. */
-  policy?: PolicyStatus
-  /** Claude policy limits; absent while no owner reports this account. */
-  policyLimits?: PolicyLimitsStatus
-}
-
-/** Fixed code describing one recorded provider-operation failure. */
-export type ProviderFailureCode =
-  | 'CANCELLED'
-  | 'CREDENTIALS_UNAVAILABLE'
-  | 'CREDENTIALS_REJECTED'
-  | 'PROVIDER_REJECTED'
-  | 'NETWORK'
-  | 'TIMEOUT'
-  | 'INVALID_RESPONSE'
-  | 'UNKNOWN'
-
-/** One recorded provider-operation failure, in allowlisted fields only. */
-export interface ProviderOperationFailure {
-  code: ProviderFailureCode
-  operation: 'login' | 'import' | 'logout' | 'status'
-  at: number
-  status?: number
-  providerCode?: string
-  retryAt?: number
+  /** Qwen only: whether this account has a live console session for quota. */
+  quotaLinked?: boolean
 }
 
 /** One provider's login state as answered by the `status` endpoint. */
-export interface ProviderStatus {
+export interface ProviderStatus extends GoogleOAuthView {
+  /** Picker selection; absent follows discovery, [] hides all model quotas. */
+  visibleModels?: string[]
+  displayName?: string
   busy: boolean
   accounts: AccountStatus[]
-  /** The last failed operation; the card localizes it from its fixed code. */
-  lastError?: ProviderOperationFailure
-  /** Present when the node half refused to register this route in this Host. */
-  unavailable?: 'CLAUDE_HOST_INCOMPATIBLE'
+  detail?: string
+  /** Qwen only: whether a console session for quota reads is linked. */
+  quotaLinked?: boolean
+  /** The CLI version the route presents (Codex, Claude), and where it came from. */
+  clientVersion?: { version: string; source: ClientVersionSource }
 }
 
-/** One rate-limit window as answered by the `usage` endpoint. */
-export interface UsageWindow {
-  kind: 'session' | 'weekly' | 'other'
-  scope?: string
-  usedPercent: number
-  resetsAt?: number
+export type ClientVersionSource = 'npm' | 'local' | 'fallback' | 'config'
+
+const CLIENT_VERSION_SOURCES: Record<ClientVersionSource, SubscriptionsKey> = {
+  npm: 'clientVersionNpm',
+  local: 'clientVersionLocal',
+  fallback: 'clientVersionFallback',
+  config: 'clientVersionConfig',
 }
 
-/** One unified rate-limit window as reported by the `usage` endpoint. */
-interface RateLimitWindow {
-  window: string
-  utilization?: number
-  resetsAt?: number
-  surpassedThreshold?: number
+/** `status` endpoint value: the node half owns this shape. */
+interface StatusResponse {
+  providers: Record<SubscriptionProvider, ProviderStatus>
+  /** Effective pool-cooldown switch; absent on a headless/older node half. */
+  poolCooldown?: boolean
 }
 
-/** The account's captured `anthropic-ratelimit-unified-*` report. */
-export interface RateLimitReport {
-  status: 'allowed' | 'allowed_warning' | 'rejected' | 'other'
-  resetsAt?: number
-  claim?: string
-  fallbackAvailable?: boolean
-  overageStatus?: 'allowed' | 'allowed_warning' | 'rejected' | 'other'
-  overageResetsAt?: number
-  overageDisabledReason?: string
-  overageInUse?: boolean
-  overageScope?: string
-  windows: RateLimitWindow[]
-  observedAt: number
-}
-
-/** The account pool's view of one account, present only while the pool is enabled. */
-export interface PoolReport {
-  coolingReason?: 'auth' | 'quota'
-  coolingUntil?: number
-  peerAvailable: boolean
-}
-
-/**
- * Cache state the node half reports beside a usage snapshot.
- *
- * `missing` is not zero percent and not "unsupported": nothing has been read
- * for this account yet. `stale` and `error` carry the last known windows, and
- * `retryAt` is the instant the node half's cooldown lets a forced read run.
- */
-export interface UsageCacheMetadata {
-  state: 'fresh' | 'stale' | 'missing' | 'error' | 'refreshing'
-  /** Instant the reported values were observed, on the node half's clock. */
-  observedAt?: number
-  /** Earliest instant a forced read is accepted again. */
-  retryAt?: number
-  /** Coded reason of an `error` state (never raw provider text). */
-  error?: string
-  /** HTTP status the failed read observed, when it was an endpoint response. */
-  status?: number
-  /** Provider OAuth error code the failed read observed, when it was a fixed code. */
-  code?: string
+/** Purchased Codex credit balance. Not a usage-limit reset card. */
+export interface CreditBalance {
+  hasCredits: boolean
+  unlimited: boolean
+  balance?: string
+  overageLimitReached?: boolean
+  /** 'currency' renders a money balance (Kimi Extra Usage); absent means credits. */
+  unit?: 'credit' | 'currency'
+  currency?: string
 }
 
 /** `usage` endpoint value: the node half owns this shape. */
 export interface ProviderUsage {
+  /** Browser receipt time, NOT proof of an upstream quota refresh. Memory-only. */
+  receivedAt?: number
+  /** Display-only telemetry; does not affect routing or cooldown decisions. */
+  fetchedAt?: number
+  staleAt?: number
+  stale?: boolean
+  refreshFailed?: boolean
+  retryAt?: number
+
   supported: boolean
   windows?: UsageWindow[]
+  googleModelUsages?: ProviderUsageSnapshot['googleModelUsages']
   plan?: string
-  /** Present only when the usage payload disclosed a reset-credit count. */
-  resetCredits?: { availableCount: number }
-  /** The account's last answered request's unified rate-limit report, when captured. */
-  rateLimit?: RateLimitReport
-  /** The account pool's view of this account, when the pool is enabled. */
-  pool?: PoolReport
-  /** Freshness of this snapshot, when the node half reports one. */
-  cache?: UsageCacheMetadata
+  /** Remaining purchased Codex credits from `wham/usage`, when disclosed. */
+  credits?: CreditBalance
+  resetCredits?: { id?: string; grantedAt?: number; expiresAt?: number }[]
+  resetCreditsError?: string
+}
+
+/** One model's default-effort picker state as answered by `modelDefaults`. */
+export interface ModelDefaultView {
+  id: string
+  name: string
+  /** Advertised effort levels, in catalog order (empty when the model has no reasoning). */
+  efforts: { id: string; name: string }[]
+  /** The user-configured default effort, when set. */
+  configured?: string
+}
+
+/** `modelDefaults` endpoint value: one provider's picker state. */
+export interface ModelDefaultsCatalog {
+  provider: SubscriptionProvider
+  models: ModelDefaultView[]
 }
 
 /** `proxyGet` endpoint value: the node half owns this shape (no secrets). */
 export interface ProxyConfigView {
+  mode: 'off' | 'manual' | 'auto'
   enabled: boolean
   url: string
   username?: string
   passwordSet: boolean
   bypass: string[]
+  /** The proxy actually in force after resolving `mode` (`auto` asks the OS). */
+  effectiveUrl?: string
+  /** The system proxy as last detected, present in `auto` mode. */
+  system?: {
+    found: boolean
+    url?: string
+    bypass: string[]
+    source: 'macos-scutil' | 'windows-registry' | 'env' | 'none'
+    error?: string
+  }
   error?: string
 }
 
@@ -344,33 +188,22 @@ export interface SubscriptionsSectionInjected {
   rpc: ConnectionHandle['rpc']
   /** Section copy: translate a 'settings.subscriptions' key with `{name}` template params. */
   t: (key: SubscriptionsKey, params?: Record<string, unknown>) => string
-  /**
-   * Read the shared cache's roster.
-   * @param options - `fresh` starts an independent read instead of folding into one already running.
-   * @returns the roster, or the message the caller renders.
-   */
-  readStatus: (options?: { fresh?: boolean }) => Promise<StatusRead>
-  /**
-   * Read one account's usage from the shared cache.
-   * @param provider - the account's provider.
-   * @param account - the account key.
-   * @param mode - local snapshot (default), if-needed refresh, or forced refresh.
-   * @returns nothing once the read has started.
-   */
-  readUsage: (provider: SubscriptionProvider, account: string, mode?: UsageReadMode) => Promise<void>
-  /** Registrant hooks compartment: the shared cache source, bound to `useUsage`. */
-  hooks: { usage: ObservableSnapshot<SubscriptionsCacheState> }
+  /** Selects the dashboard page; absent on hosts without the optional layout service. */
+  openUsageDashboard?: (() => void) | undefined
 }
 
 /**
- * Props delivered by the slot outlet: the inject face with its hooks
- * compartment bound (`useUsage` is the framework's own seat and is always
- * present), and the optional members standalone renders may omit.
+ * Props delivered by the slot outlet: the inject face spread flat (the
+ * renderer erases the share boundary at the render call).
  */
-export type SubscriptionsSectionProps =
-  & Partial<Pick<SubscriptionsSectionInjected, 'rpc' | 't'>>
-  & Required<Pick<SubscriptionsSectionInjected, 'readStatus' | 'readUsage'>>
-  & Pick<InjectFace<SubscriptionsSectionInjected>, 'useUsage'>
+export type SubscriptionsSectionProps = Partial<SubscriptionsSectionInjected> & {
+  /** Omit the pointer to the sidebar Usage page when already hosted inside it. */
+  hideUsageHint?: boolean
+  /** Expand section max-width comfortably when rendered inside the full-width sidebar page. */
+  embedded?: boolean
+  /** Close the Settings panel; the shell supplies it, embedded renders do not get one. */
+  close?: () => void
+}
 
 /** Card display metadata, in page order (names are brand names, not translated). */
 const PROVIDERS: readonly { id: SubscriptionProvider; name: string }[] = [
@@ -378,28 +211,37 @@ const PROVIDERS: readonly { id: SubscriptionProvider; name: string }[] = [
   { id: 'claude', name: 'Claude' },
   { id: 'grok', name: 'Grok (X Premium)' },
   { id: 'copilot', name: 'GitHub Copilot' },
-  { id: 'antigravity', name: 'Google Antigravity' },
-  { id: 'cursor', name: 'Cursor' },
+  { id: 'google-ai-ultra', name: 'Google AI Ultra' },
+  { id: 'kimi', name: 'Kimi Code' },
+  { id: 'glm', name: 'GLM Coding Plan' },
+  { id: 'qwen', name: 'Qwen 千问AI平台' },
 ]
 
-/** Human text of an action failure, SubscriptionsAuthError or not. */
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+/**
+ * Providers that finish through a loopback callback can accept a pasted
+ * callback URL/code; device-code and server-mediated flows have nothing to
+ * paste, so they never render the manual fallback.
+ */
+const MANUAL_CALLBACK_PROVIDERS: ReadonlySet<SubscriptionProvider> = new Set([
+  'codex', 'claude', 'grok', 'google-ai-ultra',
+])
+
+/** Sort connected providers first, then by their display names. */
+export function sortedSubscriptionProviders(statuses: Partial<Record<SubscriptionProvider, ProviderStatus>>) {
+  const rank = (status: ProviderStatus | undefined): number => hasAccount(status) ? 0 : 1
+  return [...PROVIDERS].sort((a, b) => {
+    const order = rank(statuses[a.id]) - rank(statuses[b.id])
+    return order || (statuses[a.id]?.displayName || a.name).localeCompare(statuses[b.id]?.displayName || b.name)
+      || a.id.localeCompare(b.id)
+  })
 }
 
-/**
- * Copy a per-provider map without one provider's entry.
- * @param map - the per-provider map, possibly absent for `key`.
- * @param key - the provider whose entry is dropped.
- * @returns the same map when it had no entry, otherwise a copy without it.
- */
-function dropKey<T>(
-  map: Partial<Record<SubscriptionProvider, T>>,
-  key: SubscriptionProvider,
-): Partial<Record<SubscriptionProvider, T>> {
-  if (map[key] === undefined) return map
+/** Copy a keyed map without the entries whose key is not in `live`. */
+function dropStale<T>(map: Record<string, T>, live: ReadonlySet<string>): Record<string, T> {
+  const stale = Object.keys(map).filter(key => !live.has(key))
+  if (stale.length === 0) return map
   const next = { ...map }
-  delete next[key]
+  for (const key of stale) delete next[key]
   return next
 }
 
@@ -425,40 +267,28 @@ const styles: Record<string, CSSProperties> = {
   },
   intro: { margin: 0, color: 'var(--dsw-alias-label-tertiary)', fontSize: 14, lineHeight: '22px' },
   card: {
-    border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 12,
+    border: '0.5px solid var(--dsw-alias-settings-card-stroke, var(--dsw-alias-border-l4))',
+    borderRadius: 'var(--dsw-radius-xl, 20px)', background: 'var(--dsw-alias-settings-card-fill, var(--dsw-alias-bg-layer-2))',
     padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 6,
   },
   proxyCard: {
     padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 6,
   },
-  separator: { borderTop: '1px solid var(--dsw-alias-border-l2)' },
+  separator: { borderTop: '0.5px solid var(--dsw-alias-border-l2)' },
   cardHeader: { display: 'flex', alignItems: 'center', gap: 8 },
   dot: { width: 8, height: 8, borderRadius: '50%', flexShrink: 0 },
   name: { fontWeight: 500, fontSize: 14, lineHeight: '22px', color: 'var(--dsw-alias-label-primary)' },
   statusLine: { margin: 0, fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-tertiary)' },
+  clientVersion: { fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-tertiary)', fontVariantNumeric: 'tabular-nums' },
   errorLine: { margin: 0, fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-state-error-primary)' },
   actions: { display: 'flex', gap: 8, marginTop: 4, alignItems: 'center', flexWrap: 'wrap' },
-  button: {
-    boxSizing: 'border-box', display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-    height: 28, padding: '0 10px', borderRadius: 14,
-    border: '1px solid var(--dsw-alias-border-l2)', background: 'transparent',
-    color: 'var(--dsw-alias-label-primary)', font: 'inherit', fontSize: 12, lineHeight: '18px',
-    cursor: 'pointer',
-  },
   usage: {
     display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4,
-    borderTop: '1px solid var(--dsw-alias-border-l2)', paddingTop: 8,
+    borderTop: '0.5px solid var(--dsw-alias-border-l2)', paddingTop: 8,
   },
   usageHeader: { display: 'flex', alignItems: 'center', gap: 8 },
   usageTitle: { fontSize: 12, lineHeight: '18px', fontWeight: 500, color: 'var(--dsw-alias-label-secondary)' },
   usagePlan: { fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-tertiary)' },
-  usageRefresh: {
-    boxSizing: 'border-box', display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-    height: 22, padding: '0 8px', borderRadius: 11, marginLeft: 'auto',
-    border: '1px solid var(--dsw-alias-border-l2)', background: 'transparent',
-    color: 'var(--dsw-alias-label-secondary)', font: 'inherit', fontSize: 12, lineHeight: '18px',
-    cursor: 'pointer',
-  },
   usageRow: { display: 'flex', flexDirection: 'column', gap: 3 },
   usageMeta: {
     display: 'flex', justifyContent: 'space-between', gap: 8,
@@ -466,58 +296,36 @@ const styles: Record<string, CSSProperties> = {
   },
   accountRow: {
     display: 'flex', flexDirection: 'column', gap: 6,
-    border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 8,
+    border: '0.5px solid var(--dsw-alias-border-l2)', borderRadius: 'var(--dsw-radius-lg, 16px)',
     padding: '8px 10px', marginTop: 4,
   },
   accountHeader: { display: 'flex', alignItems: 'center', gap: 8 },
-  // A state line keeps the card's own typography; only its ink differs, so a
-  // cooling window reads as information while a re-login reads as a warning.
-  accountStateWarning: { margin: 0, fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-state-warn-label)' },
-  accountStateInfo: { margin: 0, fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-tertiary)' },
-  // A notice's destination inherits its line's ink, so it stays readable in both
-  // themes without a color of its own; only the underline marks it as a link.
-  accountStateLink: { color: 'inherit', textDecoration: 'underline' },
   accountName: { fontSize: 13, lineHeight: '20px', color: 'var(--dsw-alias-label-primary)', userSelect: 'all' },
   starButton: {
-    border: 'none', background: 'transparent', padding: 0,
+    border: 'none', padding: 0, width: 28,
     font: 'inherit', fontSize: 14, lineHeight: '20px', cursor: 'pointer',
     color: 'var(--dsw-alias-state-warn-label)',
   },
   usageTrack: {
     height: 6, borderRadius: 3, overflow: 'hidden',
-    background: 'var(--dsw-alias-bg-layer-1)', border: '1px solid var(--dsw-alias-border-l2)',
+    background: 'var(--dsw-alias-bg-layer-1)', border: '0.5px solid var(--dsw-alias-border-l2)',
   },
   usageFill: { height: '100%', borderRadius: 3 },
   deviceCode: {
     marginTop: 4, display: 'flex', flexDirection: 'column', gap: 6,
-    border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 8,
+    border: '0.5px solid var(--dsw-alias-border-l2)', borderRadius: 'var(--dsw-radius-lg, 16px)',
     padding: '10px 12px', background: 'var(--dsw-alias-bg-layer-1)',
   },
   deviceCodeText: {
     fontFamily: 'monospace', fontSize: 18, lineHeight: '24px', letterSpacing: 2,
     color: 'var(--dsw-alias-label-primary)', userSelect: 'all',
   },
-  manualSteps: { margin: 0, padding: 0, listStylePosition: 'inside' },
-  authorizeUrl: {
-    fontFamily: 'monospace', fontSize: 12, lineHeight: '18px', wordBreak: 'break-all',
-    color: 'var(--dsw-alias-label-primary)', userSelect: 'all',
-  },
-  manual: { marginTop: 4, fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' },
-  manualRow: { display: 'flex', gap: 6, alignItems: 'center', marginTop: 6 },
-  manualInput: {
-    height: 32, flex: 1, minWidth: 0, boxSizing: 'border-box',
-    border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 8,
-    padding: '0 10px', font: 'inherit', fontSize: 14, lineHeight: '22px',
-    background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)',
-  },
   proxyField: { display: 'flex', flexDirection: 'column', gap: 4 },
-  proxyLabel: { fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' },
-  proxyInput: {
-    height: 32, width: '100%', boxSizing: 'border-box',
-    border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 8,
-    padding: '0 10px', font: 'inherit', fontSize: 14, lineHeight: '22px',
-    background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)',
-  },
+  proxyLabel: { fontSize: 13, fontWeight: 500, lineHeight: '20px', color: 'var(--dsw-alias-label-primary)' },
+  proxyInput: { width: '100%' },
+  manual: { fontSize: 13, lineHeight: '20px' },
+  manualRow: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginTop: 8 },
+  manualInput: { flex: '1 1 200px', minWidth: 0 },
   proxyHint: {
     margin: 0, fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-tertiary)',
   },
@@ -530,16 +338,30 @@ const styles: Record<string, CSSProperties> = {
   modalOverlay: {
     position: 'fixed', inset: 0, zIndex: 1000,
     display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16,
-    background: 'rgba(0, 0, 0, 0.45)',
+    background: 'var(--dsw-alias-bg-mask-1, #0006)', backdropFilter: 'var(--dsw-mask-blur, none)',
   },
   modal: {
     width: 460, maxWidth: '100%', maxHeight: '90vh', overflowY: 'auto',
     boxSizing: 'border-box', display: 'flex', flexDirection: 'column', gap: 12,
-    padding: '16px 18px', borderRadius: 12,
-    background: 'var(--dsw-alias-bg-layer-1)', border: '1px solid var(--dsw-alias-border-l2)',
+    padding: '16px 18px', borderRadius: 'var(--dsw-radius-panel, 28px)',
+    background: 'var(--dsw-alias-bg-layer-2)', border: 0, boxShadow: 'var(--dsw-elevation-prominent)',
   },
   modalHeader: { display: 'flex', alignItems: 'center', gap: 8 },
-  modalTitle: { fontWeight: 600, fontSize: 15, lineHeight: '22px', color: 'var(--dsw-alias-label-primary)' },
+  modalTitle: { fontWeight: 500, fontSize: 16, lineHeight: '24px', color: 'var(--dsw-alias-label-primary)' },
+  warnBanner: {
+    display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4,
+    padding: '10px 12px', borderRadius: 'var(--dsw-radius-lg, 12px)',
+    border: '0.5px solid var(--dsw-alias-state-warn-label, #d97706)',
+    background: 'color-mix(in srgb, var(--dsw-alias-state-warn-label, #d97706) 8%, transparent)',
+  },
+  warnBannerTitle: {
+    fontSize: 12, lineHeight: '18px', fontWeight: 600,
+    color: 'var(--dsw-alias-state-warn-label, #b45309)',
+  },
+  warnBannerBody: {
+    margin: 0, fontSize: 12, lineHeight: '18px',
+    color: 'var(--dsw-alias-label-secondary)',
+  },
 }
 
 /** Status dot color for one provider state. */
@@ -560,6 +382,104 @@ function hasAccount(status: ProviderStatus | undefined): boolean {
   return (status?.accounts.length ?? 0) > 0
 }
 
+export function GoogleOAuthSettings({ status, rpc, t, refresh }: {
+  status: ProviderStatus | undefined
+  rpc: NonNullable<SubscriptionsSectionInjected['rpc']>
+  t: SubscriptionsSectionInjected['t']
+  refresh: () => Promise<void>
+}) {
+  const [open, setOpen] = useState(false)
+  const [clientId, setClientId] = useState('')
+  const [clientSecret, setClientSecret] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const dialog = useRef<HTMLDialogElement>(null)
+  const title = useId()
+  useEffect(() => {
+    if (open) dialog.current?.showModal()
+    else dialog.current?.close()
+  }, [open])
+  const close = () => { setClientSecret(''); setOpen(false) }
+  const save = async (clear = false): Promise<void> => {
+    setBusy(true)
+    setError('')
+    try {
+      await callSubscriptionsAuth(rpc, 'setGoogleOAuth', {
+        provider: 'google-ai-ultra',
+        ...(clear ? { clear: true } : { clientId, ...(clientSecret.trim() ? { clientSecret } : {}) }),
+      })
+      close()
+      await refresh()
+    } catch (error) {
+      setError(messageOf(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+  const sourceLabels = {
+    settings: 'googleOAuthSourceSettings', config: 'googleOAuthSourceConfig',
+    env: 'googleOAuthSourceEnv', default: 'googleOAuthSourceDefault',
+  } as const
+  const source = status?.oauthSource
+  const canKeepSecret = status?.oauthClientSecretSet && clientId.trim() === status.oauthClientId
+  return <>
+    <div role="note" style={styles.warnBanner}>
+      <strong style={styles.warnBannerTitle}>{t('googleOAuthTitle')}</strong>
+      <p style={styles.warnBannerBody}>{t('googleOAuthNotice')}</p>
+      <div style={styles.actions}>
+        <a href="https://ai.dev/ultra" target="_blank" rel="noreferrer">{t('googlePlans')}</a>
+        <a href="https://ai.google.dev/gemini-api/terms#unpaid-services" target="_blank" rel="noreferrer">{t('googleTerms')}</a>
+      </div>
+      <div style={styles.actions}>
+        {status?.oauthConfigured && source && <span style={styles.statusLine}>
+          {t('googleOAuthConfigured', { source: t(sourceLabels[source]) })}
+        </span>}
+        <button type="button" aria-haspopup="dialog" disabled={status?.busy === true} onClick={() => {
+          setClientId(status?.oauthClientId ?? ''); setClientSecret(''); setError(''); setOpen(true)
+        }}>{t('googleOAuthEdit')}</button>
+      </div>
+      {status?.oauthError && <p role="alert" style={styles.errorLine}>{status.oauthError}</p>}
+    </div>
+    <dialog ref={dialog} className="subscriptions-reset-dialog" aria-labelledby={title}
+      onCancel={event => { event.preventDefault(); if (!busy) close() }} onClose={close}
+      style={{ ...styles.modal, display: open ? 'flex' : 'none', margin: 'auto', color: 'var(--dsw-alias-label-primary)' }}>
+      {open && <form style={{ display: 'grid', gap: 12, width: '100%' }} onSubmit={event => { event.preventDefault(); void save() }}>
+        <h3 id={title} style={styles.modalTitle}>{t('googleOAuthTitle')}</h3>
+        <p style={styles.statusLine}>{t('googleOAuthOverrideHelp')}</p>
+        <label style={{ ...styles.statusLine, display: 'grid', gap: 4 }}>{t('googleOAuthClientId')}
+          <input type="text" value={clientId} onChange={event => setClientId(event.target.value)}
+            style={styles.manualInput} autoComplete="off" spellCheck={false} disabled={busy} />
+        </label>
+        <label style={{ ...styles.statusLine, display: 'grid', gap: 4 }}>{t('googleOAuthClientSecret')}
+          <input type="password" value={clientSecret} onChange={event => setClientSecret(event.target.value)}
+            style={styles.manualInput} autoComplete="new-password" disabled={busy}
+            placeholder={canKeepSecret ? t('googleOAuthKeepSecret') : undefined} />
+        </label>
+        {error && <p role="alert" style={styles.errorLine}>{error}</p>}
+        <div className="dsh-subscription-dialog-actions" style={styles.actions}>
+          {(status?.oauthClientId || status?.oauthClientSecretSet) && <button type="button" disabled={busy}
+            onClick={() => { void save(true) }}>{t('googleOAuthClear')}</button>}
+          <button type="button" disabled={busy} onClick={close}>{t('cancel')}</button>
+          <button className="dsh-subscription-primary" type="submit" disabled={busy}>{t('googleOAuthSave')}</button>
+        </div>
+      </form>}
+    </dialog>
+  </>
+}
+
+/** The CLI version a route presents, beside the provider name; nothing for routes without one. */
+export function ClientVersionTag({ clientVersion, t }: {
+  clientVersion: ProviderStatus['clientVersion']
+  t: SubscriptionsSectionInjected['t']
+}) {
+  if (clientVersion === undefined) return null
+  return (
+    <span style={styles.clientVersion} title={t('clientVersionHint')}>
+      {t('clientVersion', { version: clientVersion.version, source: t(CLIENT_VERSION_SOURCES[clientVersion.source]) })}
+    </span>
+  )
+}
+
 /**
  * One-line status text for one provider state.
  * @param t - section translate.
@@ -573,458 +493,32 @@ function statusText(t: SubscriptionsSectionInjected['t'], status: ProviderStatus
   return t('notLoggedIn')
 }
 
-/**
- * Localized labels for the profile states that state something to the user.
- * A `fresh` profile says nothing, so it has no entry.
- */
-const PROFILE_STATE_COPY: Partial<Record<ProfileStatus['state'], SubscriptionsKey>> = {
-  stale: 'accountStateProfileStale',
-  missing: 'accountStateProfileMissing',
-  unavailable: 'accountStateProfileUnavailable',
-}
-
-/** Localized labels for the policy states that state something to the user (`current` is silent). */
-const POLICY_STATE_COPY: Partial<Record<PolicyStatus['state'], SubscriptionsKey>> = {
-  ineligible: 'accountStatePolicyIneligible',
-  loading: 'accountStatePolicyLoading',
-  stale: 'accountStatePolicyStale',
-  unavailable: 'accountStatePolicyUnavailable',
-  'consent-required': 'accountStatePolicyConsent',
-  blocked: 'accountStatePolicyBlocked',
-}
-
-/**
- * Localized labels for the Claude policy-limits states that state something to
- * the user (`current` is silent). Each describes the limits document alone, so
- * none of them reads as a sign-in or quota fact.
- */
-const POLICY_LIMITS_STATE_COPY: Partial<Record<PolicyLimitsStatus['state'], SubscriptionsKey>> = {
-  ineligible: 'accountStatePolicyLimitsIneligible',
-  loading: 'accountStatePolicyLimitsLoading',
-  stale: 'accountStatePolicyLimitsStale',
-  unavailable: 'accountStatePolicyLimitsUnavailable',
-  blocked: 'accountStatePolicyLimitsBlocked',
-}
-
-/**
- * Localized cause of the fixed policy-limits codes, appended to the state's
- * line. Each names this plugin's own read, so a credential it could not use
- * never reads as an expired sign-in and a response over its own size bound never
- * reads as a restriction the provider stated.
- */
-const POLICY_LIMITS_CODE_COPY: Partial<Record<PolicyLimitsCode, SubscriptionsKey>> = {
-  CREDENTIAL_UNAVAILABLE: 'accountStatePolicyLimitsCredential',
-  AUTH_REJECTED: 'accountStatePolicyLimitsAuthRejected',
-  REQUEST_FAILED: 'accountStatePolicyLimitsRequestFailed',
-  PARSE_FAILED: 'accountStatePolicyLimitsParseFailed',
-  RESPONSE_OVER_LIMIT: 'accountStatePolicyLimitsResponseLimit',
-}
-
-/** Localized labels for the recorded provider-operation failure codes. */
-const PROVIDER_FAILURE_COPY: Record<ProviderFailureCode, SubscriptionsKey> = {
-  CANCELLED: 'providerFailureCancelled',
-  CREDENTIALS_UNAVAILABLE: 'providerFailureCredentialsUnavailable',
-  CREDENTIALS_REJECTED: 'providerFailureCredentialsRejected',
-  PROVIDER_REJECTED: 'providerFailureProviderRejected',
-  NETWORK: 'providerFailureNetwork',
-  TIMEOUT: 'providerFailureTimeout',
-  INVALID_RESPONSE: 'providerFailureInvalidResponse',
-  UNKNOWN: 'providerFailureUnknown',
-}
-
-/**
- * One line an account's reported dimensions contribute to its card.
- *
- * `warn` marks a state that stops the account serving as it is (a re-login, a
- * refusal, an unsupported protocol); `info` marks a fact about cached state
- * (a cooling window, a stale profile), which must not read as a failure.
- */
-export interface AccountStateLine {
-  text: string
-  tone: 'warn' | 'info'
-  /**
-   * Destination a line states. The card links it only when it is an `https`
-   * one, and opening it is the user's own click.
-   */
-  url?: string
-}
-
-/**
- * Localized lines for one account's reported dimensions, in a fixed order:
- * credential, availability, protocol, profile, policy, policy limits, observed
- * control requirement, notice.
- *
- * Every dimension is rendered from its own state, so a re-login requirement is
- * never shown as a quota cooldown and a stale profile is never shown as an
- * invalid credential. A dimension the node half did not report contributes
- * nothing rather than a healthy-looking line.
- * @param account - the account as answered by the `status` endpoint.
- * @param t - section translate.
- * @returns the lines to render beside the account, empty when every dimension is nominal.
- */
-export function accountStateLines(
-  account: AccountStatus,
-  t: SubscriptionsSectionInjected['t'],
-): AccountStateLine[] {
-  const lines: AccountStateLine[] = []
-  if (account.credential.state === 'reauth_required') lines.push({ text: t('accountStateReauth'), tone: 'warn' })
-  if (account.credential.state === 'missing') lines.push({ text: t('accountStateCredentialMissing'), tone: 'warn' })
-  if (account.credential.state === 'refreshing') lines.push({ text: t('accountStateCredentialRefreshing'), tone: 'info' })
-  if (account.credential.state === 'unknown-expiry') {
-    lines.push({ text: t('accountStateCredentialUnknownExpiry'), tone: 'info' })
-  }
-  if (account.credential.state === 'maintenance-unsupported') {
-    lines.push({ text: t('accountStateCredentialExternal'), tone: 'info' })
-  }
-  if (account.credential.state === 'external-coordination-unproven') {
-    // The coordination premise is unproven, and saying nothing would read as a coordinated
-    // single writer.
-    lines.push({ text: t('accountStateCredentialExternalUnproven'), tone: 'warn' })
-  }
-  const availability = account.availability
-  if (availability?.state === 'refused') lines.push({ text: t('accountStateRefused'), tone: 'warn' })
-  if (availability?.state === 'cooling') {
-    lines.push({
-      text: availability.until === undefined
-        ? t('accountStateCoolingUnknown')
-        : t('accountStateCooling', { date: formatDateTime(t, availability.until) }),
-      tone: 'info',
-    })
-  }
-  if (availability?.state === 'transient') {
-    lines.push({
-      text: availability.until === undefined
-        ? t('accountStateTransientUnknown')
-        : t('accountStateTransient', { date: formatDateTime(t, availability.until) }),
-      tone: 'info',
-    })
-  }
-  if (account.protocol?.state === 'upgrade_required') lines.push({ text: t('accountStateProtocolUpgrade'), tone: 'warn' })
-  if (account.protocol?.state === 'unsupported_response') {
-    lines.push({ text: t('accountStateProtocolUnsupported'), tone: 'warn' })
-  }
-  if (account.profile !== undefined) {
-    const key = PROFILE_STATE_COPY[account.profile.state]
-    if (key !== undefined) lines.push({ text: t(key), tone: 'info' })
-    else if (account.profile.complete === false) {
-      // A fresh profile that lacks a required field is still incomplete: the state
-      // alone would read as healthy.
-      lines.push({ text: t('accountStateProfileIncomplete'), tone: 'info' })
-    }
-  }
-  if (account.policy !== undefined) {
-    const key = POLICY_STATE_COPY[account.policy.state]
-    // A blocked or consent-required policy stops affected operations, so it
-    // reads as a warning; a stale or unavailable snapshot is informational.
-    const tone = account.policy.state === 'blocked' || account.policy.state === 'consent-required' ? 'warn' : 'info'
-    if (key !== undefined) lines.push({ text: t(key), tone })
-  }
-  const limits = account.policyLimits
-  if (limits !== undefined) {
-    // A verdict the owner answers from no live document is not a confirmed
-    // read: saying nothing would read as an account whose limits were checked.
-    const key = POLICY_LIMITS_STATE_COPY[limits.state]
-      ?? (limits.fallback === 'live' ? undefined : 'accountStatePolicyLimitsUnconfirmed')
-    if (key !== undefined) {
-      const cause = limits.code === undefined ? undefined : POLICY_LIMITS_CODE_COPY[limits.code]
-      // A live restriction suspends operations; every other state describes the
-      // document the plugin holds, so it reads as information.
-      const tone = limits.state === 'blocked' ? 'warn' : 'info'
-      lines.push({ text: cause === undefined ? t(key) : `${t(key)} · ${t(cause)}`, tone })
-    }
-    // A control the document requires and this client cannot provide is stated as an
-    // observed requirement, never as an enforced one: the copy says so, and no operation is
-    // refused or parked for it. Both controls share this one line.
-    const controls = limits.controlRequirements
-    if (controls !== undefined && controls.unsupportedActiveControls.length > 0) {
-      lines.push({ text: t('accountStatePolicyLimitsUnsupportedControl'), tone: 'warn' })
-    }
-  }
-  const notice = limits?.noticeContent
-  if (notice !== undefined) {
-    // The notice is the provider's own prose: the localized label states where
-    // it came from, and the text itself stays text.
-    lines.push({
-      text: t('accountStatePolicyLimitsNotice', { text: notice.text }),
-      tone: 'info',
-      ...notice.url === undefined ? {} : { url: notice.url },
-    })
-  } else if (limits?.notice === true) {
-    // A retained snapshot keeps the notice's existence without its text, which
-    // is not the same fact as having no notice.
-    lines.push({ text: t('accountStatePolicyLimitsNoticePending'), tone: 'info' })
-  }
-  return lines
-}
-
-/**
- * One account's reported dimension lines.
- *
- * Every line is rendered as text, so provider prose cannot become markup. A
- * line's destination becomes a link only when it is an `https` one, and the
- * card only offers it: opening it is the user's own click and the card never
- * requests it.
- * @param props - the lines and the section translate.
- * @returns the lines as rendered beside one account.
- */
-export function AccountStateLines({ lines, t }: {
-  lines: readonly AccountStateLine[]
-  t: SubscriptionsSectionInjected['t']
-}) {
-  return (
-    <>
-      {lines.map((line, index) => (
-        <p key={index} style={line.tone === 'warn' ? styles.accountStateWarning : styles.accountStateInfo}>
-          {line.text}
-          {line.url !== undefined && line.url.startsWith('https://') && (
-            <>
-              {' '}
-              <a
-                href={line.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                title={line.url}
-                style={styles.accountStateLink}
-              >
-                {t('accountStatePolicyLimitsNoticeLink')}
-              </a>
-            </>
-          )}
-        </p>
-      ))}
-    </>
-  )
-}
-
-/**
- * Localized line for one recorded provider-operation failure.
- * @param failure - the failure the `status` endpoint reported.
- * @param t - section translate.
- * @returns the line, with the provider's stated retry instant when it sent one.
- */
-export function providerFailureLine(
-  failure: ProviderOperationFailure,
-  t: SubscriptionsSectionInjected['t'],
-): string {
-  const base = t(PROVIDER_FAILURE_COPY[failure.code])
-  return failure.retryAt === undefined
-    ? base
-    : `${base} · ${t('providerFailureRetryAt', { date: formatDateTime(t, failure.retryAt) })}`
-}
-
-/**
- * Localized label of one usage window (kind, plus the model scope when named).
- * @param t - section translate.
- * @param window - the reported window.
- * @returns e.g. "5-hour window" or "Weekly · Opus".
- */
-function usageWindowLabel(t: SubscriptionsSectionInjected['t'], window: UsageWindow): string {
-  const base = window.kind === 'session'
-    ? t('usageSession')
-    : window.kind === 'weekly' ? t('usageWeekly') : t('usageWindow')
-  return window.scope !== undefined && window.scope !== '' ? `${base} · ${window.scope}` : base
-}
-
 /** Bar fill color: success normally, warn from 80%, error from 95%. Shared with the composer badge. */
 export function usageBarColor(usedPercent: number): string {
+  if (!Number.isFinite(usedPercent)) return 'var(--dsw-alias-label-dimmed)'
   if (usedPercent >= 95) return 'var(--dsw-alias-state-error-primary)'
   if (usedPercent >= 80) return 'var(--dsw-alias-state-warn-label)'
   return 'var(--dsw-alias-state-success-primary)'
 }
 
-/**
- * Render the safe endpoint facts of a failed usage read.
- * @param metadata - the cache metadata that recorded the failure.
- * @returns `HTTP 401 invalid_grant`, a lone code, or undefined when neither was recorded.
- */
-function usageFailureDetail(metadata: UsageCacheMetadata): string | undefined {
-  if (metadata.status === undefined) return metadata.code
-  return `HTTP ${String(metadata.status)}${metadata.code === undefined ? '' : ` ${metadata.code}`}`
-}
-
-/**
- * Localized freshness line of one cached usage entry: when the values were
- * observed, whether the node half kept a stale value, has none yet, failed its
- * last revalidation, or is refreshing now, plus the instant a forced read may
- * be tried again.
- *
- * The line states the cache's own state, so a `missing` account never reads as
- * "zero percent" and a failed revalidation never hides the quotas that are
- * still on screen.
- * @param entry - the account's cache entry, or undefined before any read.
- * @param t - section translate.
- * @returns the line, or undefined when the entry carries nothing to state.
- */
-export function usageCacheNote(
-  entry: CachedUsage | undefined,
-  t: SubscriptionsSectionInjected['t'],
-): string | undefined {
-  if (entry === undefined) return undefined
-  const now = Date.now()
-  const parts: string[] = []
-  const metadata = entry.usage?.cache
-  // Only the node half's own observation time is stated. A local read time would
-  // read as "updated just now" for values the Host never refreshed.
-  if (metadata?.observedAt !== undefined) {
-    parts.push(t('usageCacheUpdated', { date: formatDateTime(t, metadata.observedAt) }))
-  }
-  switch (metadata?.state) {
-    case 'stale': parts.push(t('usageCacheStale')); break
-    case 'missing': parts.push(t('usageCacheMissing')); break
-    case 'error': {
-      const base = metadata.error === undefined
-        ? t('usageCacheFailedNoReason')
-        : t('usageCacheFailed', { message: metadata.error })
-      const detail = usageFailureDetail(metadata)
-      parts.push(detail === undefined ? base : `${base} (${detail})`)
-      break
-    }
-    case 'refreshing': parts.push(t('usageCacheRefreshing')); break
-    case 'fresh':
-    case undefined: break
-  }
-  if (metadata?.retryAt !== undefined && metadata.retryAt > now) {
-    parts.push(t('usageCacheRetry', { date: formatDateTime(t, metadata.retryAt) }))
-  }
-  return parts.length === 0 ? undefined : parts.join(' · ')
-}
-
-/**
- * The fact one account's red usage line states.
- *
- * `limit` and `near` come from the reported window percentages, `rejected` and
- * `warning` from the provider's unified rate-limit status, `relogin` from a
- * stored login the pool found dead, and `cooldown` and `overage` from the
- * account pool working around this account.
- */
-type UsageAlertKind = 'limit' | 'near' | 'rejected' | 'warning' | 'relogin' | 'cooldown' | 'overage'
-
-/** What one account's card states about its usage. */
-interface UsageAlert {
-  /** The fact the line states. */
-  kind: UsageAlertKind
-  /**
-   * `account` when the fact is about this account alone; `pool` when this
-   * account is out and another pool member is serving in its place. The
-   * distinction is the difference between "you are blocked" and "we routed
-   * around a cooling account".
-   */
-  attribution: 'account' | 'pool'
-  /** Latest disclosed instant still ahead of the clock at which the state clears. */
-  resetsAt?: number
-}
-
-/** A disclosed instant, kept only while it is still ahead of the clock. */
-function pendingInstant(at: number | undefined, now: number): { resetsAt?: number } {
-  return at === undefined || at <= now ? {} : { resetsAt: at }
-}
-
-/**
- * Whether an account's reported usage puts it out of service.
- *
- * Contract: the header state outranks the percentage state, because the
- * provider's own `rejected` verdict is more specific than a window percentage
- * that may have been read minutes earlier. A dead login is always attributed
- * to the account: no routing decision clears it. A near-limit `allowed_warning`
- * status is an account fact too — it proves only that this account is close to
- * its limit, which routing around it does not change. Overage is always
- * attributed to the pool and only reported when a peer can serve, because the
- * account itself is still answering.
- *
- * The percentage rule is unchanged from the reported windows: a window counts
- * as full at `usedPercent >= 100` for Codex and Claude, which spend a window
- * all the way down, and at `usedPercent >= 95` for every other provider — the
- * per-provider rule the pool's availability check applies
- * (`CONSUMABLE_QUOTA_FULL_PERCENT` / `QUOTA_FULL_PERCENT`). Absent or empty
- * windows, and every window below its threshold, report no alert.
- * @param provider - the provider that reported the windows.
- * @param windows - the account's reported windows, or undefined while unknown.
- * @param rateLimit - the account's captured unified rate-limit report, when any.
- * @param pool - the pool's view of this account, when the pool is enabled.
- * @returns the out-of-service state, or undefined while the account can serve.
- */
-export function usageAlert(
-  provider: SubscriptionProvider,
-  windows: readonly UsageWindow[] | undefined,
-  rateLimit?: RateLimitReport,
-  pool?: PoolReport,
-): UsageAlert | undefined {
-  const now = Date.now()
-  const routed = pool?.peerAvailable === true
-  if (pool?.coolingReason === 'auth') {
-    return { kind: 'relogin', attribution: 'account', ...pendingInstant(pool.coolingUntil, now) }
-  }
-  if (rateLimit !== undefined) {
-    const rejected = rateLimit.status === 'rejected' || rateLimit.overageStatus === 'rejected'
-    if (rejected) {
-      return {
-        kind: 'rejected',
-        attribution: routed ? 'pool' : 'account',
-        ...pendingInstant(rateLimit.resetsAt ?? rateLimit.overageResetsAt, now),
-      }
-    }
-    if (rateLimit.overageInUse === true) {
-      // Paid overage is a routing observation: with no peer the account serves
-      // fine, so there is nothing to warn about.
-      return routed
-        ? { kind: 'overage', attribution: 'pool', ...pendingInstant(rateLimit.overageResetsAt, now) }
-        : undefined
-    }
-    if (rateLimit.status === 'allowed_warning') {
-      // A near-limit warning stays an account fact: the status only says the
-      // account is close to its limit, which routing around it does not change.
-      return {
-        kind: 'warning',
-        attribution: 'account',
-        ...pendingInstant(rateLimit.resetsAt, now),
-      }
-    }
-  }
-  if (pool?.coolingUntil !== undefined && pool.coolingUntil > now) {
-    return { kind: 'cooldown', attribution: routed ? 'pool' : 'account', resetsAt: pool.coolingUntil }
-  }
-  if (windows === undefined) return undefined
-  const fullAt = provider === 'codex' || provider === 'claude' ? 100 : 95
-  const full = windows.filter(window => window.usedPercent >= fullAt)
-  if (full.length === 0) return undefined
-  const resets = full
-    .map(window => window.resetsAt)
-    .filter((at): at is number => at !== undefined && at > now)
-  return {
-    kind: full.some(window => window.usedPercent >= 100) ? 'limit' : 'near',
-    attribution: routed ? 'pool' : 'account',
-    ...resets.length === 0 ? {} : { resetsAt: Math.max(...resets) },
-  }
-}
-
-/**
- * The locale key stating one alert. Account-level facts name what is wrong with
- * this account; pool-level facts name that another account is serving instead.
- * @param alert - the alert derived by {@link usageAlert}.
- * @returns the key of the line to render.
- */
-export function usageAlertKey(alert: UsageAlert): SubscriptionsKey {
-  if (alert.attribution === 'pool') return alert.kind === 'overage' ? 'usagePoolOverage' : 'usagePoolCooling'
-  switch (alert.kind) {
-    case 'relogin': return 'usageAccountRelogin'
-    case 'rejected': return 'usageAccountRejected'
-    case 'near':
-    case 'warning': return 'usageNearlyExhausted'
-    case 'limit':
-    case 'cooldown': return 'usageLimitReached'
-    case 'overage': return 'usagePoolOverage'
-  }
+function proxySummary({ mode, enabled, url, effectiveUrl, error }: ProxyConfigView): NonNullable<SettingsPreview['proxy']> {
+  return { mode, enabled, url, ...(effectiveUrl === undefined ? {} : { effectiveUrl }), ...(error === undefined ? {} : { error }) }
 }
 
 /** One-line status text of the proxy config card. */
 function proxyStatusText(
   t: SubscriptionsSectionInjected['t'],
-  proxy: ProxyConfigView | undefined,
+  proxy: SettingsPreview['proxy'],
   loadError: string | undefined,
 ): string {
   if (loadError !== undefined) return t('proxyLoadFailed', { message: loadError })
   if (proxy === undefined) return t('proxyLoading')
   if (proxy.error !== undefined) return t('proxyStatusError', { message: proxy.error })
+  if (proxy.mode === 'auto') {
+    return proxy.effectiveUrl === undefined
+      ? t('proxyStatusAutoMissing')
+      : t('proxyStatusAuto', { url: proxy.effectiveUrl })
+  }
   if (proxy.enabled) return t('proxyStatusEnabled', { url: proxy.url })
   return t('proxyStatusNone')
 }
@@ -1036,30 +530,222 @@ function messageColor(tone: 'success' | 'error'): string {
     : 'var(--dsw-alias-state-success-primary)'
 }
 
+/** What one provider's collapsible default-effort section renders. */
+export interface ModelDefaultsView {
+  /** Models with reasoning levels, after the name filter — one row each. */
+  shown: ModelDefaultView[]
+  /** Models with reasoning levels before filtering (the header total). */
+  total: number
+  /** How many of those carry a user override (the header count). */
+  overridden: number
+  /** Models without reasoning levels: one count line, never a row each. */
+  withoutEfforts: number
+  /** Whether the list is long enough to deserve a filter box. */
+  showFilter: boolean
+}
+
+/**
+ * Derive one provider's default-effort section from its catalog and filter.
+ * Pure so the collapsed-header counts and the filter stay testable without a
+ * DOM: rows come only from models that advertise levels, the count of the rest
+ * rides as one line, and the filter matches display name or model id.
+ * @param models - the provider's catalog models, or undefined while loading.
+ * @param filter - the raw filter input (trimmed and lowercased here).
+ * @returns the section's rows and header counts.
+ */
+export function deriveModelDefaultsView(
+  models: readonly ModelDefaultView[] | undefined,
+  filter: string,
+): ModelDefaultsView {
+  const all = models ?? []
+  const withEfforts = all.filter(model => model.efforts.length > 0)
+  const query = filter.trim().toLowerCase()
+  const shown = query === ''
+    ? withEfforts
+    : withEfforts.filter(model => model.name.toLowerCase().includes(query)
+      || model.id.toLowerCase().includes(query))
+  return {
+    shown,
+    total: withEfforts.length,
+    overridden: withEfforts.filter(model => model.configured !== undefined).length,
+    withoutEfforts: all.length - withEfforts.length,
+    showFilter: withEfforts.length > MODEL_FILTER_THRESHOLD,
+  }
+}
+
+/** Inputs of the default-effort fetch decision (see {@link shouldFetchModelDefaults}). */
+export interface ModelDefaultsFetchInput {
+  /** Providers that currently have at least one account. */
+  loggedIn: readonly SubscriptionProvider[]
+  /** Providers whose disclosure is open. */
+  open: readonly SubscriptionProvider[]
+  /** The account signature the last completed fetch was answered for. */
+  loadedFor: string | undefined
+  /** The account signature of the current status snapshot. */
+  signature: string
+  /** Whether the last attempt failed (a failure latches until Retry). */
+  failed: boolean
+}
+
+/**
+ * Whether the default-effort catalog needs (re)fetching.
+ *
+ * Fetching is gated on an *attempt* signature rather than on the payload
+ * being empty: an empty answer is a legitimate result (a narrowed
+ * `config.providers`, or a catalog that is momentarily unavailable), and
+ * treating it as "not loaded yet" re-ran this effect forever. The signature
+ * also covers the accounts, so logging a second provider in refetches
+ * instead of leaving that card on the previous answer.
+ * @param input - the decision inputs.
+ * @returns true when the caller should start a fetch.
+ */
+export function shouldFetchModelDefaults(input: ModelDefaultsFetchInput): boolean {
+  if (input.failed) return false
+  if (input.loggedIn.length === 0) return false
+  // Only an open disclosure pays for the per-model live resolve.
+  if (!input.open.some(provider => input.loggedIn.includes(provider))) return false
+  return input.loadedFor !== input.signature
+}
+
+/**
+ * Stable signature of the accounts a catalog answer depends on. A change
+ * means a previous answer is stale (an account arrived or left), so the next
+ * open disclosure refetches.
+ * @param statuses - the per-provider status snapshot.
+ * @returns a signature string, stable across renders with equal accounts.
+ */
+export function modelDefaultsSignature(
+  statuses: Partial<Record<SubscriptionProvider, ProviderStatus>>,
+): string {
+  return PROVIDERS
+    .map(({ id }) => `${id}:${(statuses[id]?.accounts ?? []).map(account => account.key).sort().join(',')}`)
+    .join('|')
+}
+
+/** Allow one forced read of a previously unsupported account per linked period. */
+export function takeLinkedUsageRetry(
+  retried: Set<string>, key: string, account: AccountStatus, usage: ProviderUsage | undefined, inflight: boolean,
+): boolean {
+  if (account.quotaLinked !== true || usage?.supported === true) {
+    retried.delete(key)
+    return false
+  }
+  if (usage?.supported !== false || inflight || retried.has(key)) return false
+  retried.add(key)
+  return true
+}
+
+export function AccountAuthActions({ provider, account, busy, t, onQuotaLogin, onLogout }: {
+  provider: SubscriptionProvider
+  account: AccountStatus
+  busy: boolean
+  t: SubscriptionsSectionInjected['t']
+  onQuotaLogin: () => void
+  onLogout: (revoke?: boolean) => void
+}) {
+  const showQuotaLogin = provider === 'qwen' && !busy
+  return <>
+    {showQuotaLogin && <button type="button" style={{ marginLeft: 'auto', flexShrink: 0 }} onClick={onQuotaLogin}>
+      {t(account.quotaLinked === true ? 'qwenQuotaRelogin' : 'qwenQuotaLogin')}
+    </button>}
+    <button type="button" style={{ marginLeft: showQuotaLogin ? 8 : 'auto', flexShrink: 0 }} onClick={() => onLogout()}>
+      {t('logout')}
+    </button>
+    {provider === 'google-ai-ultra' && <button type="button" onClick={() => onLogout(true)}>
+      {t('googleDisconnect')}
+    </button>}
+  </>
+}
+
+interface SettingsPreview {
+  key: number
+  providers?: StatusResponse['providers']
+  proxy?: Pick<ProxyConfigView, 'mode' | 'enabled' | 'url' | 'effectiveUrl' | 'error'>
+}
+
+// The last displayable response belongs to this connection, in browser memory only.
+const previews = new WeakMap<SubscriptionsSectionInjected['rpc'], SettingsPreview>()
+let nextPreviewKey = 0
+const pendingStatuses: Partial<StatusResponse['providers']> = {}
+
 /**
  * The Subscriptions settings page component.
  * @param props - the slot inject face ({@link SubscriptionsSectionInjected}).
  * @returns the section body, or a notice while the RPC face is absent.
  */
 export function SubscriptionsSection(props: SubscriptionsSectionProps) {
-  const { rpc, readStatus, readUsage, useUsage } = props
+  if (!props.rpc) return <p style={styles.intro}>{(props.t ?? fallbackTranslate)('unavailable')}</p>
+  let preview = previews.get(props.rpc)
+  if (!preview) {
+    preview = { key: ++nextPreviewKey }
+    previews.set(props.rpc, preview)
+  }
+  return <ConnectedSettings key={preview.key} {...props} rpc={props.rpc} preview={preview} />
+}
+
+function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: SubscriptionsSectionInjected['rpc']; preview: SettingsPreview }) {
+  const { preview } = props
+  const quotaMode = useQuotaDisplayMode()
+  const quotaNow = useQuotaClock()
+  const { rpc, hideUsageHint = false, embedded = false, close, openUsageDashboard } = props
   const t = props.t ?? fallbackTranslate
-  /** The shared cache snapshot: the roster and every account's usage entry. */
-  const cache = useUsage(snapshot => snapshot)
-  const [statuses, setStatuses] = useState<StatusRoster>({})
-  /** Error lines per provider: a failed poll and a failed action, kept apart (see provider-errors.ts). */
-  const [errorLines, setErrorLines] = useState<ProviderErrorState>({})
+  // Settings → Subscriptions must stay a way into the dashboard once the
+  // sidebar launcher is hidden; the shell owns the Settings dialog, so the
+  // section closes it after asking the layout service for the page.
+  const openDashboard = openUsageDashboard === undefined || embedded
+    ? undefined
+    : (): void => {
+        openUsageDashboard()
+        close?.()
+      }
+  const [statuses, setStatuses] = useState(pendingStatuses)
+  // Undefined until a status snapshot arrives or the user chooses a tab.
+  const [selectedProvider, setSelectedProvider] = useState<SubscriptionProvider>()
+  const tabIdPrefix = useId()
+  const tabRefs = useRef<Partial<Record<SubscriptionProvider, HTMLButtonElement>>>({})
+  const focusToRestore = useRef<{ element: HTMLElement; provider: SubscriptionProvider } | null>(null)
+  useLayoutEffect(() => {
+    const previous = focusToRestore.current
+    focusToRestore.current = null
+    if (!previous || (document.activeElement !== document.body && document.activeElement !== previous.element)) return
+    if (previous.element.isConnected) previous.element.focus()
+    else tabRefs.current[previous.provider]?.focus()
+  }, [statuses])
+  const statusPending = statuses === pendingStatuses
+  const previousStatuses = statusPending ? preview.providers : undefined
+  const showingPreview = previousStatuses !== undefined
+  const displayedStatuses = previousStatuses ?? statuses
+  const sortedProviders = sortedSubscriptionProviders(displayedStatuses)
+  const activeProvider = selectedProvider ?? sortedProviders[0].id
+  const [errors, setErrors] = useState<Partial<Record<SubscriptionProvider, string>>>({})
   const [manualDrafts, setManualDrafts] = useState<Record<SubscriptionProvider, string>>({
-    codex: '', claude: '', grok: '', copilot: '', antigravity: '', cursor: '',
+    codex: '', claude: '', grok: '', copilot: '', 'google-ai-ultra': '', kimi: '', glm: '', qwen: '',
   })
+  /** Qwen 千问AI平台 inference key draft; saved through the saveKey endpoint. */
+  const [qwenKeyDraft, setQwenKeyDraft] = useState('')
   /** Pending device-flow codes (copilot), shown while the attempt polls. */
   const [deviceCodes, setDeviceCodes] = useState<Partial<Record<SubscriptionProvider, { userCode: string; verificationUrl: string }>>>({})
-  /** Pending cross-device authorize links (Claude manual login), shown while the attempt polls. */
-  const [authorizeUrls, setAuthorizeUrls] = useState<Partial<Record<SubscriptionProvider, string>>>({})
   const [copiedCode, setCopiedCode] = useState<SubscriptionProvider | undefined>(undefined)
-  const [copiedUrl, setCopiedUrl] = useState<SubscriptionProvider | undefined>(undefined)
+  /** Usage snapshots keyed `${provider}:${accountKey}` — every account tracks its own windows. */
+  const [usages, setUsages] = useState<Record<string, ProviderUsage>>({})
+  const [usageErrors, setUsageErrors] = useState<Record<string, string>>({})
+  const [usageLoading, setUsageLoading] = useState<Record<string, boolean>>({})
+  const [resetConfirmation, setResetConfirmation] = useState<ResetConfirmationDetails & { account: string; ticket: string; expiresAt: number; creditExpiresAt?: number }>()
+  const [resetBusy, setResetBusy] = useState(false)
+  const [resetAcknowledged, setResetAcknowledged] = useState(false)
+  const [resetMessage, setResetMessage] = useState('')
+  const [resetAccount, setResetAccount] = useState<string>()
+  const resetDialogRef = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    if (resetConfirmation) resetDialogRef.current?.showModal()
+    else resetDialogRef.current?.close()
+  }, [resetConfirmation])
+  const resetInflight = useRef(false)
   const mountedRef = useRef(true)
   const pollersRef = useRef(new Map<SubscriptionProvider, ReturnType<typeof setInterval>>())
+  /** Accounts with a `usage` call in flight; guards the auto-fetch effect against re-entry. */
+  const usageInflightRef = useRef(new Set<string>())
+  const linkedUsageRetries = useRef(new Set<string>())
   /** Proxy config as last answered by `proxyGet`/`proxySet`. */
   const [proxy, setProxy] = useState<ProxyConfigView | undefined>(undefined)
   const [proxyLoadError, setProxyLoadError] = useState<string | undefined>(undefined)
@@ -1067,6 +753,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
   const [proxyOpen, setProxyOpen] = useState(false)
   const [managedProvider, setManagedProvider] = useState<{ id: SubscriptionProvider; name: string }>()
   const [proxyEnabled, setProxyEnabled] = useState(false)
+  const [proxyAuto, setProxyAuto] = useState(false)
   const [proxyUrl, setProxyUrl] = useState('')
   const [proxyUsername, setProxyUsername] = useState('')
   const [proxyPassword, setProxyPassword] = useState('')
@@ -1076,19 +763,33 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
   const [proxyTesting, setProxyTesting] = useState(false)
   const [proxyMessage, setProxyMessage] = useState<{ tone: 'success' | 'error'; text: string } | undefined>(undefined)
   const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | undefined>(undefined)
+  const [poolCooldown, setPoolCooldown] = useState<boolean>()
+  // A status poll started before a successful save may return the previous setting.
+  const cooldownRevision = useRef(0)
+  const [poolCooldownBusy, setPoolCooldownBusy] = useState(false)
+  const [poolCooldownFailed, setPoolCooldownFailed] = useState(false)
+  const togglePoolCooldown = useCallback(async (enabled: boolean): Promise<void> => {
+    if (rpc === undefined) return
+    setPoolCooldownBusy(true)
+    setPoolCooldownFailed(false)
+    try {
+      const result = await callSubscriptionsAuth<{ cooldown: boolean }>(rpc, 'setPoolCooldown', { enabled })
+      cooldownRevision.current++
+      setPoolCooldown(result.cooldown)
+    } catch {
+      setPoolCooldownFailed(true)
+    } finally {
+      setPoolCooldownBusy(false)
+    }
+  }, [rpc])
   const setProviderError = useCallback((provider: SubscriptionProvider, message: string | undefined): void => {
     if (!mountedRef.current) return
-    setErrorLines(prev => withPollError(prev, provider, message))
-  }, [])
-
-  /**
-   * Report an action's own failure. It is kept in its own line, so the `status`
-   * refresh the action runs afterwards cannot erase the message before the user
-   * reads it; the next action on that provider clears it.
-   */
-  const setActionError = useCallback((provider: SubscriptionProvider, message: string | undefined): void => {
-    if (!mountedRef.current) return
-    setErrorLines(prev => withActionError(prev, provider, message))
+    setErrors((prev) => {
+      const next = { ...prev }
+      if (message === undefined) delete next[provider]
+      else next[provider] = message
+      return next
+    })
   }, [])
 
   const stopPolling = useCallback((provider: SubscriptionProvider): void => {
@@ -1099,36 +800,47 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
     }
   }, [])
 
-  /**
-   * Refetch every provider's status through the shared cache; stop a
-   * provider's poller once its attempt settles.
-   * @param fresh - start an independent read (a user action) instead of folding into one already running.
-   */
-  const refresh = useCallback(async (fresh = false): Promise<void> => {
+  /** Refetch every provider's status; stop a provider's poller once its attempt settles. */
+  const refresh = useCallback(async (): Promise<void> => {
     if (rpc === undefined) return
-    const response = await readStatus({ fresh })
-    if (!mountedRef.current) return
-    if (!response.ok) {
+    const revision = cooldownRevision.current
+    let response: StatusResponse
+    try {
+      response = await callSubscriptionsAuth<StatusResponse>(rpc, 'status', {})
+    } catch (error) {
       // A failed poll must not kill the page; busy providers keep polling and
       // the action paths report their own errors. But staying silent turns a
       // persistent failure into an endless "Checking…" — show it instead.
-      for (const { id } of PROVIDERS) setProviderError(id, response.message)
+      const message = error instanceof Error ? error.message : String(error)
+      if (!mountedRef.current) return
+      delete preview.providers
+      for (const { id } of PROVIDERS) setProviderError(id, message)
       return
     }
+    if (!mountedRef.current) return
+    const focused = document.activeElement
+    const provider = focused instanceof HTMLElement ? focused.closest<HTMLElement>('[data-subscription-provider]')?.dataset.subscriptionProvider as SubscriptionProvider | undefined : undefined
+    focusToRestore.current = focused instanceof HTMLElement && provider ? { element: focused, provider } : null
+    preview.providers = response.providers
     setStatuses(response.providers)
+    if (revision === cooldownRevision.current) setPoolCooldown(response.poolCooldown)
+    setSelectedProvider(current => current ?? sortedSubscriptionProviders(response.providers)[0].id)
     // The poll recovered: drop any error line a previous failed poll left.
     for (const { id } of PROVIDERS) setProviderError(id, undefined)
     for (const { id } of PROVIDERS) {
       const status = response.providers[id]
-      if (status === undefined || status.accounts.length > 0 || !status.busy) {
+      if (status.accounts.length > 0 || !status.busy) {
         stopPolling(id)
-        // The attempt settled (success, timeout, or cancel): drop the code and
-        // authorize-link cards.
-        setDeviceCodes(prev => dropKey(prev, id))
-        setAuthorizeUrls(prev => dropKey(prev, id))
+        // The attempt settled (success, timeout, or cancel): drop the code card.
+        setDeviceCodes((prev) => {
+          if (prev[id] === undefined) return prev
+          const next = { ...prev }
+          delete next[id]
+          return next
+        })
       }
     }
-  }, [rpc, readStatus, stopPolling, setProviderError])
+  }, [rpc, preview, stopPolling, setProviderError])
 
   const startPolling = useCallback((provider: SubscriptionProvider): void => {
     if (pollersRef.current.has(provider)) return
@@ -1155,26 +867,119 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
     }
   }, [refresh, startPolling])
 
-  /**
-   * Read one account's usage through the shared cache. `force` is the explicit
-   * Refresh control's mode; every other path reads the local snapshot only.
-   */
-  const loadUsage = useCallback((provider: SubscriptionProvider, account: string, mode: UsageReadMode = 'local'): void => {
-    if (rpc === undefined) return
-    void readUsage(provider, account, mode)
-  }, [rpc, readUsage])
+  const loadUsage = useCallback(async (provider: SubscriptionProvider, account: string, force = false): Promise<void> => {
+    const key = `${provider}:${account}`
+    if (rpc === undefined || usageInflightRef.current.has(key)) return
+    usageInflightRef.current.add(key)
+    setUsageLoading(prev => ({ ...prev, [key]: true }))
+    try {
+      const usage = await callSubscriptionsAuth<ProviderUsage>(rpc, 'usage', { provider, account, ...force ? { force: true } : {} })
+      if (!mountedRef.current) return
+      setUsages(prev => ({ ...prev, [key]: usage }))
+      setUsageErrors((prev) => {
+        const next = { ...prev }
+        delete next[key]
+        return next
+      })
+    } catch (error) {
+      if (mountedRef.current) setUsageErrors(prev => ({ ...prev, [key]: messageOf(error) }))
+    } finally {
+      usageInflightRef.current.delete(key)
+      if (mountedRef.current) setUsageLoading(prev => ({ ...prev, [key]: false }))
+    }
+  }, [rpc])
 
-  const login = useCallback(async (provider: SubscriptionProvider, method?: 'oauth' | 'keychain' | 'manual'): Promise<void> => {
+  // Synchronize existing telemetry without polling providers or invoking routing.
+  useEffect(() => {
+    if (!rpc) return
+    const sync = (key: string, usage: ProviderUsage) => {
+      const live = PROVIDERS.some(({ id }) => statuses[id]?.accounts.some(account => `${id}:${account.key}` === key))
+      if (!live) return
+      setUsages(previous => ({ ...previous, [key]: usage }))
+      if (!usage.refreshFailed) setUsageErrors(previous => {
+        const next = { ...previous }; delete next[key]; return next
+      })
+    }
+    const focus = () => {
+      for (const { id } of PROVIDERS) for (const account of statuses[id]?.accounts ?? []) {
+        const key = `${id}:${account.key}`
+        const usage = readUsageCache(rpc, key)
+        if (usage) sync(key, usage)
+      }
+    }
+    const unsubscribe = subscribeUsage(rpc, sync)
+    focus()
+    window.addEventListener('focus', focus)
+    return () => { unsubscribe(); window.removeEventListener('focus', focus) }
+  }, [rpc, statuses])
+
+  async function prepareReset(account: string): Promise<void> {
+    if (!rpc || resetInflight.current) return
+    resetInflight.current = true
+    setResetBusy(true)
+    setResetAccount(account)
+    setResetConfirmation(undefined)
+    setResetMessage('')
+    try {
+      const result = await callSubscriptionsAuth<Omit<NonNullable<typeof resetConfirmation>, 'account'>>(rpc, 'prepareReset', { account })
+      setResetAcknowledged(false)
+      setResetConfirmation({ ...result, account })
+    } catch (error) { setResetMessage(messageOf(error)) }
+    finally { resetInflight.current = false; setResetBusy(false) }
+  }
+
+  async function consumeReset(): Promise<void> {
+    if (!rpc || !resetConfirmation || !resetAcknowledged || resetInflight.current) return
+    const { account, ticket } = resetConfirmation
+    resetInflight.current = true
+    setResetBusy(true)
+    setResetConfirmation(undefined)
+    try {
+      const result = await callSubscriptionsAuth<{ ok?: boolean; outcome?: 'reset' | 'nothing_to_reset' }>(rpc, 'consumeReset', { account, ticket })
+      setResetMessage(t(resetConsumeMessageKey(result)))
+    } catch (error) { setResetMessage(messageOf(error)) }
+    finally {
+      await loadUsage('codex', account, true)
+      resetInflight.current = false; setResetBusy(false)
+    }
+  }
+
+  // Fetch usage once an account is logged in; drop the snapshots of accounts
+  // that vanished so a re-login refetches. A failed lookup does not auto-retry
+  // — the per-account Refresh button is the retry path.
+  useEffect(() => {
     if (rpc === undefined) return
-    setActionError(provider, undefined)
+    const live = new Set<string>()
+    const retried = linkedUsageRetries.current
+    for (const { id } of PROVIDERS) {
+      for (const account of statuses[id]?.accounts ?? []) {
+        const key = `${id}:${account.key}`
+        live.add(key)
+        const usage = usages[key]
+        if (takeLinkedUsageRetry(retried, key, account, usage, usageInflightRef.current.has(key))) {
+          void loadUsage(id, account.key, true)
+        } else if (usage === undefined && usageErrors[key] === undefined) {
+          void loadUsage(id, account.key)
+        }
+      }
+    }
+    for (const key of retried) if (!live.has(key)) retried.delete(key)
+    setUsages(prev => dropStale(prev, live))
+    setUsageErrors(prev => dropStale(prev, live))
+  }, [rpc, statuses, usages, usageErrors, loadUsage])
+
+  const login = useCallback(async (provider: SubscriptionProvider, method?: 'oauth' | 'keychain', account?: string): Promise<void> => {
+    if (rpc === undefined) return
+    setProviderError(provider, undefined)
     try {
       const response = await callSubscriptionsAuth<LoginResponse>(rpc, 'login', {
         provider,
         ...method === undefined ? {} : { method },
+        ...account === undefined ? {} : { account },
       })
       if (typeof response.authorizeUrl === 'string' && response.authorizeUrl === '') {
         // Instant login (e.g. imported from Claude Code credentials)
-        await refresh(true)
+        await refresh()
         return
       }
       if (typeof response.authorizeUrl !== 'string') {
@@ -1186,11 +991,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
         ...prev,
         [provider]: { accounts: prev[provider]?.accounts ?? [], ...prev[provider], busy: true },
       }))
-      if (method === 'manual') {
-        // Cross-device: no listener waits here and the provider's page shows the
-        // code, so the link is offered for the other device instead of opened.
-        setAuthorizeUrls(prev => ({ ...prev, [provider]: response.authorizeUrl }))
-      } else if (typeof response.userCode === 'string' && response.userCode.length > 0) {
+      if (typeof response.userCode === 'string' && response.userCode.length > 0) {
         // Device flow: show the code card instead of opening the page blind —
         // the user copies the code first, then opens the verification page.
         setDeviceCodes(prev => ({ ...prev, [provider]: { userCode: response.userCode as string, verificationUrl: response.authorizeUrl } }))
@@ -1199,9 +1000,9 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
       }
       startPolling(provider)
     } catch (error) {
-      setActionError(provider, messageOf(error))
+      setProviderError(provider, messageOf(error))
     }
-  }, [rpc, t, setActionError, startPolling])
+  }, [rpc, t, setProviderError, startPolling])
 
   const cancel = useCallback(async (provider: SubscriptionProvider): Promise<void> => {
     if (rpc === undefined) return
@@ -1209,103 +1010,70 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
     try {
       await callSubscriptionsAuth<{ ok: true }>(rpc, 'cancel', { provider })
     } catch (error) {
-      setActionError(provider, messageOf(error))
+      setProviderError(provider, messageOf(error))
     }
-    await refresh(true)
-  }, [rpc, stopPolling, setActionError, refresh])
+    await refresh()
+  }, [rpc, stopPolling, setProviderError, refresh])
 
   const submitManual = useCallback(async (provider: SubscriptionProvider): Promise<void> => {
     if (rpc === undefined) return
     const input = manualDrafts[provider].trim()
     if (input === '') return
-    setActionError(provider, undefined)
+    setProviderError(provider, undefined)
     try {
       await callSubscriptionsAuth<{ ok: true }>(rpc, 'manual', { provider, input })
       if (mountedRef.current) setManualDrafts(prev => ({ ...prev, [provider]: '' }))
     } catch (error) {
-      setActionError(provider, messageOf(error))
+      setProviderError(provider, messageOf(error))
     }
-    await refresh(true)
-  }, [rpc, manualDrafts, setActionError, refresh])
+    await refresh()
+  }, [rpc, manualDrafts, setProviderError, refresh])
 
-  const logout = useCallback(async (provider: SubscriptionProvider, account: string, display: string, name: string): Promise<void> => {
+  const saveQwenKey = useCallback(async (): Promise<void> => {
     if (rpc === undefined) return
-    if (!window.confirm(t('logoutAccountConfirm', { provider: name, account: display }))) return
-    setActionError(provider, undefined)
+    const key = qwenKeyDraft.trim()
+    if (key === '') return
+    setProviderError('qwen', undefined)
     try {
-      await callSubscriptionsAuth<{ ok: true }>(rpc, 'logout', { provider, account })
+      await callSubscriptionsAuth<{ ok: true }>(rpc, 'saveKey', { provider: 'qwen', key })
+      if (mountedRef.current) setQwenKeyDraft('')
+      await refresh()
     } catch (error) {
-      setActionError(provider, messageOf(error))
+      setProviderError('qwen', messageOf(error))
     }
-    await refresh(true)
-  }, [rpc, t, setActionError, refresh])
+  }, [rpc, qwenKeyDraft, setProviderError, refresh])
+
+  const logout = useCallback(async (provider: SubscriptionProvider, account: string, display: string, name: string, revoke = false): Promise<void> => {
+    if (rpc === undefined) return
+    if (!window.confirm(t(revoke ? 'googleDisconnectConfirm' : 'logoutAccountConfirm', { provider: name, account: display }))) return
+    setProviderError(provider, undefined)
+    try {
+      const result = await callSubscriptionsAuth<{ ok: true; warning?: string }>(rpc, 'logout', { provider, account, ...(revoke ? { revoke } : {}) })
+      if (result.warning) setProviderError(provider, t('googleDisconnectWarning'))
+    } catch (error) {
+      setProviderError(provider, messageOf(error))
+    }
+    await refresh()
+  }, [rpc, t, setProviderError, refresh])
 
   const setDefault = useCallback(async (provider: SubscriptionProvider, account: string): Promise<void> => {
     if (rpc === undefined) return
-    setActionError(provider, undefined)
+    setProviderError(provider, undefined)
     try {
       await callSubscriptionsAuth<{ ok: true }>(rpc, 'setDefault', { provider, account })
     } catch (error) {
-      setActionError(provider, messageOf(error))
+      setProviderError(provider, messageOf(error))
     }
-    await refresh(true)
-  }, [rpc, setActionError, refresh])
+    await refresh()
+  }, [rpc, setProviderError, refresh])
 
-  /**
-   * Change one Claude account's credential ownership.
-   *
-   * Moving onto `legacy-writeback` shares the refresh grant this plugin does not own, so it
-   * needs the user's explicit confirmation first; the confirmation copy is locale-owned like
-   * every other string here. The server enforces the same rule, so the acknowledgement is sent
-   * only when the user actually confirmed, and a cancelled dialog sends nothing at all.
-   * @param provider - the provider card the account belongs to.
-   * @param account - the account key to change.
-   * @param display - the account's display name, named in the confirmation.
-   * @param mode - the ownership mode to persist.
-   */
-  const setOwnership = useCallback(async (
-    provider: SubscriptionProvider,
-    account: string,
-    display: string,
-    mode: 'legacy-writeback' | 'read-only-import',
-  ): Promise<void> => {
-    if (rpc === undefined) return
-    let riskAcknowledged = false
-    if (mode === 'legacy-writeback') {
-      if (!window.confirm(t('ownershipLegacyConfirm', { account: display }))) return
-      riskAcknowledged = true
-    }
-    setActionError(provider, undefined)
-    try {
-      await callSubscriptionsAuth<{ ok: true }>(rpc, 'setCredentialOwnership', {
-        provider,
-        account,
-        mode,
-        riskAcknowledged,
-      })
-    } catch (error) {
-      setActionError(provider, messageOf(error))
-    }
-    await refresh(true)
-  }, [rpc, t, setActionError, refresh])
-
-  /**
-   * Copy one card's code or link and flag that card as copied for 1.5s.
-   * @param provider - the provider card whose copy button was pressed.
-   * @param text - the code or link to place on the clipboard.
-   * @param setFlag - the copied-provider state setter of that button.
-   */
-  const copyForProvider = useCallback((
-    provider: SubscriptionProvider,
-    text: string,
-    setFlag: Dispatch<SetStateAction<SubscriptionProvider | undefined>>,
-  ): void => {
-    void navigator.clipboard?.writeText(text).then(() => {
+  const copyDeviceCode = useCallback((provider: SubscriptionProvider, userCode: string): void => {
+    void navigator.clipboard?.writeText(userCode).then(() => {
       if (!mountedRef.current) return
-      setFlag(provider)
+      setCopiedCode(provider)
       setTimeout(() => {
         if (mountedRef.current) {
-          setFlag(current => current === provider ? undefined : current)
+          setCopiedCode(current => current === provider ? undefined : current)
         }
       }, 1500)
     }).catch(() => undefined)
@@ -1317,13 +1085,17 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
     let alive = true
     void callSubscriptionsAuth<ProxyConfigView>(rpc, 'proxyGet', {}).then((view) => {
       if (!alive) return
+      preview.proxy = proxySummary(view)
       setProxy(view)
       setProxyLoadError(undefined)
     }).catch((error) => {
-      if (alive) setProxyLoadError(messageOf(error))
+      if (alive) {
+        delete preview.proxy
+        setProxyLoadError(messageOf(error))
+      }
     })
     return () => { alive = false }
-  }, [rpc])
+  }, [rpc, preview])
 
   useEffect(() => {
     if (!proxyOpen) return
@@ -1336,6 +1108,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
 
   const openProxyDialog = useCallback((): void => {
     if (proxy === undefined) return
+    setProxyAuto(proxy.mode === 'auto')
     setProxyEnabled(proxy.enabled)
     setProxyUrl(proxy.url)
     setProxyUsername(proxy.username ?? '')
@@ -1352,13 +1125,16 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
     setProxySaving(true)
     setProxyMessage(undefined)
     try {
+      const mode = proxyAuto ? 'auto' : proxyEnabled ? 'manual' : 'off'
       const view = await callSubscriptionsAuth<ProxyConfigView>(rpc, 'proxySet', {
-        enabled: proxyEnabled,
+        mode,
+        enabled: mode !== 'off',
         url: proxyUrl.trim(),
         username: proxyUsername,
         ...proxyClearPassword ? { password: null } : proxyPassword !== '' ? { password: proxyPassword } : {},
         bypass: proxyBypass.split(/[,\n]/).map(entry => entry.trim()).filter(entry => entry !== ''),
       })
+      preview.proxy = proxySummary(view)
       setProxy(view)
       setProxyLoadError(undefined)
       setProxyMessage({ tone: 'success', text: t('proxySaved') })
@@ -1368,7 +1144,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
     } finally {
       setProxySaving(false)
     }
-  }, [rpc, proxyEnabled, proxyUrl, proxyUsername, proxyPassword, proxyClearPassword, proxyBypass, t])
+  }, [rpc, preview, proxyAuto, proxyEnabled, proxyUrl, proxyUsername, proxyPassword, proxyClearPassword, proxyBypass, t])
 
   const testProxy = useCallback(async (): Promise<void> => {
     if (rpc === undefined || proxyTesting) return
@@ -1377,87 +1153,123 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
     try {
       // Test the dialog's current inputs (they do not need to be saved first);
       // the host builds a throwaway agent for the probe.
-      setProxyTestResult(await callSubscriptionsAuth<ProxyTestResult>(rpc, 'proxyTest', {
-        proxy: {
-          url: proxyUrl.trim(),
-          ...proxyUsername.trim() !== '' ? { username: proxyUsername.trim() } : {},
-          ...proxyPassword !== '' ? { password: proxyPassword } : {},
-        },
-      }))
+      // In auto mode there is no URL to draft: probe the stored config, whose
+      // route the host resolves through the operating system.
+      setProxyTestResult(await callSubscriptionsAuth<ProxyTestResult>(rpc, 'proxyTest', proxyAuto
+        ? {}
+        : {
+            proxy: {
+              url: proxyUrl.trim(),
+              ...proxyUsername.trim() !== '' ? { username: proxyUsername.trim() } : {},
+              ...proxyPassword !== '' ? { password: proxyPassword } : {},
+            },
+          }))
     } catch (error) {
       setProxyTestResult({ ok: false, viaProxy: false, error: messageOf(error) })
     } finally {
       setProxyTesting(false)
     }
-  }, [rpc, proxyTesting, proxyUrl, proxyUsername, proxyPassword])
+  }, [rpc, proxyTesting, proxyAuto, proxyUrl, proxyUsername, proxyPassword])
 
-  if (rpc === undefined) {
-    return <p style={styles.intro}>{t('unavailable')}</p>
-  }
+  const displayedProxy = proxy ?? preview.proxy
 
-  return (
-    <div style={styles.section}>
-      <p style={styles.intro}>{t('intro')}</p>
-      <div style={styles.proxyCard}>
-        <div style={styles.cardHeader}>
-          <span style={{
-            ...styles.dot,
-            background: proxy?.enabled === true
-              ? 'var(--dsw-alias-state-success-primary)'
-              : 'var(--dsw-alias-label-dimmed)',
-          }} />
-          <span style={styles.name}>{t('proxyTitle')}</span>
-          <button
-            type="button"
-            style={{ ...styles.button, marginLeft: 'auto', flexShrink: 0 }}
-            onClick={openProxyDialog}
-          >
-            {t('proxyConfigure')}
-          </button>
-        </div>
-        <p style={styles.statusLine}>{proxyStatusText(t, proxy, proxyLoadError)}</p>
-      </div>
-      <div style={styles.separator} />
-      {PROVIDERS.map(({ id, name }) => {
-        const status = statuses[id]
+  const providerPanels = sortedProviders.map(({ id, name }) => {
+        const status = displayedStatuses[id]
         const busy = status?.busy === true
         const deviceCode = deviceCodes[id]
-        const authorizeUrl = authorizeUrls[id]
         const accounts = status?.accounts ?? []
-        const error = errorLine(errorLines, id)
         return (
-          <div key={id} style={styles.card}>
-            <div style={styles.cardHeader}>
-              <span style={{ ...styles.dot, background: dotColor(status) }} />
-              <span style={styles.name}>{name}</span>
+          <div key={id} role="tabpanel" data-subscription-provider={id} id={`${tabIdPrefix}-panel-${id}`}
+            aria-labelledby={`${tabIdPrefix}-tab-${id}`} hidden={activeProvider !== id} tabIndex={0}>
+          <fieldset disabled={statusPending} aria-busy={statusPending && errors[id] === undefined} className="dsh-subscription-settings-card" style={{ ...styles.card, minWidth: 0, margin: 0 }}>
+            <div className="dsh-subscription-provider-header">
+              <div className="dsh-subscription-provider-identity">
+                <div style={{ ...styles.cardHeader, flexWrap: 'wrap' }}>
+                  <span style={{ ...styles.dot, background: dotColor(status) }} />
+                  <span style={styles.name}>{status?.displayName || name}</span>
+                  {status?.displayName && <small style={styles.statusLine}>{name}</small>}
+                  <ClientVersionTag clientVersion={status?.clientVersion} t={t} />
+                </div>
+                <p style={styles.statusLine}>{statusText(t, status)}{showingPreview && ` · ${t('checking')}`}</p>
+              </div>
+              <div className="dsh-subscription-provider-actions">
+                  {!busy && id !== 'qwen' && accounts.length === 0 && (
+                    <button type="button" onClick={() => { void login(id) }}>
+                      {t('login')}
+                    </button>
+                  )}
+                  {!busy && accounts.length > 0 && id === 'claude' && (
+                    <>
+                      <div className="dsh-subscription-add-account">
+                        <SettingHelp title={t('addAccountOAuth')} hint={t('addAccountHint')} t={t} />
+                        <button type="button" onClick={() => { void login(id, 'oauth') }}>
+                          <ProviderActionIcon icon="add" />{t('addAccountOAuth')}
+                        </button>
+                      </div>
+                      <button type="button" onClick={() => { void login(id, 'keychain') }}>
+                        {t('addAccountKeychain')}
+                      </button>
+                    </>
+                  )}
+                  {!busy && accounts.length > 0 && id !== 'claude' && id !== 'qwen' && (
+                    <div className="dsh-subscription-add-account">
+                      <SettingHelp title={t('addAccount')} hint={t('addAccountHint')} t={t} />
+                      <button type="button" onClick={() => { void login(id) }}>
+                        <ProviderActionIcon icon="add" />{t('addAccount')}
+                      </button>
+                    </div>
+                  )}
+                  {/* 与同排其它按钮一致：登录/取消进行中不开第二个写配置的弹窗。 */}
+                  {!busy && <button type="button" aria-haspopup="dialog"
+                    onClick={() => setManagedProvider({ id, name })}>
+                    <ProviderActionIcon icon="manage" />{t('accountsManage')}
+                  </button>}
+                  {busy && (
+                    <button type="button" onClick={() => { void cancel(id) }}>
+                      {t('cancel')}
+                    </button>
+                  )}
+              </div>
             </div>
-            <p style={styles.statusLine}>{statusText(t, status)}</p>
-            {status?.unavailable !== undefined && (
-              <p style={styles.accountStateWarning}>{t('providerUnavailableHostIncompatible')}</p>
+            {!busy && id === 'qwen' && (
+              <>
+                <div style={styles.manualRow}>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    style={styles.manualInput}
+                    value={qwenKeyDraft}
+                    placeholder={t('qwenKeyPlaceholder')}
+                    onChange={event => setQwenKeyDraft(event.target.value)}
+                  />
+                  <button type="button" disabled={qwenKeyDraft.trim() === ''} onClick={() => { void saveQwenKey() }}>
+                    {accounts.length > 0 ? t('qwenKeyChange') : t('qwenKeySave')}
+                  </button>
+                </div>
+                <p style={styles.statusLine}>
+                  {status?.quotaLinked === true ? t('qwenQuotaLinked') : t('qwenKeyHint')}
+                </p>
+              </>
             )}
-            {status?.lastError !== undefined && (
-              <p style={styles.statusLine}>{providerFailureLine(status.lastError, t)}</p>
+            {id === 'google-ai-ultra' && <GoogleOAuthSettings status={status} rpc={rpc} t={t} refresh={refresh} />}
+            {status?.detail !== undefined && status.detail !== '' && (
+              <p style={styles.statusLine}>{status.detail}</p>
             )}
-            {error !== undefined && <p style={styles.errorLine}>{error}</p>}
+            {errors[id] !== undefined && <p style={styles.errorLine}>{errors[id]}</p>}
             {accounts.map((account) => {
               const usageKey = `${id}:${account.key}`
-              const entry = cache.usage[usageKey]
-              const usage = entry?.usage
-              const usageError = entry?.error
-              const usageBusy = cache.loading[usageKey] === true
+              const usage = usages[usageKey] ?? (showingPreview ? readUsageCache(rpc, usageKey) : undefined)
+              const shownWindows = usage?.windows ?? []
+              const usageError = usageErrors[usageKey]
               const display = account.account ?? account.key
-              const stateLines = accountStateLines(account, t)
-              // The only accounts whose ownership is a choice are the externally sourced ones:
-              // both external modes read Claude Code's store, and moving between them is a
-              // setting rather than a new authorization.
-              const ownership = account.credentialOwnership
-              const ownershipSwitchable = ownership !== undefined && ownership.external
-              // Providers without a usage endpoint answer supported:false — no block.
-              // The block also appears while the account's first local read runs,
-              // so a listed account never renders without its usage region.
-              const showUsage = usage?.supported !== false && (entry !== undefined || usageBusy)
-              const alert = usageAlert(id, usage?.windows, usage?.rateLimit, usage?.pool)
-              const cacheNote = usageCacheNote(entry, t)
+              const now = Date.now()
+              const sortedCredits = [...(usage?.resetCredits ?? [])].sort((a, b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity))
+              const balance = creditBalanceText(usage?.credits, t)
+              const resetCount = sortedCredits.length === 1 ? t('resetCreditAvailable') : t('resetCreditsAvailable', { count: sortedCredits.length })
+              const nextReset = resetActionTarget(sortedCredits, now)
+              const resetBlock = usage ? resetActionBlock(usage, now) : 'resetUseRefresh'
+              const resetDisabled = resetBusy || resetBlock !== undefined
+              const showUsage = usage !== undefined || usageError !== undefined || usageLoading[usageKey] === true
               return (
                 <div key={account.key} style={styles.accountRow}>
                   <div style={styles.accountHeader}>
@@ -1477,38 +1289,14 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
                     )}
                     {account.expiresAt !== undefined && (
                       <span style={styles.statusLine}>
-                        {t('accountExpires', { date: formatDateTime(t, account.expiresAt) })}
+                        {t('accountExpires', { date: new Date(account.expiresAt).toLocaleString() })}
                       </span>
                     )}
-                    <button
-                      type="button"
-                      style={{ ...styles.button, marginLeft: 'auto', flexShrink: 0 }}
-                      onClick={() => { void logout(id, account.key, display, name) }}
-                    >
-                      {t('logout')}
-                    </button>
+                    <AccountAuthActions provider={id} account={account} busy={busy} t={t}
+                      onQuotaLogin={() => { void login('qwen', undefined, account.key) }}
+                      onLogout={revoke => { void logout(id, account.key, display, name, revoke) }}
+                    />
                   </div>
-                  <AccountStateLines lines={stateLines} t={t} />
-                  {ownershipSwitchable && (
-                    <div style={styles.actions}>
-                      <button
-                        type="button"
-                        style={styles.button}
-                        onClick={() => {
-                          void setOwnership(
-                            id,
-                            account.key,
-                            display,
-                            ownership.mode === 'legacy-writeback' ? 'read-only-import' : 'legacy-writeback',
-                          )
-                        }}
-                      >
-                        {ownership.mode === 'legacy-writeback'
-                          ? t('ownershipUseReadOnly')
-                          : t('ownershipUseLegacy')}
-                      </button>
-                    </div>
-                  )}
                   {showUsage && (
                     <div style={styles.usage}>
                       <div style={styles.usageHeader}>
@@ -1516,120 +1304,100 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
                         {usage?.plan !== undefined && (
                           <span style={styles.usagePlan}>{t('usagePlan', { plan: usage.plan })}</span>
                         )}
-                        <button
-                          type="button"
-                          style={{ ...styles.usageRefresh, ...usageBusy ? { opacity: 0.5, cursor: 'default' } : {} }}
-                          disabled={usageBusy}
-                          aria-label={t('usageRefreshAccount', { account: display })}
-                          onClick={() => { loadUsage(id, account.key, 'force') }}
-                        >
-                          {t('usageRefresh')}
-                        </button>
+                        {usage?.supported !== false && <ProviderRefreshButton label={t('usageRefresh')}
+                          disabled={usageLoading[usageKey] === true} onClick={() => { void loadUsage(id, account.key, true) }} />}
                       </div>
-                      {alert !== undefined && (
-                        <p style={styles.errorLine}>
-                          {t(usageAlertKey(alert))}
-                          {alert.resetsAt !== undefined
-                            && ` · ${t('usageResets', { date: formatDateTime(t, alert.resetsAt) })}`}
+                      {usage && usage.supported !== false && <UsageFreshness usage={usage} t={t} />}
+                      {usage?.supported === false && (
+                        <p style={styles.statusLine}>
+                          {t(id === 'qwen' ? 'qwenUsageNote' : 'quotaUnsupported')}
                         </p>
-                      )}
-                      {usageError !== undefined && (
-                        <p style={styles.errorLine}>{t('usageError', { message: usageError })}</p>
                       )}
                       {usage === undefined && usageError === undefined && (
                         <p style={styles.statusLine}>{t('usageLoading')}</p>
                       )}
-                      {usage?.windows !== undefined && usage.windows.length === 0 && usage.cache?.state !== 'missing' && (
-                        <p style={styles.statusLine}>{t('usageEmpty')}</p>
+                      {usageError !== undefined && (
+                        <p style={styles.errorLine}>{t('usageError', { message: usageError })}</p>
                       )}
-                      {(usage?.windows ?? []).map((window, index) => {
-                        const percent = Math.min(100, Math.max(0, window.usedPercent))
+                      {shownWindows.map((window, index) => {
+                        const percent = quotaPercent(window.usedPercent, quotaMode, window.kind)
                         return (
                           <div key={index} style={styles.usageRow}>
                             <div style={styles.usageMeta}>
                               <span>{usageWindowLabel(t, window)}</span>
-                              <span>
-                                {`${String(Math.round(percent))}%`}
+                              <span style={{ color: usageBarColor(window.usedPercent) }}>
+                                {quotaText(window.usedPercent, quotaMode, t, window.kind)}
                                 {window.resetsAt !== undefined
-                                  && ` · ${t('usageResets', { date: formatDateTime(t, window.resetsAt) })}`}
+                                  && ` · ${t('usageResets', { date: new Date(window.resetsAt).toLocaleString() })}${window.resetsAt <= quotaNow ? ` · ${t('quotaExpiredWindow')}` : ''}`}
                               </span>
                             </div>
-                            <div style={styles.usageTrack}>
-                              <div style={{ ...styles.usageFill, width: `${String(percent)}%`, background: usageBarColor(percent) }} />
+                            <div style={styles.usageTrack} aria-hidden>
+                              <div style={{ ...styles.usageFill, width: `${percent ?? 0}%`, background: usageBarColor(window.usedPercent) }} />
                             </div>
                           </div>
                         )
                       })}
-                      {cacheNote !== undefined && <p style={styles.statusLine}>{cacheNote}</p>}
-                      {id === 'codex' && usage?.resetCredits !== undefined && (
-                        <ResetCredits
-                          rpc={rpc}
-                          t={t}
-                          accountKey={account.key}
-                          accountLabel={display}
-                          availableCount={usage.resetCredits.availableCount}
-                          onChanged={() => { loadUsage(id, account.key, 'force') }}
-                        />
+                      {id === 'google-ai-ultra' && usage && usageError === undefined && !quotaIsStale(usage)
+                        && <GoogleModelUsage models={usage.googleModelUsages} t={t} />}
+                      {(balance !== undefined || usage?.resetCredits !== undefined || (resetAccount === account.key && !!resetMessage)) && (
+                        <div className="subscriptions-credit-summary" style={styles.statusLine}>
+                          {sortedCredits.length > 0 ? (
+                            <details className="subscriptions-reset-credits">
+                              <summary>
+                                {balance !== undefined && <span>{balance}</span>}
+                                <span className="subscriptions-reset-count">
+                                  <span>{resetCount}</span>
+                                  <span className="subscriptions-reset-disclosure">
+                                    <span className="subscriptions-reset-expand">{t('modelsExpand')}</span>
+                                    <span className="subscriptions-reset-collapse">{t('modelsCollapse')}</span>
+                                    <svg aria-hidden="true" width="12" height="12" viewBox="0 0 16 16">
+                                      <path d="m4 6 4 4 4-4" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                                    </svg>
+                                  </span>
+                                </span>
+                              </summary>
+                              <div className="subscriptions-reset-list">
+                                {sortedCredits.map((credit, index) => (
+                                  <div key={credit.id?.trim() ? credit.id : index} className="subscriptions-reset-row">
+                                    <span>{credit.expiresAt === undefined ? t('resetCreditExpiryUnknown') : t('resetCreditExpires', { date: new Date(credit.expiresAt).toLocaleString() })}</span>
+                                    {id === 'codex' && credit === nextReset && (
+                                      <button type="button" aria-disabled={resetDisabled}
+                                        title={t(resetBusy ? 'resetUseChecking' : resetBlock ?? 'resetUseReady')}
+                                        style={{ height: 22, minHeight: 22, padding: '0 7px',
+                                          opacity: resetDisabled ? 0.35 : 1, cursor: resetDisabled ? 'not-allowed' : 'pointer' }}
+                                        onClick={() => { if (!resetDisabled) void prepareReset(account.key) }}>
+                                        {resetBusy && resetAccount === account.key ? t('resetUseChecking') : t('resetUseButton')}
+                                      </button>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            </details>
+                          ) : (balance !== undefined || usage?.resetCredits !== undefined) && <div className="subscriptions-credit-line">
+                            {balance !== undefined && <span>{balance}</span>}
+                            {usage?.resetCredits !== undefined && <span className="subscriptions-reset-count">{resetCount}</span>}
+                          </div>}
+                          {resetAccount === account.key && resetMessage && <p role="status" style={styles.statusLine}>{resetMessage}</p>}
+                        </div>
+                      )}
+                      {usage?.resetCreditsError !== undefined && (
+                        <p style={styles.errorLine}>{t('resetCreditsError', { message: usage.resetCreditsError })}</p>
                       )}
                     </div>
                   )}
                 </div>
               )
             })}
-            <div style={styles.actions}>
-              {!busy && accounts.length === 0 && (
-                <button type="button" style={styles.button} onClick={() => { void login(id) }}>
-                  {t('login')}
-                </button>
-              )}
-              {!busy && accounts.length === 0 && id === 'claude' && (
-                <button type="button" style={styles.button} onClick={() => { void login(id, 'manual') }}>
-                  {t('addAccountOtherDevice')}
-                </button>
-              )}
-              {!busy && accounts.length > 0 && id === 'claude' && (
-                <>
-                  <button type="button" style={styles.button} onClick={() => { void login(id, 'oauth') }}>
-                    {t('addAccountOAuth')}
-                  </button>
-                  <button type="button" style={styles.button} onClick={() => { void login(id, 'manual') }}>
-                    {t('addAccountOtherDevice')}
-                  </button>
-                  <button type="button" style={styles.button} onClick={() => { void login(id, 'keychain') }}>
-                    {t('addAccountKeychain')}
-                  </button>
-                </>
-              )}
-              {!busy && accounts.length > 0 && id !== 'claude' && (
-                <button type="button" style={styles.button} onClick={() => { void login(id) }}>
-                  {t('addAccount')}
-                </button>
-              )}
-              <button type="button" style={styles.button} aria-haspopup="dialog"
-                onClick={() => setManagedProvider({ id, name })}>
-                {t('accountsManage')}
-              </button>
-              {busy && (
-                <button type="button" style={styles.button} onClick={() => { void cancel(id) }}>
-                  {t('cancel')}
-                </button>
-              )}
-            </div>
-            {!busy && accounts.length > 0 && (
-              <p style={styles.statusLine}>{t('addAccountHint')}</p>
-            )}
-
             {busy && deviceCode !== undefined && (
               <div style={styles.deviceCode}>
                 <span style={styles.statusLine}>{t('deviceCodePrompt')}</span>
                 <span style={styles.deviceCodeText}>{deviceCode.userCode}</span>
                 <div style={styles.actions}>
-                  <button type="button" style={styles.button} onClick={() => { copyForProvider(id, deviceCode.userCode, setCopiedCode) }}>
+                  <button type="button" onClick={() => { copyDeviceCode(id, deviceCode.userCode) }}>
                     {copiedCode === id ? t('deviceCodeCopied') : t('deviceCodeCopy')}
                   </button>
                   <button
                     type="button"
-                    style={styles.button}
                     onClick={() => { window.open(deviceCode.verificationUrl, '_blank', 'noopener') }}
                   >
                     {t('deviceCodeOpenPage')}
@@ -1637,53 +1405,171 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
                 </div>
               </div>
             )}
-            {busy && authorizeUrl !== undefined && (
-              <div style={styles.deviceCode}>
-                <ol style={styles.manualSteps}>
-                  <li style={styles.statusLine}>{t('otherDeviceStepOpen')}</li>
-                  <li style={styles.statusLine}>{t('otherDeviceStepApprove')}</li>
-                  <li style={styles.statusLine}>{t('otherDeviceStepPaste')}</li>
-                </ol>
-                <span style={styles.authorizeUrl}>{authorizeUrl}</span>
-                <div style={styles.actions}>
-                  <button type="button" style={styles.button} onClick={() => { copyForProvider(id, authorizeUrl, setCopiedUrl) }}>
-                    {copiedUrl === id ? t('otherDeviceLinkCopied') : t('otherDeviceCopyLink')}
-                  </button>
-                </div>
-              </div>
-            )}
-            {busy && deviceCode === undefined && (
+            {busy && deviceCode === undefined && MANUAL_CALLBACK_PROVIDERS.has(id) && (
               <details style={styles.manual}>
                 <summary>{t('manualSummary')}</summary>
                 <div style={styles.manualRow}>
                   <input
                     style={styles.manualInput}
                     value={manualDrafts[id]}
-                    placeholder={t('manualPlaceholder')}
+                    placeholder={t(id === 'google-ai-ultra' ? 'googleCallbackHint' : 'manualPlaceholder')}
                     onChange={event => setManualDrafts(prev => ({ ...prev, [id]: event.target.value }))}
                   />
-                  <button type="button" style={styles.button} onClick={() => { void submitManual(id) }}>
+                  <button type="button" onClick={() => { void submitManual(id) }}>
                     {t('submit')}
                   </button>
                 </div>
               </details>
             )}
+          </fieldset>
           </div>
         )
-      })}
+      })
+
+  const proxyCardNode = (
+    <div
+      className={embedded ? 'dsh-subscription-settings-card' : undefined}
+      style={embedded ? { ...styles.card, padding: '14px 16px', gap: 8 } : styles.proxyCard}
+    >
+      <div style={styles.cardHeader}>
+        <span style={{
+          ...styles.dot,
+          background: displayedProxy?.enabled === true
+            ? 'var(--dsw-alias-state-success-primary)'
+            : 'var(--dsw-alias-label-dimmed)',
+        }} />
+        <span style={styles.name}>{t('proxyTitle')}</span>
+        <button
+          type="button"
+          style={{ marginLeft: 'auto', flexShrink: 0 }}
+          disabled={proxy === undefined}
+          onClick={openProxyDialog}
+        >
+          {t('proxyConfigure')}
+        </button>
+      </div>
+      <p style={styles.statusLine}>{proxyStatusText(t, displayedProxy, proxyLoadError)}</p>
+    </div>
+  )
+
+  const cooldownSetting = poolCooldown === undefined ? null : (
+    <PoolCooldownSetting t={t} enabled={poolCooldown} busy={poolCooldownBusy || rpc === undefined}
+      failed={poolCooldownFailed} onChange={togglePoolCooldown} />
+  )
+
+  const providerTabsNode = (
+    <SubscriptionTabs prefix={tabIdPrefix} label={t('providerTabs')} active={activeProvider}
+      scrollLeftLabel={t('scrollProvidersLeft')} scrollRightLabel={t('scrollProvidersRight')}
+      onSelect={setSelectedProvider} tabRefs={tabRefs} tabs={sortedProviders.map(({ id, name }) => {
+        const status = displayedStatuses[id]
+        const displayName = status?.displayName || name
+        return { key: id, id, label: displayName, provider: id,
+          ariaLabel: displayName + ' — ' + statusText(t, status),
+          content: <><span aria-hidden="true" style={{ ...styles.dot, background: dotColor(status) }} />{displayName}</> }
+      })} />
+  )
+
+  return (
+    <div
+      className={embedded ? 'dsh-subscriptions-settings dsh-subscriptions-settings-embedded' : 'dsh-subscriptions-settings'}
+      style={embedded ? { ...styles.section, maxWidth: 'none', width: '100%' } : styles.section}
+    >
+      <style>{providerSettingsCss}</style>
+      <p style={styles.intro}>{t('intro')}</p>
+      {!hideUsageHint && <p style={styles.statusLine}>{t('usageSettingsHint')}</p>}
+      {embedded ? (
+        <>
+          <div className="dsh-subscription-provider-area">
+            {providerTabsNode}
+          </div>
+          <div className="dsh-subscriptions-embedded-grid">
+            <div className="dsh-subscriptions-embedded-main">
+              {providerPanels}
+            </div>
+            <aside className="dsh-subscriptions-embedded-aside">
+              <UsageBadgeDisplaySetting t={t} onOpenUsageDashboard={openDashboard} />
+              {cooldownSetting}
+              {proxyCardNode}
+            </aside>
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="dsh-subscription-provider-area">
+            {providerTabsNode}
+            {providerPanels}
+          </div>
+          <div style={styles.separator} />
+          <UsageBadgeDisplaySetting t={t} onOpenUsageDashboard={openDashboard} />
+          {cooldownSetting}
+          {proxyCardNode}
+        </>
+      )}
       {managedProvider && <ProviderAccountManager provider={managedProvider.id} name={managedProvider.name}
-        rpc={rpc} t={t} onClose={() => setManagedProvider(undefined)} />}
+        rpc={rpc} t={t} accountsVersion={JSON.stringify((statuses[managedProvider.id]?.accounts ?? []).map(account => account.key).sort())}
+        onClose={() => { setManagedProvider(undefined); void refresh() }} />}
+      <style>{'.subscriptions-reset-dialog::backdrop { background: var(--dsw-alias-bg-mask-1, #0006); backdrop-filter: var(--dsw-mask-blur, none); }'}</style>
+      <dialog ref={resetDialogRef} className="subscriptions-reset-dialog"
+        aria-labelledby="subscriptions-reset-title" onCancel={() => setResetConfirmation(undefined)}
+        onClose={() => setResetConfirmation(undefined)}
+        style={{ ...styles.modal, display: resetConfirmation ? 'flex' : 'none', margin: 'auto', color: 'var(--dsw-alias-label-primary)' }}>
+        {resetConfirmation && <>
+          <h3 id="subscriptions-reset-title" style={{ ...styles.modalTitle, margin: 0 }}>{t('resetUseConfirmTitle')}</h3>
+          <p style={{ ...styles.statusLine, overflowWrap: 'anywhere' }}>{statuses.codex?.accounts.find(a => a.key === resetConfirmation.account)?.account ?? resetConfirmation.account}</p>
+          {resetConfirmationPercents(resetConfirmation).map(row => (
+            <div key={row.labelKey} style={{ ...styles.usageMeta, gap: 12 }}>
+              <span>{t(row.labelKey)}</span><strong>{quotaText(row.usedPercent, 'used', t)}</strong>
+            </div>
+          ))}
+          <div style={styles.usageMeta}>
+            <span>{resetConfirmation.creditExpiresAt === undefined ? t('resetCreditExpiryUnknown') : t('resetCreditExpires', { date: new Date(resetConfirmation.creditExpiresAt).toLocaleString() })}</span>
+          </div>
+          <p style={{ ...styles.statusLine, margin: '4px 0' }}>{t(resetConfirmationWarningKey(resetConfirmation))}</p>
+          <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', fontSize: 12 }}>
+            <input type="checkbox" checked={resetAcknowledged} onChange={e => setResetAcknowledged(e.target.checked)} />
+            {t('resetUseAcknowledge')}
+          </label>
+          <div className="dsh-subscription-dialog-actions" style={{ ...styles.actions, justifyContent: 'flex-end', marginTop: 8 }}>
+            <button type="button" autoFocus onClick={() => setResetConfirmation(undefined)}>{t('cancel')}</button>
+            <button type="button" className="dsh-subscription-primary"
+              style={{ opacity: resetAcknowledged ? 1 : 0.35, cursor: resetAcknowledged ? 'pointer' : 'not-allowed' }}
+              disabled={!resetAcknowledged || resetBusy}
+              onClick={() => { void consumeReset() }}>{t('resetUseConfirm')}</button>
+          </div>
+        </>}
+      </dialog>
       {proxyOpen && (
         <div style={styles.modalOverlay} onClick={() => setProxyOpen(false)}>
           <div style={styles.modal} onClick={event => event.stopPropagation()}>
             <div style={styles.modalHeader}>
               <span style={styles.modalTitle}>{t('proxyDialogTitle')}</span>
-              <button type="button" style={{ ...styles.button, marginLeft: 'auto' }} onClick={() => setProxyOpen(false)}>
+              <button type="button" style={{ marginLeft: 'auto' }} onClick={() => setProxyOpen(false)}>
                 {t('proxyDialogClose')}
               </button>
             </div>
             <label style={styles.proxyCheck}>
-              <input type="checkbox" checked={proxyEnabled} onChange={event => setProxyEnabled(event.target.checked)} />
+              <input
+                type="checkbox"
+                checked={proxyAuto}
+                onChange={event => setProxyAuto(event.target.checked)}
+              />
+              <span>{t('proxyAuto')}</span>
+            </label>
+            <p style={styles.proxyHint}>{t('proxyAutoHint')}</p>
+            {proxyAuto && proxy?.system !== undefined && (
+              <p style={styles.proxyHint}>
+                {proxy.system.found
+                  ? t('proxyAutoDetected', { url: proxy.system.url ?? '' })
+                  : t('proxyAutoNotFound', { source: proxy.system.source })}
+              </p>
+            )}
+            <label style={{ ...styles.proxyCheck, opacity: proxyAuto ? 0.5 : 1 }}>
+              <input
+                type="checkbox"
+                checked={proxyEnabled}
+                disabled={proxyAuto}
+                onChange={event => setProxyEnabled(event.target.checked)}
+              />
               <span>{t('proxyEnabled')}</span>
             </label>
             <label style={styles.proxyField}>
@@ -1691,6 +1577,7 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
               <input
                 style={styles.proxyInput}
                 value={proxyUrl}
+                disabled={proxyAuto}
                 placeholder={t('proxyUrlPlaceholder')}
                 onChange={event => setProxyUrl(event.target.value)}
               />
@@ -1751,10 +1638,9 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
                   : t('proxyTestFail', { message: proxyTestResult.error ?? '' })}
               </p>
             )}
-            <div style={styles.proxyActions}>
+            <div className="dsh-subscription-dialog-actions" style={styles.proxyActions}>
               <button
                 type="button"
-                style={{ ...styles.button, ...proxyTesting ? { opacity: 0.5, cursor: 'default' } : {} }}
                 disabled={proxyTesting}
                 onClick={() => { void testProxy() }}
               >
@@ -1762,13 +1648,13 @@ export function SubscriptionsSection(props: SubscriptionsSectionProps) {
               </button>
               <button
                 type="button"
-                style={{ ...styles.button, ...proxySaving ? { opacity: 0.5, cursor: 'default' } : {} }}
+                className="dsh-subscription-primary"
                 disabled={proxySaving}
                 onClick={() => { void saveProxy() }}
               >
                 {proxySaving ? t('proxySaving') : t('proxySave')}
               </button>
-              <button type="button" style={styles.button} onClick={() => setProxyOpen(false)}>
+              <button type="button" onClick={() => setProxyOpen(false)}>
                 {t('proxyCancel')}
               </button>
             </div>

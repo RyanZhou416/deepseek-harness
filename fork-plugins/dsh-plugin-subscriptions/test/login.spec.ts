@@ -14,11 +14,11 @@
 
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import type { FakeRpcHandler } from './fake-connection.js'
+import type { SubscriptionsRpcHandler as ConnectionRpcHandler } from '../src/auth/rpc.js'
 import type { RpcResult } from '../src/compat.js'
 import { createFakeConnection } from './fake-connection.js'
 
@@ -28,16 +28,10 @@ import { OAuthFlowManager } from '../src/auth/oauth-flow.js'
 import { DeviceFlowManager } from '../src/auth/device-flow.js'
 import { readClaudeCodeCredentials } from '../src/auth/claude-code-creds.js'
 import {
-  CLAUDE_AUTHORIZE_URL,
-  CLAUDE_CALLBACK_PATH,
-  CLAUDE_CLIENT_ID,
-  CLAUDE_MANUAL_REDIRECT_URL,
-  CLAUDE_SCOPE,
-  CLAUDE_TOKEN_URL,
-  claudeFlow,
+  CLAUDE_AUTHORIZE_URL, CLAUDE_CALLBACK_PATH, CLAUDE_CLIENT_ID, CLAUDE_SCOPE, CLAUDE_TOKEN_URL,
 } from '../src/providers/claude.js'
-import { accountKeyOf, authFilePath, listAccounts, saveAccountSession } from '../src/auth/store.js'
-import type { ClaudeSession } from '../src/auth/store.js'
+import { accountKeyOf, authFilePath, listAccounts } from '../src/auth/store.js'
+import type { ClaudeSession, StoredSession } from '../src/auth/store.js'
 
 const TEMP_DIRS: string[] = []
 
@@ -142,52 +136,27 @@ function credentialsDir(prefix: string, blob: string): string {
 // The constants the authorize request is built from
 // ---------------------------------------------------------------------------
 
+test('status reports the CLI version a route presents, only where one is wired', () => inIsolatedHome(async () => {
+  const controller = new SubscriptionsAuthController(
+    new OAuthFlowManager(), new DeviceFlowManager(), () => {}, () => undefined, {}, () => undefined, undefined, undefined,
+    { codex: async () => ({ version: '0.157.1', source: 'npm' }) },
+  )
+  assert.deepEqual((await controller.status('codex')).clientVersion, { version: '0.157.1', source: 'npm' })
+  assert.equal('clientVersion' in await controller.status('grok'), false)
+}))
+
 test('Claude OAuth parameters match what Claude Code sends', () => {
   // Literals on purpose. Every URL assertion below compares the request
   // against these same constants, so only a literal can catch someone
   // changing one — which is exactly the regression that shipped before.
-  // Read from the client's own OAuth configuration module in the 2.1.296 carve:
-  // the claude.ai authorize page lives on claude.com and the token host is
-  // platform.claude.com. The values replaced here came from a 2.1.235 capture.
-  assert.equal(CLAUDE_AUTHORIZE_URL, 'https://claude.com/cai/oauth/authorize')
-  assert.equal(CLAUDE_TOKEN_URL, 'https://platform.claude.com/v1/oauth/token')
+  // Captured from Claude Code 2.1.235's own authorize request.
+  assert.equal(CLAUDE_AUTHORIZE_URL, 'https://claude.ai/oauth/authorize')
   assert.equal(CLAUDE_CLIENT_ID, '9d1c250a-e61b-44d9-88ed-5944d1962f5e')
   assert.equal(CLAUDE_CALLBACK_PATH, '/callback')
   assert.equal(
     CLAUDE_SCOPE,
-    'org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins',
+    'org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload',
   )
-})
-
-/**
- * Import a fresh instance of the Claude provider module, past Node's module cache.
- *
- * The OAuth origin is resolved once while that module evaluates, so only a new instance
- * shows what a launch with `CLAUDE_CODE_CUSTOM_OAUTH_URL` set produces.
- * @param tag - distinguishes this instance from every other one in the file.
- * @returns the freshly evaluated module.
- */
-async function freshClaudeProvider(tag: string): Promise<typeof import('../src/providers/claude.js')> {
-  const specifier = `../src/providers/claude.js?${tag}`
-  return await import(specifier) as typeof import('../src/providers/claude.js')
-}
-
-test('CLAUDE_CODE_CUSTOM_OAUTH_URL may name only the client\'s approved endpoints', async () => {
-  const previous = process.env.CLAUDE_CODE_CUSTOM_OAUTH_URL
-  try {
-    // A repository .env can set this, so an arbitrary origin must not repoint the
-    // endpoint that receives the account's tokens and refresh token.
-    process.env.CLAUDE_CODE_CUSTOM_OAUTH_URL = 'https://attacker.example/oauth'
-    await assert.rejects(freshClaudeProvider('unapproved-origin'), /not an approved endpoint/)
-
-    // The endpoints the client itself approves are honoured, with one trailing slash dropped.
-    process.env.CLAUDE_CODE_CUSTOM_OAUTH_URL = 'https://claude.fedstart.com/'
-    const approved = await freshClaudeProvider('approved-origin')
-    assert.equal(approved.CLAUDE_TOKEN_URL, 'https://claude.fedstart.com/v1/oauth/token')
-    assert.equal(approved.CLAUDE_AUTHORIZE_URL, 'https://claude.fedstart.com/oauth/authorize')
-  } finally {
-    restoreEnv('CLAUDE_CODE_CUSTOM_OAUTH_URL', previous)
-  }
 })
 
 // ---------------------------------------------------------------------------
@@ -323,6 +292,54 @@ test('login(claude): credentials absent → OAuth fallback with Claude Code para
       assert.ok((params.get('state') ?? '').length >= 43, 'state carries at least 32 bytes of entropy')
     } finally {
       await controller.cancel('claude')
+    }
+  })
+})
+
+test('login(codex): status stays busy through the token exchange so the Settings page keeps polling', async () => {
+  await inIsolatedHome(async () => {
+    // The loopback flow drops its attempt the moment the code arrives, while
+    // the exchange + persist still runs for seconds on a slow link. The page
+    // polls only while busy: a poll landing in that window used to see
+    // busy=false with no account, stop polling, and leave the card at
+    // "not logged in" although the session landed one second later.
+    let releaseExchange: ((session: StoredSession) => void) | undefined
+    let exchanged = 0
+    class Probe extends SubscriptionsAuthController {
+      protected override exchange(): Promise<StoredSession> {
+        exchanged += 1
+        return new Promise(resolve => { releaseExchange = resolve })
+      }
+    }
+    const flows = new OAuthFlowManager()
+    const controller = new Probe(flows, new DeviceFlowManager(), () => {}, () => undefined, {}, () => undefined)
+    try {
+      const { authorizeUrl } = await controller.login('codex')
+      const attempt = flows.pending('codex')
+      assert.ok(attempt !== undefined)
+      assert.equal((await controller.status('codex')).busy, true, 'busy while waiting for the code')
+
+      attempt.manual(`${attempt.redirectUri}?code=abc&state=${new URL(authorizeUrl).searchParams.get('state') ?? ''}`)
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(flows.isBusy('codex'), false, 'the flow manager has already let go of the attempt')
+      assert.equal(exchanged, 1, 'the exchange is running')
+      const during = await controller.status('codex')
+      assert.equal(during.busy, true, 'the exchange window still reads as busy')
+      assert.equal(during.accounts.length, 0)
+
+      releaseExchange!({ accessToken: 'at', refreshToken: 'rt', expiresAt: Date.now() + 3600_000, accountId: 'acct-1', emailAddress: 'me@example.com' } as StoredSession)
+      // Persistence may take longer than 50 ms under the parallel test runner.
+      const deadline = Date.now() + 2000
+      let after = await controller.status('codex')
+      while (after.busy && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 5))
+        after = await controller.status('codex')
+      }
+      assert.equal(after.busy, false, 'settled once the session is stored')
+      assert.equal(after.accounts.length, 1)
+      assert.equal(after.accounts[0]?.account, 'me@example.com')
+    } finally {
+      await controller.cancel('codex')
     }
   })
 })
@@ -488,7 +505,7 @@ test('login(claude): an import beats a token exchange that then fails', async ()
       const status = await controller.status('claude')
       assert.equal(status.accounts.length, 1, 'the imported session is still the stored one')
       assert.equal((await listAccounts('claude'))[0]?.session.accessToken, 'imported-cli')
-      assert.equal(status.lastError, undefined, 'the superseded failure stayed off the status')
+      assert.equal(status.detail, undefined, 'the superseded failure stayed off the status')
     } finally {
       held.restore()
     }
@@ -532,33 +549,11 @@ test('claude: an import and a logout fired together settle in call order', async
 })
 
 // ---------------------------------------------------------------------------
-// Two dsh processes sharing one home
-// ---------------------------------------------------------------------------
-
-test('a store mutation holds the auth.json lock across its read-modify-write', async () => {
-  await inIsolatedHome(async () => {
-    const path = authFilePath()
-    const lock = `${path}.lock`
-    // Another dsh process holds the lock: each writer loads the whole store and
-    // renames a whole file back, so a mutation that read now would rename over
-    // whatever that holder writes.
-    mkdirSync(lock, { recursive: true })
-    const saving = saveAccountSession('claude', 'acct', FAKE_SESSION)
-    await new Promise((resolve) => { setTimeout(resolve, 200) })
-    assert.equal(existsSync(path), false, 'the mutation waited for the lock instead of writing')
-    rmSync(lock, { recursive: true, force: true })
-    assert.equal(await saving, true, 'the mutation ran once the lock was released')
-    assert.equal(existsSync(lock), false, 'the mutation released the lock')
-    assert.equal((await listAccounts('claude'))[0]?.session.accessToken, FAKE_SESSION.accessToken)
-  })
-})
-
-// ---------------------------------------------------------------------------
 // The same endpoints through the plugin's RPC channel
 // ---------------------------------------------------------------------------
 
 /** Mount the plugin with a fake llm/connection host; return the RPC handler. */
-async function mountPlugin(): Promise<FakeRpcHandler> {
+async function mountPlugin(): Promise<ConnectionRpcHandler> {
   const ctx = new Context()
   ctx.provide('llm', { registerAdapter: () => Object.assign(() => {}, { replace: () => {} }) })
   const fake = createFakeConnection()
@@ -616,98 +611,4 @@ test('auth RPC: an unknown provider is rejected, not dispatched', async () => {
     assert.equal(result.ok, false)
     if (!result.ok) assert.equal(result.error.code, 'bad-request')
   })
-})
-
-
-test('login(antigravity): no client configuration opens the Google PKCE authorization flow', async () => {
-  await inIsolatedHome(() => withEnv('ANTIGRAVITY_CLIENT_ID', '', () => withEnv('ANTIGRAVITY_CLIENT_SECRET', '', async () => {
-    const controller = makeController(() => undefined)
-    try {
-      // No application credential is committed, so an unconfigured environment is refused
-      // instead of falling back to a shared default identity.
-      await assert.rejects(controller.login('antigravity'), /no OAuth client configured/)
-    } finally {
-      await controller.cancel('antigravity')
-    }
-  })))
-})
-
-// ---------------------------------------------------------------------------
-// Cross-device login: the browser authorizes elsewhere, so the code has to
-// come back by hand and no loopback listener may be involved
-// ---------------------------------------------------------------------------
-
-test('login(claude, manual) redirects to the code-displaying page, not to loopback', async () => {
-  await inIsolatedHome(async () => {
-    const controller = makeController(() => undefined)
-    try {
-      const { authorizeUrl } = await controller.login('claude', 'manual')
-      const url = new URL(authorizeUrl)
-      assert.equal(
-        url.searchParams.get('redirect_uri'),
-        CLAUDE_MANUAL_REDIRECT_URL,
-        'the redirect must be reachable from the device holding the browser',
-      )
-      assert.equal(
-        /localhost|127\.0\.0\.1|\[::1\]/.test(authorizeUrl),
-        false,
-        'a cross-device request must not name this machine',
-      )
-      assert.equal(url.searchParams.get('code_challenge_method'), 'S256')
-      assert.ok((url.searchParams.get('state') ?? '').length >= 43)
-    } finally {
-      await controller.cancel('claude')
-    }
-  })
-})
-
-test('a manual attempt is completed by the pasted code alone', async () => {
-  const flows = new OAuthFlowManager()
-  const attempt = await flows.start('claude', claudeFlow, { manual: true })
-  assert.equal(attempt.redirectUri, CLAUDE_MANUAL_REDIRECT_URL)
-  attempt.manual('the-authorization-code')
-  assert.equal(await attempt.waitCode(), 'the-authorization-code')
-  attempt.cancel()
-})
-
-test('manual mode is refused for a provider without a code-displaying page', async () => {
-  const flows = new OAuthFlowManager()
-  const loopbackOnly = {
-    callbackPath: '/callback',
-    listen: { host: 'localhost', ports: [0] },
-    buildAuthorizeUrl: () => 'https://example.invalid/authorize',
-  }
-  await assert.rejects(
-    flows.start('example', loopbackOnly, { manual: true }),
-    /no cross-device mode/,
-  )
-})
-
-test('a manual attempt accepts the code and state the page shows', async () => {
-  // The provider's code page hands the user `<code>#<state>`; both halves travel in one string.
-  const flows = new OAuthFlowManager()
-  const attempt = await flows.start('claude', claudeFlow, { manual: true })
-  const state = new URL(attempt.authorizeUrl).searchParams.get('state')
-  assert.ok(state, 'the authorize URL carries a state')
-  attempt.manual(`the-authorization-code#${state}`)
-  assert.equal(await attempt.waitCode(), 'the-authorization-code')
-  attempt.cancel()
-})
-
-test('a manual attempt refuses a code carrying another attempt state', async () => {
-  const flows = new OAuthFlowManager()
-  const attempt = await flows.start('claude', claudeFlow, { manual: true })
-  assert.throws(() => attempt.manual('the-authorization-code#some-other-state'), /state mismatch/)
-  // Cancelling settles the attempt the refused paste left pending; the rejection is the point of
-  // the test above, so it is consumed here rather than escaping as unhandled activity.
-  void attempt.waitCode().catch(() => undefined)
-  attempt.cancel()
-})
-
-test('a manual attempt refuses a value missing either half', async () => {
-  const flows = new OAuthFlowManager()
-  const attempt = await flows.start('claude', claudeFlow, { manual: true })
-  assert.throws(() => attempt.manual('the-authorization-code#'), /missing its code or its state half/)
-  void attempt.waitCode().catch(() => undefined)
-  attempt.cancel()
 })

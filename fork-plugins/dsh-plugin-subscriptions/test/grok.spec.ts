@@ -10,10 +10,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
-import { ToolCallId } from '../src/compat.js'
-import { GrokAdapter, GROK_API_URL, exchangeGrokCode, refreshGrok } from '../src/providers/grok.js'
+import { GrokAdapter, GROK_API_URL } from '../src/providers/grok.js'
 import { AccountTokenManager } from '../src/providers/accounts.js'
-import type { FetchFn } from '../src/providers/common.js'
 import type { GrokSession } from '../src/auth/store.js'
 
 const grokSession: GrokSession = {
@@ -128,60 +126,4 @@ test('the request omits prompt_cache_key entirely when no sessionId is set', asy
   } finally {
     restore()
   }
-})
-
-test('grok repairs an unanswered tool call before dispatch', async () => {
-  // The Responses input schema rejects a function_call without its output;
-  // a history whose durable log kept the call without a result must be
-  // repaired in the request, never in the history.
-  const calls: { body: Record<string, unknown> }[] = []
-  const fetchFn = ((input: RequestInfo | URL, init?: RequestInit) => {
-    calls.push({ body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown> })
-    return Promise.resolve(new Response(COMPLETED_SSE))
-  }) as FetchFn
-  const adapter = new GrokAdapter({
-    models: [{ id: 'grok-4', name: 'Grok 4' }],
-    streamIdleTimeoutMs: 1000,
-    tokens: memoryTokens(grokSession),
-    discovery: false,
-    fetchFn,
-  })
-  const history: GenerateOptions['messages'] = [{
-    id: MessageId('m-lost'),
-    role: 'assistant',
-    content: [{ type: 'tool-call', id: ToolCallId('call-lost'), name: 'bash', arguments: '{"cmd":"ls"}' }],
-    source: { kind: 'model', provider: 'grok', model: 'grok-4' },
-  }]
-  await drain(adapter, { ...STREAM_OPTIONS, messages: history })
-  const input = calls[0]?.body.input as Record<string, unknown>[]
-  assert.deepEqual(input.map(item => item.call_id), ['call-lost', 'call-lost'])
-  assert.equal(input[1]?.type, 'function_call_output')
-  assert.match(String(input[1]?.output), /outcome is unknown/)
-  assert.equal(history.length, 1, 'request repair must not mutate history')
-})
-
-test('grok token grants refuse redirects', async () => {
-  // A 307/308 would replay the code or refresh token to another origin, so
-  // both grants answer with a redirect error instead of following it.
-  const real = globalThis.fetch
-  const seen: { url: string; init: RequestInit }[] = []
-  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-    seen.push({ url: String(input), init: init ?? {} })
-    if (init?.method !== 'POST') {
-      return Promise.resolve(Response.json({
-        authorization_endpoint: 'https://auth.x.ai/oauth/authorize',
-        token_endpoint: 'https://auth.x.ai/oauth/token',
-      }))
-    }
-    return Promise.resolve(Response.json({ access_token: 'at', refresh_token: 'rt', expires_in: 3600 }))
-  }) as typeof globalThis.fetch
-  try {
-    await exchangeGrokCode('code', 'verifier', 'http://127.0.0.1:56121/callback', 'challenge')
-    await refreshGrok({ ...grokSession, tokenEndpoint: 'https://auth.x.ai/oauth/token' })
-  } finally {
-    globalThis.fetch = real
-  }
-  const grants = seen.filter(call => call.init.method === 'POST')
-  assert.equal(grants.length, 2)
-  assert.deepEqual(grants.map(call => call.init.redirect), ['error', 'error'])
 })

@@ -1,42 +1,14 @@
 /** Account scheduling shared by image generation and editing, independent of chat catalogs/quota. */
 import { LlmError } from '@deepseek-ai/dsh-llm'
-import type { ProviderId } from '../auth/store.js'
 import type { AccountTokenManager } from './accounts.js'
-import { ENFORCEMENT_CODE, httpLlmError } from './common.js'
+import { ACCOUNT_SUSPENDED_CODE, httpLlmError } from './common.js'
 import type { RateLimitResetReader } from './rate-limit.js'
-import {
-  AUTH_COOLDOWN_MS,
-  DEFAULT_QUOTA_COOLDOWN_MS,
-  TRANSIENT_COOLDOWN_MS,
-  exhaustionCode,
-  isRefusalCode,
-  memberKey,
-  PoolHealthRegistry,
-} from './pool-health.js'
-import { pluginLlmError } from '../llm-error.js'
+import { AUTH_COOLDOWN_MS, DEFAULT_QUOTA_COOLDOWN_MS, TRANSIENT_COOLDOWN_MS, PoolHealthRegistry, memberKey } from './pool-health.js'
 
 type ImageProvider = 'codex' | 'grok'
 interface ImageSession { accessToken: string; refreshToken: string; expiresAt: number }
 
-/**
- * Failure codes an image account may be parked for on top of the refusals
- * {@link isRefusalCode} names: the explicit quota and entitlement rejections.
- * Every other code ends the attempt untouched, because an image may already
- * have been produced and resending it risks a duplicate.
- */
-const QUOTA_AND_ENTITLEMENT_CODES: readonly string[] = ['RATE_LIMIT', 'HTTP_402', 'HTTP_404']
-
-/**
- * Whether an image account may be parked for this failure rather than ending
- * the attempt where it stands.
- * @param code - the failure code the image route reported.
- * @returns true when the account may be parked and another one tried.
- */
-function isParkable(code: string): boolean {
-  return isRefusalCode(code) || QUOTA_AND_ENTITLEMENT_CODES.includes(code)
-}
-
-interface ImageAccountRequest<S extends ImageSession> {
+export interface ImageAccountRequest<S extends ImageSession> {
   provider: ImageProvider
   tokens: AccountTokenManager<S>
   signal: AbortSignal
@@ -48,29 +20,22 @@ interface ImageAccountRequest<S extends ImageSession> {
 
 export class ImageAccountPool {
   // Deliberately separate from chat health: image quotas/entitlements need not match chat.
-  private readonly health = new PoolHealthRegistry()
+  private readonly health: PoolHealthRegistry
   private sticky = new WeakMap<object, Map<ImageProvider, string>>()
 
-  constructor(private readonly options: { enabled?: boolean; onWarn?: (message: string) => void } = {}) {}
+  constructor(private readonly options: { enabled?: boolean; cooldown?: boolean; onWarn?: (message: string) => void } = {}) {
+    this.health = new PoolHealthRegistry({ enabled: options.cooldown !== false })
+  }
+
+  /** Apply the Settings toggle to image accounts as well as chat accounts. */
+  setCooldown(enabled: boolean): void {
+    this.health.setEnabled(enabled)
+  }
 
   /** Login/logout clears cooling image members and stale session affinity. */
   clear(provider: ImageProvider, account?: string): void {
     this.health.clear(provider, account)
     this.sticky = new WeakMap()
-  }
-
-  /**
-   * Move one account's image cooldowns to the canonical key the token store
-   * renamed it to. A rename is not a re-login: an account parked on an image
-   * failure stays parked instead of being tried again under the new key. A
-   * provider this pool does not serve has no image records to move.
-   * @param provider - the provider route (only the image providers key records).
-   * @param from - the key the account's image records were held under.
-   * @param to - the canonical key the account now resolves to.
-   */
-  renameAccount(provider: ProviderId, from: string, to: string): void {
-    if (provider !== 'codex' && provider !== 'grok') return
-    this.health.renameAccount(provider, from, to)
   }
 
   async request<S extends ImageSession>(request: ImageAccountRequest<S>): Promise<Response> {
@@ -118,31 +83,20 @@ export class ImageAccountPool {
         if (![401, 402, 403, 404, 429].includes(response.status)) throw failure
       } catch (error) {
         signal.throwIfAborted()
-        if (!(error instanceof LlmError) || !isParkable(error.code)) throw error
+        if (!(error instanceof LlmError) || ![ACCOUNT_SUSPENDED_CODE, 'AUTH', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL', 'RATE_LIMIT', 'HTTP_402', 'HTTP_404'].includes(error.code)) throw error
         failure = error
       }
       if (!pooling) throw failure
-      const delay = failure.failure.providerRetryAfterMs ?? (failure.code === 'RATE_LIMIT' || failure.code === ENFORCEMENT_CODE
+      const delay = failure.failure.providerRetryAfterMs ?? (failure.code === 'RATE_LIMIT'
         ? DEFAULT_QUOTA_COOLDOWN_MS
-        : isRefusalCode(failure.code) ? AUTH_COOLDOWN_MS : TRANSIENT_COOLDOWN_MS)
+        : [ACCOUNT_SUSPENDED_CODE, 'AUTH', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL'].includes(failure.code) ? AUTH_COOLDOWN_MS : TRANSIENT_COOLDOWN_MS)
       this.health.markUnavailable(key, delay, failure.code)
-      if (isRefusalCode(failure.code)) {
-        // The provider refused this identity. Parking it and asking a sibling would
-        // repeat the refusal under another account, so the attempt ends here.
-        this.options.onWarn?.(`image pool ${provider}: account ${members.indexOf(account) + 1}/${members.length} was refused (${failure.code}); ending the attempt`)
-        throw failure
-      }
       this.options.onWarn?.(`image pool ${provider}: account ${members.indexOf(account) + 1}/${members.length} rejected (${failure.code}); checking remaining accounts`)
       lastError = failure
     }
     if (lastError !== undefined) throw lastError
-    const codes = new Set<string>()
-    for (const account of members) {
-      const cooling = this.health.accountCooling(provider, account)
-      if (cooling !== undefined) codes.add(cooling.reason)
-    }
     const recovery = this.health.earliestRecovery(new Set(members.map(account => memberKey(provider, account, 'images'))))
-    throw pluginLlmError(`image_generate: all ${provider} image accounts are cooling down`, exhaustionCode(codes), {
+    throw new LlmError(`image_generate: all ${provider} image accounts are cooling down`, 'RATE_LIMIT', {
       ...recovery === undefined ? {} : { providerRetryAfterMs: Math.max(0, recovery - Date.now()) },
     })
   }

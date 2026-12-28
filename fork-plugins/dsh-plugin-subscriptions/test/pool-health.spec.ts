@@ -1,224 +1,152 @@
 /**
- * Pool health bookkeeping: failure classification (which failures back one
- * session off, which park the account until a disclosed reset, and which
- * rethrow) and the cooldown registry (expiry, longest-cooldown-wins,
- * per-provider and per-account clear). Records are account-granular: one
- * account's cooldown never parks another account of the same provider.
- *
- * No classified effect switches accounts: the concurrency policy keeps a turn on
- * the account it started on, so the classifier only states what the failure is
- * evidence about.
+ * Pool health bookkeeping: failure classification (which error codes switch
+ * members, with what cooldown, and which rethrow) and the cooldown registry
+ * (expiry, longest-cooldown-wins, per-provider and per-account clear).
+ * Records are account-granular: one account's cooldown never parks another
+ * account of the same provider.
  */
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { LlmError } from '@deepseek-ai/dsh-llm'
-import { ENFORCEMENT_CODE } from '../src/providers/common.js'
+import { llmErrorFromFailure } from '../src/providers/common.js'
+import { GOOGLE_ALLOWANCE_LIMIT_CODE } from '../src/providers/google-ai-ultra-errors.js'
 import {
   accountKey,
   AUTH_COOLDOWN_MS,
   classifyPoolFailure,
   DEFAULT_QUOTA_COOLDOWN_MS,
-  exhaustionCode,
-  isAuthCooldownReason,
-  isRefusalCode,
+  isQuotaCooldownReason,
+  MAX_QUOTA_COOLDOWN_MS,
   memberKey,
   PoolHealthRegistry,
+  recoveryHintUntil,
   TRANSIENT_COOLDOWN_MS,
 } from '../src/providers/pool-health.js'
-import { pluginLlmError } from '../src/llm-error.js'
 
-test('classifyPoolFailure: quota parks the account until its reset', () => {
+test('classifyPoolFailure: quota and rate-limit cool the whole account (account-level quota)', () => {
   assert.deepEqual(classifyPoolFailure(new LlmError('quota', 'QUOTA'), 'codex'), {
-    action: 'account-cooldown',
+    action: 'switch',
     cooldownMs: DEFAULT_QUOTA_COOLDOWN_MS,
     reason: 'QUOTA',
+    scope: 'account',
   })
-  // The account-level policy does not split a provider's model lanes: one closed
-  // window parks the account, and the next turn rematches.
-  assert.deepEqual(classifyPoolFailure(new LlmError('quota', 'QUOTA'), 'claude'), {
-    action: 'account-cooldown',
-    cooldownMs: DEFAULT_QUOTA_COOLDOWN_MS,
-    reason: 'QUOTA',
-  })
-})
-
-test('classifyPoolFailure: an ordinary rate limit backs off only its session', () => {
   assert.deepEqual(classifyPoolFailure(new LlmError('limited', 'RATE_LIMIT'), 'grok'), {
-    action: 'session-backoff',
+    action: 'switch',
+    cooldownMs: DEFAULT_QUOTA_COOLDOWN_MS,
     reason: 'RATE_LIMIT',
-  })
-  // The provider's disclosed wait is carried into the session's own backoff.
-  const withWait = new LlmError('slow down', 'RATE_LIMIT', { providerRetryAfterMs: 42_000 })
-  assert.deepEqual(classifyPoolFailure(withWait, 'codex'), {
-    action: 'session-backoff',
-    reason: 'RATE_LIMIT',
-    delayMs: 42_000,
+    scope: 'account',
   })
 })
 
-test('classifyPoolFailure: a reset beyond the route wait parks the account instead of the session', () => {
-  // A weekly window days out is not waited for by the route's retry policy, so
-  // it must not become the session's own backoff: the account is what cannot
-  // serve until the disclosed reset, and every session has to see that.
-  const weekly = new LlmError('usage limit reached', 'RATE_LIMIT', {
-    status: 429,
-    providerRetryAfterMs: 195_200_210,
-  })
-  assert.deepEqual(classifyPoolFailure(weekly, 'codex', { providerWaitMaxMs: 60_000 }), {
-    action: 'account-cooldown',
-    cooldownMs: 195_200_210,
+test('classifyPoolFailure: claude quota failures stay member-scoped (per-model lanes)', () => {
+  assert.deepEqual(classifyPoolFailure(new LlmError('quota', 'QUOTA'), 'claude'), {
+    action: 'switch',
+    cooldownMs: DEFAULT_QUOTA_COOLDOWN_MS,
     reason: 'QUOTA',
-  })
-  // Inside the accepted wait the same failure stays this session's backoff.
-  assert.deepEqual(classifyPoolFailure(
-    new LlmError('slow down', 'RATE_LIMIT', { providerRetryAfterMs: 5_000 }), 'codex',
-    { providerWaitMaxMs: 60_000 }), {
-    action: 'session-backoff',
-    reason: 'RATE_LIMIT',
-    delayMs: 5_000,
-  })
-  // A route reporting no policy keeps the historical session backoff.
-  assert.deepEqual(classifyPoolFailure(weekly, 'codex'), {
-    action: 'session-backoff',
-    reason: 'RATE_LIMIT',
-    delayMs: 195_200_210,
+    scope: 'member',
   })
 })
 
-test('classifyPoolFailure: a disclosed transient wait is bounded by the route wait', () => {
-  // The retry policy sits out no wait beyond its ceiling, so the session must
-  // not stay refused for longer than the wait the policy declined.
-  const shedding = new LlmError('busy', 'SERVER', { status: 503, providerRetryAfterMs: 300_000 })
-  assert.deepEqual(classifyPoolFailure(shedding, 'codex', { providerWaitMaxMs: 60_000 }), {
-    action: 'session-backoff',
-    reason: 'SERVER',
-    delayMs: 60_000,
-  })
-  assert.deepEqual(classifyPoolFailure(shedding, 'codex'), {
-    action: 'session-backoff',
-    reason: 'SERVER',
-    delayMs: 300_000,
+test('classifyPoolFailure: the provider retry-after wins over the default cooldown', () => {
+  const error = new LlmError('slow down', 'RATE_LIMIT', { providerRetryAfterMs: 42_000 })
+  assert.deepEqual(classifyPoolFailure(error, 'codex'), {
+    action: 'switch',
+    cooldownMs: 42_000,
+    reason: 'RATE_LIMIT',
+    scope: 'account',
   })
 })
 
-test('classifyPoolFailure: 401 and revoked 403 refresh before they park', () => {
-  // Both arrive as AUTH; the gate bounds the refresh cycles and parks afterwards.
-  for (const status of [401, 403]) {
-    assert.deepEqual(classifyPoolFailure(new LlmError('denied', 'AUTH', { status }), 'claude'), {
-      action: 'refresh',
-      reason: 'AUTH',
-    }, `HTTP ${String(status)}`)
-  }
-  // A dead login cannot be refreshed, so it parks immediately.
-  for (const code of ['INVALID_CREDENTIAL', 'MISSING_CREDENTIAL']) {
-    assert.deepEqual(classifyPoolFailure(pluginLlmError('dead login', code), 'claude'), {
-      action: 'account-cooldown',
+test('classifyPoolFailure: a disclosed window reset caps internal cooldown while preserving genuine retry hint', () => {
+  // The reported case: a weekly-window 429 carried a ~41 h reset, which used to
+  // park the whole account for that exact span on the strength of ONE response.
+  const longResetMs = 41 * 3_600_000
+  const error = new LlmError('usage limit reached', 'RATE_LIMIT', { providerRetryAfterMs: longResetMs })
+  const action = classifyPoolFailure(error, 'codex')
+  assert.deepEqual(action, {
+    action: 'switch',
+    cooldownMs: MAX_QUOTA_COOLDOWN_MS,
+    retryAfterMs: longResetMs,
+    reason: 'RATE_LIMIT',
+    scope: 'account',
+  })
+  assert.ok(MAX_QUOTA_COOLDOWN_MS < longResetMs)
+  // Model-scoped providers (Claude) honour their disclosed reset uncapped.
+  assert.deepEqual(classifyPoolFailure(error, 'claude'), {
+    action: 'switch',
+    cooldownMs: longResetMs,
+    reason: 'RATE_LIMIT',
+    scope: 'member',
+  })
+  // Under the cap the provider's own shorter hint is honoured without an override.
+  assert.deepEqual(
+    classifyPoolFailure(new LlmError('slow', 'RATE_LIMIT', { providerRetryAfterMs: 90_000 }), 'codex'),
+    { action: 'switch', cooldownMs: 90_000, reason: 'RATE_LIMIT', scope: 'account' },
+  )
+})
+
+test('classifyPoolFailure: Google monthly allowance cools the account only with a reset hint', () => {
+  const failure = { message: 'monthly allowance', code: GOOGLE_ALLOWANCE_LIMIT_CODE }
+  const error = llmErrorFromFailure({ ...failure, providerRetryAfterMs: 330_000 })
+  assert.deepEqual(classifyPoolFailure(error, 'google-ai-ultra'), {
+    action: 'switch', cooldownMs: 330_000, reason: GOOGLE_ALLOWANCE_LIMIT_CODE, scope: 'account',
+  })
+  assert.deepEqual(classifyPoolFailure(llmErrorFromFailure(failure), 'google-ai-ultra'), { action: 'switch' })
+  const resetMs = 7 * 86_400_000
+  assert.deepEqual(classifyPoolFailure(llmErrorFromFailure({ ...failure, providerRetryAfterMs: resetMs }), 'google-ai-ultra'), {
+    action: 'switch', cooldownMs: resetMs, reason: GOOGLE_ALLOWANCE_LIMIT_CODE, scope: 'account',
+  })
+  assert.equal(isQuotaCooldownReason(GOOGLE_ALLOWANCE_LIMIT_CODE), false)
+})
+
+test('classifyPoolFailure: auth failures park the account until re-login', () => {
+  for (const code of ['AUTH', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL'] as const) {
+    assert.deepEqual(classifyPoolFailure(new LlmError('denied', code), 'claude'), {
+      action: 'switch',
       cooldownMs: AUTH_COOLDOWN_MS,
       reason: code,
+      scope: 'account',
     })
   }
 })
 
-test('classifyPoolFailure: a window/quota 429 parks the account; other stated refusals are terminal', () => {
-  // A disclosed window: an ENFORCEMENT-shaped 429 parks until its reset.
-  assert.deepEqual(classifyPoolFailure(
-    pluginLlmError('refused', ENFORCEMENT_CODE, { status: 429, providerRetryAfterMs: 3_600_000 }), 'claude'), {
-    action: 'account-cooldown',
-    cooldownMs: 3_600_000,
-    reason: ENFORCEMENT_CODE,
-  })
-  assert.deepEqual(classifyPoolFailure(
-    pluginLlmError('refused', ENFORCEMENT_CODE, { status: 429 }), 'codex'), {
-    action: 'account-cooldown',
-    cooldownMs: DEFAULT_QUOTA_COOLDOWN_MS,
-    reason: ENFORCEMENT_CODE,
-  })
-  // x-should-retry:false on a non-429 status is terminal, not a parked account.
-  assert.deepEqual(classifyPoolFailure(
-    pluginLlmError('refused', ENFORCEMENT_CODE, { status: 500, retryDisposition: 'forbid' }), 'codex'), {
-    action: 'throw',
-  })
-})
-
-test('classifyPoolFailure: transient statuses, 409 and a pre-delivery malformed stream back off', () => {
-  for (const code of ['SERVER', 'TIMEOUT', 'EMPTY_RESPONSE', 'TRANSPORT', 'MALFORMED_RESPONSE', 'CONFLICT']) {
-    assert.deepEqual(classifyPoolFailure(pluginLlmError('oops', code), 'codex'), {
-      action: 'session-backoff',
+test('classifyPoolFailure: transient server failures cool the member briefly', () => {
+  for (const code of ['SERVER', 'TIMEOUT'] as const) {
+    assert.deepEqual(classifyPoolFailure(new LlmError('oops', code), 'codex'), {
+      action: 'switch',
+      cooldownMs: TRANSIENT_COOLDOWN_MS,
       reason: code,
-    }, code)
+      scope: 'member',
+    })
   }
 })
 
-test('classifyPoolFailure: a model-scoped refusal parks no account', () => {
-  assert.deepEqual(classifyPoolFailure(pluginLlmError('denied', 'MODEL_DENIED'), 'claude'), {
-    action: 'model-scoped',
-    reason: 'MODEL_DENIED',
-  })
-  assert.deepEqual(classifyPoolFailure(new LlmError('no model', 'HTTP_404'), 'codex'), {
-    action: 'model-scoped',
-    reason: 'HTTP_404',
-  })
+test('classifyPoolFailure: transport failures switch without a health record', () => {
+  assert.deepEqual(classifyPoolFailure(new LlmError('dns', 'TRANSPORT'), 'codex'), { action: 'switch' })
 })
 
-test('classifyPoolFailure: plan availability parks the account briefly', () => {
-  assert.deepEqual(classifyPoolFailure(new LlmError('payment', 'HTTP_402'), 'codex'), {
-    action: 'account-cooldown',
-    cooldownMs: TRANSIENT_COOLDOWN_MS,
-    reason: 'HTTP_402',
-  })
+test('classifyPoolFailure: an empty completion switches without a health record', () => {
+  assert.deepEqual(classifyPoolFailure(new LlmError('empty', 'EMPTY_RESPONSE'), 'codex'), { action: 'switch' })
 })
 
-test('classifyPoolFailure: a locally excluded member sent no request and may yield', () => {
-  assert.deepEqual(classifyPoolFailure(new LlmError('excluded', 'NO_ADAPTER'), 'codex'), {
-    action: 'member-ineligible',
-    reason: 'NO_ADAPTER',
-  })
+test('classifyPoolFailure: plan/model availability switches the member', () => {
+  for (const code of ['HTTP_402', 'HTTP_404'] as const) {
+    assert.deepEqual(classifyPoolFailure(new LlmError('unavailable', code), 'codex'), {
+      action: 'switch',
+      cooldownMs: TRANSIENT_COOLDOWN_MS,
+      reason: code,
+      scope: 'member',
+    })
+  }
 })
 
-test('classifyPoolFailure: request faults, refusals and aborts are terminal', () => {
-  for (const code of [
-    'CONTEXT_WINDOW_EXCEEDED', 'ABORTED', 'HTTP_400', 'HTTP_413',
-    'INVALID_REQUEST', 'PERMISSION_DENIED', 'CLIENT_VERSION_UNSUPPORTED',
-    'UNCLASSIFIED_PROVIDER_ERROR', 'STREAM_INCOMPLETE',
-  ]) {
-    assert.deepEqual(classifyPoolFailure(pluginLlmError('bad request', code), 'codex'), { action: 'throw' }, code)
+test('classifyPoolFailure: request-fault and unknown failures rethrow', () => {
+  for (const code of ['CONTEXT_WINDOW_EXCEEDED', 'ABORTED', 'HTTP_400'] as const) {
+    assert.deepEqual(classifyPoolFailure(new LlmError('bad request', code), 'codex'), { action: 'throw' })
   }
   assert.deepEqual(classifyPoolFailure(new Error('plain'), 'codex'), { action: 'throw' })
   assert.deepEqual(classifyPoolFailure('string failure', 'codex'), { action: 'throw' })
-})
-
-test('classifyPoolFailure: a hard stop is decided before its code, including a transient one', () => {
-  for (const code of ['SERVER', 'TIMEOUT', 'PERMISSION_DENIED', 'MALFORMED_RESPONSE']) {
-    const error = pluginLlmError(code, code, { retryDisposition: 'forbid' })
-    assert.deepEqual(classifyPoolFailure(error, 'claude'), { action: 'throw' }, code)
-  }
-  // A forbidden 429 still names the window the account must sit out.
-  assert.deepEqual(classifyPoolFailure(
-    pluginLlmError('refused', ENFORCEMENT_CODE, { status: 429, retryDisposition: 'forbid' }), 'claude'), {
-    action: 'account-cooldown',
-    cooldownMs: DEFAULT_QUOTA_COOLDOWN_MS,
-    reason: ENFORCEMENT_CODE,
-  })
-})
-
-test('isRefusalCode names the codes a refusal is aimed at one identity by', () => {
-  for (const code of [ENFORCEMENT_CODE, 'AUTH', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL']) {
-    assert.equal(isRefusalCode(code), true, code)
-  }
-  for (const code of ['RATE_LIMIT', 'QUOTA', 'SERVER', 'TRANSPORT', 'HTTP_402', 'HTTP_404']) {
-    assert.equal(isRefusalCode(code), false, code)
-  }
-})
-
-test('exhaustionCode reports a refusal over a sibling reason and shares a lone reason', () => {
-  assert.equal(exhaustionCode(new Set([ENFORCEMENT_CODE, 'RATE_LIMIT'])), ENFORCEMENT_CODE)
-  assert.equal(exhaustionCode(new Set(['AUTH', 'RATE_LIMIT'])), 'AUTH')
-  assert.equal(exhaustionCode(new Set(['MISSING_CREDENTIAL', 'SERVER'])), 'MISSING_CREDENTIAL')
-  assert.equal(exhaustionCode(new Set(['SERVER'])), 'SERVER')
-  // Nothing recognizable to name: the cooling-down state they have in common.
-  assert.equal(exhaustionCode(new Set(['SERVER', 'TIMEOUT'])), 'RATE_LIMIT')
-  assert.equal(exhaustionCode(new Set()), 'RATE_LIMIT')
 })
 
 test('PoolHealthRegistry: members cool down and recover on expiry', () => {
@@ -270,6 +198,20 @@ test('PoolHealthRegistry: earliestRecovery ignores records outside the given key
   assert.equal(registry.earliestRecovery(keys, 0), 9000)
 })
 
+test('PoolHealthRegistry: earliestRecoveryRecord names the key and the reason that parked it', () => {
+  const registry = new PoolHealthRegistry()
+  const keys = new Set([memberKey('codex', 'a1', 'a'), accountKey('codex', 'a2')])
+  assert.equal(registry.earliestRecoveryRecord(keys, 0), undefined)
+  registry.markUnavailable(memberKey('codex', 'a1', 'a'), 9000, 'SERVER', 0)
+  registry.markUnavailable(accountKey('codex', 'a2'), 3000, 'AUTH', 0)
+  assert.deepEqual(registry.earliestRecoveryRecord(keys, 0), {
+    key: accountKey('codex', 'a2'), unavailableUntil: 3000, reason: 'AUTH',
+  })
+  assert.deepEqual(registry.earliestRecoveryRecord(keys, 5000), {
+    key: memberKey('codex', 'a1', 'a'), unavailableUntil: 9000, reason: 'SERVER',
+  })
+})
+
 test('PoolHealthRegistry: clear drops one account, or the whole provider when no account is given', () => {
   const registry = new PoolHealthRegistry()
   registry.markUnavailable(memberKey('codex', 'a1', 'a'), 60_000, 'AUTH', 0)
@@ -284,25 +226,152 @@ test('PoolHealthRegistry: clear drops one account, or the whole provider when no
   assert.equal(registry.isMemberAvailable('claude', 'a1', 'c', 0), false)
 })
 
-test('PoolHealthRegistry: accountCooling reports the longest unexpired record of one account', () => {
-  const registry = new PoolHealthRegistry()
-  assert.equal(registry.accountCooling('codex', 'a1', 0), undefined)
-  // Another account's record must not answer for this one.
-  registry.markUnavailable(memberKey('codex', 'a2', 'gpt-5.4'), 9000, 'QUOTA', 0)
-  assert.equal(registry.accountCooling('codex', 'a1', 0), undefined)
-  registry.markUnavailable(memberKey('codex', 'a1', 'gpt-5.4'), 4000, 'QUOTA', 0)
-  registry.markUnavailable(accountKey('codex', 'a1'), 9000, 'AUTH', 0)
-  assert.deepEqual(registry.accountCooling('codex', 'a1', 1000), { unavailableUntil: 9000, reason: 'AUTH' })
-  // An expired record is dropped rather than reported.
-  assert.deepEqual(registry.accountCooling('codex', 'a1', 5000), { unavailableUntil: 9000, reason: 'AUTH' })
-  assert.equal(registry.accountCooling('codex', 'a1', 9000), undefined)
+test('isQuotaCooldownReason: only window-shaped failures may be re-checked against usage', () => {
+  assert.equal(isQuotaCooldownReason('RATE_LIMIT'), true)
+  assert.equal(isQuotaCooldownReason('QUOTA'), true)
+  for (const reason of ['AUTH', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL', 'ACCOUNT_SUSPENDED', 'SERVER', 'TIMEOUT']) {
+    assert.equal(isQuotaCooldownReason(reason), false, `${reason} is a verdict about the account, not a window`)
+  }
 })
 
-test('isAuthCooldownReason separates a dead login from a spent allowance', () => {
-  assert.equal(isAuthCooldownReason('AUTH'), true)
-  assert.equal(isAuthCooldownReason('INVALID_CREDENTIAL'), true)
-  assert.equal(isAuthCooldownReason('MISSING_CREDENTIAL'), true)
-  assert.equal(isAuthCooldownReason('QUOTA'), false)
-  assert.equal(isAuthCooldownReason('RATE_LIMIT'), false)
-  assert.equal(isAuthCooldownReason('SERVER'), false)
+test('PoolHealthRegistry: blockingRecords reports the live records that hold a member out', () => {
+  const registry = new PoolHealthRegistry()
+  assert.deepEqual(registry.blockingRecords('codex', 'a1', 'm', 0), [])
+  registry.markUnavailable(accountKey('codex', 'a1'), 45 * 3_600_000, 'RATE_LIMIT', 0)
+  assert.deepEqual(registry.blockingRecords('codex', 'a1', 'm', 1000), [
+    { key: accountKey('codex', 'a1'), unavailableUntil: 45 * 3_600_000, reason: 'RATE_LIMIT' },
+  ])
+  // An expired record is dropped rather than reported.
+  assert.deepEqual(registry.blockingRecords('codex', 'a1', 'm', 45 * 3_600_000), [])
+  // Another account's records are never reported for this member.
+  registry.markUnavailable(accountKey('codex', 'a2'), 60_000, 'AUTH', 0)
+  assert.deepEqual(registry.blockingRecords('codex', 'a1', 'm', 0), [])
+})
+
+test('PoolHealthRegistry: clearQuotaCooldowns isolates per-model records and keeps non-quota verdicts', () => {
+  const registry = new PoolHealthRegistry()
+  registry.markUnavailable(accountKey('codex', 'a1'), 45 * 3_600_000, 'RATE_LIMIT', 0)
+  registry.markUnavailable(memberKey('codex', 'a1', 'm'), 30 * 3_600_000, 'QUOTA', 0)
+  registry.markUnavailable(memberKey('codex', 'a1', 'n'), 60_000, 'SERVER', 0)
+  registry.markUnavailable(accountKey('codex', 'a2'), 45 * 3_600_000, 'RATE_LIMIT', 0)
+  // Account-only clear leaves per-model records isolated.
+  assert.equal(registry.clearQuotaCooldowns('codex', 'a1'), 1)
+  assert.equal(registry.isAvailable(accountKey('codex', 'a1'), 1000), true)
+  assert.equal(registry.isMemberAvailable('codex', 'a1', 'm', 1000), false, 'per-model record stays isolated without model arg')
+  assert.equal(registry.clearQuotaCooldowns('codex', 'a1', 'm'), 1)
+  assert.equal(registry.isMemberAvailable('codex', 'a1', 'm', 1000), true)
+  assert.equal(registry.isMemberAvailable('codex', 'a1', 'n', 1000), false, 'the server park survives')
+  assert.equal(registry.isMemberAvailable('codex', 'a2', 'm', 1000), false, 'the other account is untouched')
+  assert.equal(registry.clearQuotaCooldowns('codex', 'a1', 'm'), 0, 'idempotent once nothing quota-shaped remains')
+
+  // Claude per-model cooldowns stay isolated from sibling models and AUTH blocks.
+  registry.markUnavailable(memberKey('claude', 'a1', 'claude-opus-5'), 4 * 3_600_000, 'RATE_LIMIT', 0)
+  registry.markUnavailable(memberKey('claude', 'a1', 'claude-sonnet-5'), 2 * 3_600_000, 'RATE_LIMIT', 0)
+  registry.markUnavailable(accountKey('claude', 'a1'), AUTH_COOLDOWN_MS, 'AUTH', 0)
+  assert.equal(registry.clearQuotaCooldowns('claude', 'a1', 'claude-sonnet-5'), 1)
+  assert.equal(registry.isAvailable(memberKey('claude', 'a1', 'claude-sonnet-5'), 1000), true)
+  assert.equal(registry.isAvailable(memberKey('claude', 'a1', 'claude-opus-5'), 1000), false, 'sibling model record survives')
+  assert.equal(registry.isAvailable(accountKey('claude', 'a1'), 1000), false, 'AUTH record survives')
+})
+
+test('PoolHealthRegistry: capped internal cooldown keeps genuine retryUntil for earliestRecovery', () => {
+  const registry = new PoolHealthRegistry()
+  const a1 = accountKey('codex', 'a1')
+  const a2 = accountKey('codex', 'a2')
+  registry.markUnavailable(a1, MAX_QUOTA_COOLDOWN_MS, 'RATE_LIMIT', 0, { retryAfterMs: 41 * 3_600_000 })
+  registry.markUnavailable(a2, MAX_QUOTA_COOLDOWN_MS, 'RATE_LIMIT', 0, { retryAfterMs: 2 * 3_600_000 })
+  const keys = new Set([a1, a2])
+  const earliest = registry.earliestRecoveryRecord(keys, 1000)
+  assert.deepEqual(earliest, {
+    key: a2,
+    unavailableUntil: MAX_QUOTA_COOLDOWN_MS,
+    retryUntil: 2 * 3_600_000,
+    reason: 'RATE_LIMIT',
+  })
+  assert.equal(recoveryHintUntil(earliest!), 2 * 3_600_000)
+  assert.equal(registry.earliestRecovery(keys, 1000), 2 * 3_600_000)
+  // Internal cooldown still expires after MAX_QUOTA_COOLDOWN_MS so the pool can re-probe.
+  assert.equal(registry.isAvailable(a1, MAX_QUOTA_COOLDOWN_MS - 1), false)
+  assert.equal(registry.isAvailable(a1, MAX_QUOTA_COOLDOWN_MS), true)
+})
+
+test('PoolHealthRegistry: reconcilableQuotaRecord and releaseQuotaRecord enforce policy and CAS', () => {
+  const registry = new PoolHealthRegistry()
+  // Short Retry-After and default burst backoff are NOT reconcilable.
+  registry.markUnavailable(accountKey('codex', 'short'), 90_000, 'RATE_LIMIT', 1000)
+  registry.markUnavailable(accountKey('codex', 'burst'), DEFAULT_QUOTA_COOLDOWN_MS, 'RATE_LIMIT', 1000)
+  registry.markUnavailable(accountKey('codex', 'cap'), MAX_QUOTA_COOLDOWN_MS, 'RATE_LIMIT', 1000)
+  assert.equal(registry.reconcilableQuotaRecord('codex', 'short', 'm', 1000), undefined)
+  assert.equal(registry.reconcilableQuotaRecord('codex', 'burst', 'm', 1000), undefined)
+  assert.equal(registry.reconcilableQuotaRecord('codex', 'cap', 'm', 1000), undefined)
+
+  // Claude per-model resets and non-quota account verdicts are NOT reconcilable.
+  registry.markUnavailable(memberKey('claude', 'c1', 'claude-opus-5'), 4 * 3_600_000, 'RATE_LIMIT', 1000)
+  registry.markUnavailable(accountKey('google-ai-ultra', 'g1'), 7 * 86_400_000, GOOGLE_ALLOWANCE_LIMIT_CODE, 1000)
+  registry.markUnavailable(accountKey('codex', 'auth'), AUTH_COOLDOWN_MS, 'AUTH', 1000)
+  assert.equal(registry.reconcilableQuotaRecord('claude', 'c1', 'claude-opus-5', 1000), undefined)
+  assert.equal(registry.reconcilableQuotaRecord('google-ai-ultra', 'g1', 'gemini', 1000), undefined)
+  assert.equal(registry.reconcilableQuotaRecord('codex', 'auth', 'm', 1000), undefined)
+
+  // Long account-wide quota park IS reconcilable, unless also blocked by a member record.
+  registry.markUnavailable(accountKey('codex', 'long'), MAX_QUOTA_COOLDOWN_MS, 'RATE_LIMIT', 1000, {
+    retryAfterMs: 41 * 3_600_000,
+  })
+  const captured = registry.reconcilableQuotaRecord('codex', 'long', 'm', 1000)
+  assert.ok(captured !== undefined)
+  assert.equal(captured.key, accountKey('codex', 'long'))
+  assert.equal(captured.recordedAt, 1000)
+
+  // A newer block written to the same key invalidates the captured id (CAS protects it).
+  registry.markUnavailable(accountKey('codex', 'long'), AUTH_COOLDOWN_MS, 'AUTH', 2000)
+  assert.equal(registry.releaseQuotaRecord(captured.key, captured.id), false)
+  assert.equal(registry.coolingRecord(captured.key, 2000)?.reason, 'AUTH')
+})
+
+test('PoolHealthRegistry: overlapping short and long hints respect the short backoff in either order', () => {
+  for (const longFirst of [true, false]) {
+    const registry = new PoolHealthRegistry()
+    const key = accountKey('codex', 'a1')
+    const long = () => registry.markUnavailable(key, MAX_QUOTA_COOLDOWN_MS, 'RATE_LIMIT', 0, { retryAfterMs: 41 * 3_600_000 })
+    const short = () => registry.markUnavailable(key, 90_000, 'RATE_LIMIT', 0)
+    if (longFirst) {
+      long()
+      const captured = registry.reconcilableQuotaRecord('codex', 'a1', 'm', 0)
+      assert.ok(captured)
+      short()
+      assert.equal(registry.releaseQuotaRecord(key, captured.id), false)
+    } else {
+      short()
+      long()
+    }
+    assert.equal(registry.reconcilableQuotaRecord('codex', 'a1', 'm', 89_999), undefined)
+    assert.ok(registry.reconcilableQuotaRecord('codex', 'a1', 'm', 90_000))
+    assert.equal(registry.earliestRecovery(new Set([key]), 90_000), 41 * 3_600_000)
+  }
+})
+
+test('PoolHealthRegistry: a disabled registry parks nothing, member- or account-wide', () => {
+  const registry = new PoolHealthRegistry({ enabled: false })
+  registry.markUnavailable(memberKey('codex', 'a1', 'm'), TRANSIENT_COOLDOWN_MS, 'SERVER', 0)
+  registry.markUnavailable(accountKey('codex', 'a2'), AUTH_COOLDOWN_MS, 'AUTH', 0)
+  assert.equal(registry.isMemberAvailable('codex', 'a1', 'm', 0), true, 'a transient failure parks nothing')
+  assert.equal(registry.isMemberAvailable('codex', 'a2', 'm', 0), true, 'an account-wide failure parks nothing')
+  assert.equal(
+    registry.earliestRecoveryRecord(new Set([memberKey('codex', 'a1', 'm'), accountKey('codex', 'a2')]), 0),
+    undefined,
+    'no recovery hint exists when nothing was recorded',
+  )
+})
+
+test('PoolHealthRegistry: the Settings switch clears existing cooldowns and records no more', () => {
+  const registry = new PoolHealthRegistry()
+  registry.markUnavailable(memberKey('codex', 'a1', 'm'), TRANSIENT_COOLDOWN_MS, 'SERVER', 0)
+  assert.equal(registry.isMemberAvailable('codex', 'a1', 'm', 0), false)
+  registry.setEnabled(false)
+  assert.equal(registry.isMemberAvailable('codex', 'a1', 'm', 0), true, 'disabling releases what was already parked')
+  registry.markUnavailable(memberKey('codex', 'a1', 'm'), TRANSIENT_COOLDOWN_MS, 'SERVER', 0)
+  assert.equal(registry.isMemberAvailable('codex', 'a1', 'm', 0), true, 'and records nothing afterwards')
+  registry.setEnabled(true)
+  registry.markUnavailable(memberKey('codex', 'a1', 'm'), TRANSIENT_COOLDOWN_MS, 'SERVER', 0)
+  assert.equal(registry.isMemberAvailable('codex', 'a1', 'm', 0), false, 're-enabling restores isolation')
 })

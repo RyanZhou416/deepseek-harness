@@ -8,12 +8,11 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import type { FakeRpcHandler } from './fake-connection.js'
+import type { SubscriptionsRpcHandler as ConnectionRpcHandler } from '../src/auth/rpc.js'
 import type { RpcResult } from '../src/compat.js'
 import { createFakeConnection } from './fake-connection.js'
 
@@ -27,13 +26,13 @@ interface FakeStore {
 }
 
 /** Mount the plugin with fake llm/connection (and optional attachments); return the RPC handler. */
-async function mount(attachments?: FakeStore): Promise<FakeRpcHandler> {
+async function mount(attachments?: FakeStore, provider: 'codex' | 'grok' = 'codex'): Promise<ConnectionRpcHandler> {
   const ctx = new Context()
   ctx.provide('llm', { registerAdapter: () => Object.assign(() => {}, { replace: () => {} }) })
   const fake = createFakeConnection()
   ctx.provide('connection', fake.connection)
   if (attachments !== undefined) ctx.provide('attachments', attachments)
-  ctx.plugin(plugin, { providers: ['codex'] })
+  ctx.plugin(plugin, { providers: [provider] })
   await new Promise(resolve => setTimeout(resolve, 50))
   assert.ok(fake.registered(), 'the subscriptions-auth routes were registered')
   return fake.handler
@@ -42,7 +41,7 @@ async function mount(attachments?: FakeStore): Promise<FakeRpcHandler> {
 const REF = { attachmentId: 'att-1', mediaType: 'image/png', bytes: 2, width: 1, height: 1 }
 
 async function call(
-  handler: FakeRpcHandler,
+  handler: ConnectionRpcHandler,
   payload: unknown,
 ): Promise<RpcResult<unknown>> {
   return handler('image', payload, new AbortController().signal)
@@ -133,46 +132,38 @@ test('video endpoint: name validation and missing file', async () => {
   if (!missing.ok) assert.equal(missing.error.code, 'internal')
 })
 
-test('speed endpoints: per-model tier round trip and payload validation', async () => {
+test('speed endpoints: per-session tier round trip and payload validation', async () => {
   const handler = await mount()
   const signal = new AbortController().signal
   // Logged out and undiscovered: standard tier, no fast-capable models.
-  assert.deepEqual(await handler('speed', { provider: 'claude', model: 'claude-opus-5' }, signal), {
+  assert.deepEqual(await handler('speed', { sessionId: 's1' }, signal), {
     ok: true,
     value: { tier: 'standard', fastModels: [] },
   })
-  assert.deepEqual(await handler('setSpeed', { provider: 'claude', model: 'claude-opus-5', tier: 'fast' }, signal), {
+  assert.deepEqual(await handler('setSpeed', { sessionId: 's1', tier: 'fast' }, signal), {
     ok: true,
     value: { ok: true },
   })
-  assert.deepEqual(await handler('speed', { provider: 'claude', model: 'claude-opus-5' }, signal), {
+  assert.deepEqual(await handler('speed', { sessionId: 's1' }, signal), {
     ok: true,
     value: { tier: 'fast', fastModels: [] },
   })
-  // The tier belongs to the model it was set for: a sibling model on the same
-  // route, and the same model id on another route, both stay standard.
-  assert.deepEqual(await handler('speed', { provider: 'claude', model: 'claude-sonnet-5' }, signal), {
+  // Another session is unaffected; Standard is an explicit session choice.
+  assert.deepEqual(await handler('speed', { sessionId: 's2' }, signal), {
     ok: true,
     value: { tier: 'standard', fastModels: [] },
   })
-  assert.deepEqual(await handler('speed', { provider: 'codex', model: 'claude-opus-5' }, signal), {
-    ok: true,
-    value: { tier: 'standard', fastModels: [] },
-  })
-  // Setting standard clears the stored entry.
-  await handler('setSpeed', { provider: 'claude', model: 'claude-opus-5', tier: 'standard' }, signal)
-  assert.deepEqual(await handler('speed', { provider: 'claude', model: 'claude-opus-5' }, signal), {
+  await handler('setSpeed', { sessionId: 's1', tier: 'standard' }, signal)
+  assert.deepEqual(await handler('speed', { sessionId: 's1' }, signal), {
     ok: true,
     value: { tier: 'standard', fastModels: [] },
   })
 
   const bad = [
-    ['speed', {}, /provider/],
+    ['speed', {}, /sessionId/],
     ['speed', 'nope', /object/],
-    ['speed', { provider: 'claude' }, /model/],
-    ['setSpeed', { provider: 'claude', model: 'claude-opus-5' }, /tier/],
-    ['setSpeed', { provider: 'claude', model: 'claude-opus-5', tier: 'ludicrous' }, /tier/],
-    ['setSpeed', { provider: 'nope', model: 'm', tier: 'fast' }, /provider/],
+    ['setSpeed', { sessionId: 's1' }, /tier/],
+    ['setSpeed', { sessionId: 's1', tier: 'ludicrous' }, /tier/],
   ] as const
   for (const [endpoint, payload, pattern] of bad) {
     const result = await handler(endpoint, payload, signal)
@@ -184,20 +175,44 @@ test('speed endpoints: per-model tier round trip and payload validation', async 
   }
 })
 
-test('a stored speed tier survives a host restart', async () => {
-  const handler = await mount()
+test('cooldown RPC: a failed save preserves both live pools and a later save can still succeed', async t => {
+  const { PoolHealthRegistry } = await import('../src/providers/pool-health.js')
+  const handler = await mount(undefined, 'grok')
   const signal = new AbortController().signal
-  await handler('setSpeed', { provider: 'claude', model: 'durable-model', tier: 'fast' }, signal)
-  // A restart drops every in-process snapshot; only the file carries the tier.
-  const { loadModelDefaults, resetModelDefaultsForTests } = await import('../src/model-defaults.js')
-  await resetModelDefaultsForTests()
-  await loadModelDefaults()
-  const restarted = await mount()
-  assert.deepEqual(await restarted('speed', { provider: 'claude', model: 'durable-model' }, signal), {
-    ok: true,
-    value: { tier: 'fast', fastModels: [] },
-  })
-  await restarted('setSpeed', { provider: 'claude', model: 'durable-model', tier: 'standard' }, signal)
+  const save = (enabled: boolean) => handler('setPoolCooldown', { enabled }, signal)
+  const status = async () => {
+    const result = await handler('status', {}, signal)
+    assert.ok(result.ok)
+    return (result.value as { poolCooldown: boolean }).poolCooldown
+  }
+  const changes = t.mock.method(PoolHealthRegistry.prototype, 'setEnabled')
+  const path = join(process.env.DSH_HOME as string, 'plugins', 'subscriptions', 'pool-cooldown.json')
+  // A directory at the destination makes rename fail even when tests run as root.
+  mkdirSync(path, { recursive: true })
+  try {
+    assert.equal((await save(false)).ok, false)
+    assert.equal(await status(), true)
+    assert.equal(changes.mock.callCount(), 0, 'even a temporary disable would clear existing cooldowns')
+  } finally {
+    rmdirSync(path)
+  }
+  assert.equal((await save(false)).ok, true)
+  assert.equal(await status(), false)
+  const pools = new Set(changes.mock.calls.map(call => {
+    assert.ok(call.this instanceof PoolHealthRegistry)
+    return call.this
+  }))
+  assert.equal(pools.size, 2, 'chat and images')
+  for (const pool of pools) {
+    pool.markUnavailable('member', 60_000, 'SERVER')
+    assert.equal(pool.isAvailable('member'), true)
+  }
+  assert.equal((await save(true)).ok, true)
+  assert.equal(await status(), true)
+  for (const pool of pools) {
+    pool.markUnavailable('member', 60_000, 'SERVER')
+    assert.equal(pool.isAvailable('member'), false)
+  }
 })
 
 test('status endpoint: one corrupt provider entry degrades alone, others still report', async () => {
@@ -220,49 +235,4 @@ test('status endpoint: one corrupt provider entry degrades alone, others still r
   const providers = (result.value as { providers: Record<string, { accounts: unknown[]; detail?: string }> }).providers
   assert.equal(providers.codex.accounts.length, 1, 'codex still reports its account')
   assert.equal(providers.claude.accounts.length, 0, 'the corrupt claude entry is skipped')
-})
-
-/** The claude accounts one `status` call reports. */
-async function claudeAccounts(handler: FakeRpcHandler): Promise<{ key: string }[]> {
-  const result = await handler('status', {}, new AbortController().signal)
-  assert.ok(result.ok, 'the status call must succeed')
-  if (!result.ok) return []
-  const providers = (result.value as { providers: Record<string, { accounts: { key: string }[] }> }).providers
-  return providers.claude.accounts
-}
-
-test('status endpoint: an account key holds no function of the refresh token', async () => {
-  const home = process.env.DSH_HOME as string
-  const storePath = join(home, 'plugins', 'subscriptions', 'auth.json')
-  const refreshToken = 'refresh-token-value'
-  // A stored key that names nothing but the session's refresh token. Reading the store
-  // must replace it, because this key reaches the client.
-  const derivedKey = `token-${createHash('sha256').update(refreshToken).digest('hex').slice(0, 16)}`
-  writeFileSync(storePath, JSON.stringify({
-    claude: {
-      default: derivedKey,
-      accounts: {
-        [derivedKey]: {
-          accessToken: 'at', refreshToken, expiresAt: Date.now() + 3_600_000, scopes: 'user:profile',
-        },
-      },
-    },
-  }, null, 2), { mode: 0o600 })
-
-  const reported = await claudeAccounts(await mount())
-  assert.equal(reported.length, 1)
-  const key = reported[0].key
-  assert.match(key, /^account-[0-9a-f]{16}$/)
-  assert.notEqual(key, derivedKey)
-  assert.equal(key.includes(refreshToken), false)
-
-  // The first mount reports and persists the same key: the status call fans out to every
-  // provider, and those concurrent reads may not each mint a key of their own.
-  const afterFirst = JSON.parse(readFileSync(storePath, 'utf8')) as { claude: { accounts: Record<string, unknown> } }
-  assert.deepEqual(Object.keys(afterFirst.claude.accounts), [key], 'the first mount persisted the reported key')
-
-  // The replacement is durable: a fresh plugin instance reports the same key.
-  assert.equal((await claudeAccounts(await mount()))[0].key, key)
-  const stored = JSON.parse(readFileSync(storePath, 'utf8')) as { claude: { accounts: Record<string, unknown> } }
-  assert.deepEqual(Object.keys(stored.claude.accounts), [key], 'the store now holds the minted key')
 })

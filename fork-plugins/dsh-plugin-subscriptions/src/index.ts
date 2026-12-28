@@ -1,6 +1,6 @@
 /**
  * dsh-plugin-subscriptions: register OAuth-subscription LLM providers
- * (ChatGPT/Codex, Claude, Grok, GitHub Copilot, Google Antigravity, Cursor) on `ctx.llm`, and expose the `/subscriptions-auth`
+ * (ChatGPT/Codex, Claude, Grok, GitHub Copilot, Google AI Ultra) on `ctx.llm`, and expose the `/subscriptions-auth`
  * RPC channel the web Settings page uses to run the logins. The token store
  * lives at `~/.dsh/plugins/subscriptions/auth.json`; the channel registers only when
  * a host `connection` service exists, so headless compositions load fine.
@@ -9,141 +9,138 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { LlmError, QUOTA_EXCEEDED_CODE, errorChain } from '@deepseek-ai/dsh-llm'
+import { errorChain } from '@deepseek-ai/dsh-llm'
 import type {
   AdapterRegistrationHandle,
+  GenerateOptions,
   LlmAdapter,
   LlmModelInfo,
   LlmResolvedModelInfo,
 } from '@deepseek-ai/dsh-llm'
 // Type-only: activates the `ctx.tools` Context merge for the inject block.
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type {} from '@deepseek-ai/dsh-tools'
+import type {} from '@deepseek-ai/dsh-agent'
 // Type-only: activates the `ctx.web` Context merge for optional registration.
 import type {} from '@deepseek-ai/dsh-web'
-// Type-only: activates the `ctx.llmRequestRecord` Context merge for the Claude route's injection.
-import type {} from '@deepseek-ai/dsh-llm-request-record'
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
-import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
-import { SubscriptionCacheSchema, resolveSubscriptionCachePolicy } from './cache-policy.js'
-import type { SubscriptionCachePolicy } from './cache-policy.js'
-import { ClaudeRequestRecordPort } from './providers/claude-wire-record.js'
-import { createFileUsageStore } from './providers/usage-store.js'
-import { configureClaudeTransport, stopBridge } from './transport/claude-fetch.js'
-import { DEFAULT_MAX_QUEUED_BYTES } from './transport/bridge.js'
 import { OAuthFlowManager, type OAuthAttempt } from './auth/oauth-flow.js'
 import { DeviceFlowManager, type DeviceAttempt } from './auth/device-flow.js'
+import {
+  completeKimiLogin,
+  fetchKimiIdentity,
+  fetchKimiModels,
+  isKimiPermanentRefreshError,
+  KIMI_API_BASE,
+  KIMI_PREEMPT_MS,
+  kimiDeviceFlow,
+  kimiHeaders,
+  refreshKimi,
+} from './auth/kimi.js'
+import {
+  isQwenPermanentRefreshError,
+  QWEN_STANDARD_BASE,
+  QWEN_USER_AGENT,
+  qwenSessionFromKey,
+  refreshQwen,
+} from './auth/qwen.js'
+import { isGlmPermanentRefreshError, refreshGlm, startGlmLogin } from './auth/zcode.js'
+import { fetchGlmUsage } from './providers/glm-usage.js'
+import { fetchGlmModels } from './providers/glm-models.js'
+import { fetchKimiUsage } from './providers/kimi-usage.js'
+import { exchangeQwenCliToken, listQwenConsoleModels, startQwenConsoleLogin } from './auth/qwen-console.js'
+import type { QwenConsoleAttempt } from './auth/qwen-console.js'
+import { fetchQwenUsage } from './providers/qwen-usage.js'
+import type { GlmLoginAttempt } from './auth/zcode.js'
+import { ChatSubscriptionAdapter } from './providers/chat-subscription.js'
+import type { ChatSubscriptionReasoning, ChatSubscriptionSession } from './providers/chat-subscription.js'
 import { readFile } from 'node:fs/promises'
-import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import {
-  readClaudeCodeCredentialSource,
-  readClaudeCodeCredentials,
-  claudeReadOnlyUse,
-  refreshClaudeSynced,
-  resolveClaudeReadOnlyRefresh,
-} from './auth/claude-code-creds.js'
-import type { ClaudeSourceCredential } from './auth/claude-code-creds.js'
-import {
-  CLAUDE_CREDENTIAL_IS_FIRST_PARTY_OAUTH,
-  claudeCredentialCoordinationUnproven,
-  claudeCredentialIsExternal,
-  claudeCredentialModeOf,
-  claudeCredentialWritesBack,
-  planClaudeCredentialConversion,
-  resolveClaudeCredentialMode,
-} from './auth/claude-credential-ownership.js'
-import type { ClaudeCredentialMode } from './auth/claude-credential-ownership.js'
-import { BadRequest, projectPolicyLimits, registerAuthRpc } from './auth/rpc.js'
+import { readClaudeCodeCredentials, refreshClaudeSynced } from './auth/claude-code-creds.js'
+import { ResetRedemption, type ResetConsumeOutcome } from './providers/reset-redemption.js'
+import { BadRequest, registerAuthRpc } from './auth/rpc.js'
 import type {
   AuthController,
-  AccountStatus,
-  AvailabilityStatus,
-  CredentialOwnershipStatus,
-  CredentialStatus,
   ImageBytesResult,
   LoginMethod,
+  ModelDefaultsCatalog,
   ModelDefaultsController,
-  PolicyLimitsStatus,
-  PolicyStatus,
-  ProfileStatus,
-  ProtocolStatus,
-  ProviderFailureCode,
-  ProviderOperation,
-  ProviderOperationFailure,
+  ModelDefaultView,
+  PoolCooldownController,
   ProviderStatus,
   SpeedController,
+  SpeedTier,
   VideoBytesResult,
 } from './auth/rpc.js'
 import {
   defaultEffortOf,
-  defaultSpeedOf,
   loadModelDefaults,
-  modelDefaultsLoadError,
   setDefaultEffort,
-  setDefaultSpeed,
 } from './model-defaults.js'
 import {
   accountKeyOf,
   deleteAccountSession,
-  getAccountCredential,
+  getAccountSession,
   listAccounts,
-  pendingRotationAccounts,
-  recoverPendingRefreshRotations,
   resolveAccountKey,
   saveAccountSession,
   setDefaultAccount,
+  updateAccountSession,
   PROVIDER_IDS,
 } from './auth/store.js'
 import type {
   ClaudeSession,
   CodexSession,
   CopilotSession,
-  AntigravitySession,
-  CursorSession,
+  GoogleAiUltraSession,
+  GlmSession,
   GrokSession,
+  KimiSession,
   ProviderId,
+  QwenSession,
   StoredSession,
 } from './auth/store.js'
-import { DISCOVERY_TIMEOUT_MS, ENFORCEMENT_CODE, isMissingOrInvalidCredential, OAuthEndpointError, validateModels, withTimeout } from './providers/common.js'
-import type { FetchFn, ModelEntry, ProviderUsage, ResetCreditConsumeResult, ResetCreditList, UsagePoolState } from './providers/common.js'
-import { AccountTokenManager, durableStoreRefreshOwnership } from './providers/accounts.js'
-import { reconcileStoredCodexAliases } from './providers/cache-identities.js'
+import { DISCOVERY_TIMEOUT_MS, validateModels, withTimeout } from './providers/common.js'
+import { startCatalogRefresh } from './providers/catalog-refresh.js'
+import type { ModelEntry, ProviderUsage } from './providers/common.js'
+import { AccountTokenManager } from './providers/accounts.js'
 import type { AccountAwareAdapter } from './providers/accounts.js'
 import { DEFAULT_RATE_LIMIT_MAX_WAIT_MS, resolveRateLimitWait } from './providers/rate-limit.js'
 import type { RateLimitConfig } from './providers/rate-limit.js'
-import { catalogStore } from './providers/catalog-store.js'
+import { DEFAULT_PROMPT_CACHE_TTL } from './translate/anthropic.js'
+import type { PromptCacheTtl } from './translate/anthropic.js'
+import type { HostPathMapper } from './translate/resolved.js'
+import { accountCatalogStore, catalogStore } from './providers/catalog-store.js'
+import { ClaudeCliVersionCache } from './providers/claude-cli-version.js'
+import type { CliVersion, NpmCliVersionCache } from './providers/npm-cli-version.js'
 import { CodexClientVersionCache } from './providers/codex-client-version.js'
-import { CodexAutoReset } from './providers/codex-auto-reset.js'
 import { CodexWebSearchProvider } from './providers/codex-search.js'
-import { PoolAdapter, usagePoolState } from './providers/pool.js'
-import { PoolSchedulingSchema, resolvePoolScheduling } from './providers/pool-scheduling.js'
-import type { PoolSchedulingPolicy } from './providers/pool-scheduling.js'
-import { PoolGateSchema } from './providers/pool-gate.js'
-import type { PoolGateConfig } from './providers/pool-gate.js'
+import { PoolAdapter } from './providers/pool.js'
 import { AccountPreferencesAdapter, accountAllowsPool, accountModelId, parseAccountModelId } from './providers/account-preferences.js'
-import { modelDisabledReason } from './providers/provider-catalog.js'
 export type { AccountPreferences, ProviderPreferences } from './provider-settings.js'
-import { pluginLlmError } from './llm-error.js'
 import { ImageAccountPool } from './providers/image-pool.js'
 import { registerWithAlias } from './tools/registration.js'
 import { buildAccountPools, poolKey } from './providers/pool-family.js'
 import type { PoolDefinition, PoolMemberRef } from './providers/pool-family.js'
-import { PoolHealthRegistry, isAuthCooldownReason } from './providers/pool-health.js'
-import { PoolUsageTracker, USAGE_TTL_MS, usageFailureFacts } from './providers/pool-usage.js'
-import type { UsageFetcher } from './providers/pool-usage.js'
-import { appendUsageRefreshTrace } from './providers/usage-refresh-log.js'
-import type { UsageRefreshMode, UsageRefreshTrace } from './providers/usage-refresh-log.js'
-import { forgetUnifiedRateLimit, renameUnifiedRateLimit, unifiedRateLimitFor } from './providers/unified-rate-limit.js'
+import { PoolHealthRegistry } from './providers/pool-health.js'
+import { PoolUsageTracker } from './providers/pool-usage.js'
+import { BADGE_FORCE_MIN_INTERVAL_MS } from './usage/refresh-policy.js'
+import { observeUsageFetchers, type SnapshotObserver, type UsageFetchers } from './usage/snapshot-hook.js'
+import { WindowStore } from './usage/window-store.js'
+import type { HostSessionQuery } from './usage/host-events.js'
+import { PreTracking } from './usage/pre-tracking.js'
+import { UsageService } from './usage/service.js'
+import { createUsageHistoryController } from './usage/usage-rpc.js'
+import { PoolCooldown } from './pool-cooldown.js'
+import type { RequestEnd } from './providers/replay.js'
 import {
   CodexAdapter,
   codexFlow,
   CODEX_PREEMPT_MS,
   codexProfileClaims,
   exchangeCodexCode,
-  consumeCodexResetCredit,
-  fetchCodexResetCredits,
-  fetchCodexPoolUsage,
   fetchCodexUsage,
+  fetchCodexResetCredits,
+  consumeCodexResetCredit,
   isCodexPermanentRefreshError,
   refreshCodex,
 } from './providers/codex.js'
@@ -151,50 +148,11 @@ import {
   ClaudeAdapter,
   claudeFlow,
   CLAUDE_PREEMPT_MS,
-  claudeProfileReader,
-  claudeSettingsFetch,
   exchangeClaudeCode,
   fetchClaudeUsage,
   isClaudePermanentRefreshError,
   refreshClaude,
-  carryClaudeIdentity,
 } from './providers/claude.js'
-import { ClaudeMaintenanceController } from './providers/claude-maintenance.js'
-import { ClaudeContinuationState } from './providers/claude-continuation-state.js'
-import { ClaudeSessionRecovery } from './providers/claude-session-recovery.js'
-import { LOCAL_CONTINUATION_STATE_UNAVAILABLE } from './providers/claude-continuation-io.js'
-import type { ClaudeContinuationReadiness } from './providers/claude.js'
-import { ClaudeProtocolBlockStore } from './providers/claude-protocol-state.js'
-import { CLAUDE_PROTOCOL_PROFILE, claudeProtocolFingerprint, claudeRoleHeaders } from './providers/claude-protocol.js'
-import {
-  CLAUDE_DEFAULT_POLICY_ORIGIN,
-  ClaudeOrgPinChecker,
-  ClaudePolicyLimitsOwner,
-  policyKeyMapping,
-  policyLimitsEligibilityFor,
-  policyLimitsTransport,
-} from './providers/claude-policy-limits.js'
-import type {
-  ClaudePolicyLimitsOptions,
-  ClaudePolicyLimitsScheduler,
-  DshPolicyOperation,
-  PolicyKeyMapping,
-  PolicyLimitsReadFailure,
-} from './providers/claude-policy-limits.js'
-import { FileClaudePolicyLimitsState } from './providers/claude-policy-limits-state.js'
-import type { CoreTransport } from './claude-core/index.js'
-import { claudeScopesFor } from './providers/claude-managed-settings.js'
-import type { ClaudePolicyConsumer, ClaudePolicyHttpClassifier } from './providers/claude-managed-settings.js'
-import { claudeHttpLlmError } from './providers/claude-failure.js'
-import type { ClaudeFailureDecision } from './providers/claude-failure.js'
-import { CLIENT_VERSION_UNSUPPORTED_CODE } from './providers/claude-failure.js'
-import { POLICY_KEYS, HIPAA_TAINT } from './claude-core/policy-registry.js'
-import { parseOrgPin } from './claude-core/org-pin.js'
-import { coreFailure } from './claude-core/index.js'
-import type { CoreFailure, PolicyAnswer } from './claude-core/index.js'
-import type { ClaudeEnginePolicy } from './claude-engine/index.js'
-import { resolveClaudeMaintenanceConfig } from './providers/claude-account-state.js'
-import { FileClaudeMaintenancePersistence } from './providers/claude-maintenance-state.js'
 import {
   GrokAdapter,
   grokFlow,
@@ -212,62 +170,41 @@ import {
   isCopilotPermanentRefreshError,
   refreshCopilot,
 } from './providers/copilot.js'
+import { GoogleAiUltraAdapter } from './providers/google-ai-ultra.js'
+import { fetchGoogleAiUltraUsage } from './providers/google-ai-ultra-usage.js'
+import { GOOGLE_AI_ULTRA_MODELS } from './providers/google-ai-ultra-models.js'
+import { GoogleAllowanceCooldowns } from './providers/google-ai-ultra-errors.js'
 import {
-  AntigravityAdapter,
-  antigravityFlow,
-  ANTIGRAVITY_PREEMPT_MS,
-  exchangeAntigravityCode,
-  fetchAntigravityUsage,
-  isAntigravityPermanentRefreshError,
-  refreshAntigravity,
-  resolveAntigravityOAuthConfig,
-} from './providers/antigravity.js'
-import type { AntigravityRuntimeConfig } from './providers/antigravity.js'
-import {
-  CursorAdapter,
-  CURSOR_PREEMPT_MS,
-  beginCursorLogin,
-  isCursorPermanentRefreshError,
-  loadCursorAccountUsage,
-  refreshCursor,
-} from './providers/cursor.js'
-import type { CursorLoginHandle } from './providers/cursor.js'
+  exchangeGoogleAiUltraCode,
+  GOOGLE_AI_ULTRA_PREEMPT_MS,
+  googleAiUltraFlow,
+  isGoogleAiUltraPermanentRefreshError,
+  redactGoogleAiUltraOAuthError,
+  refreshGoogleAiUltra,
+  resolveGoogleAiUltraCredentials,
+  revokeGoogleAiUltraToken,
+} from './providers/google-ai-ultra-oauth.js'
+import type { GoogleAiUltraConfig, GoogleAiUltraCredentials } from './providers/google-ai-ultra-oauth.js'
 import { createXSearchTool } from './tools/x-search.js'
 import { createImageGenerateTool } from './tools/image-generate.js'
 import { createVideoGenerateTool, videosDirectory } from './tools/video-generate.js'
-import { proxiedFetch, proxyGetConfig, proxySetConfig, proxyTestConnection } from './http.js'
-import { ProviderSettingsStore, PROVIDER_TOOLS, validatePreferences, waivesUsageFloor } from './provider-settings.js'
+import { ensureConnectAttemptTimeout, proxiedFetch, proxyGetConfig, proxySetConfig, proxyTestConnection, restoreConnectAttemptTimeout } from './http.js'
+import { ProviderSettingsStore, PROVIDER_TOOLS, validatePreferences } from './provider-settings.js'
+import { ModelSpeeds } from './model-speeds.js'
 
 export type { ModelEntry, ProviderUsage, UsageWindow } from './providers/common.js'
 export type { RateLimitConfig, RateLimitWait } from './providers/rate-limit.js'
-export type {
-  AccountStatus,
-  AvailabilityCode,
-  AvailabilityStatus,
-  CredentialCode,
-  CredentialStatus,
-  PolicyCode,
-  PolicyScope,
-  PolicyStatus,
-  ProfileStatus,
-  ProtocolCode,
-  ProtocolStatus,
-  ProviderFailureCode,
-  ProviderOperation,
-  ProviderOperationFailure,
-  ProviderStatus,
-  ProviderUnavailableCode,
-} from './auth/rpc.js'
-export type { AntigravitySession, ClaudeSession, CodexSession, CopilotSession, CursorSession, GrokSession, ProviderId } from './auth/store.js'
+export type { ProviderStatus } from './auth/rpc.js'
+export type { GoogleAiUltraSession, ClaudeSession, CodexSession, CopilotSession, GrokSession, ProviderId } from './auth/store.js'
 
 export const name = 'dsh-plugin-subscriptions'
 export const inject = ['llm']
 
 /** Default maximum provider idle time while one stream read is outstanding. */
-const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000
 
 /** Bound on one pool quota poll — member selection must not hang on a usage endpoint. */
-const POOL_USAGE_TIMEOUT_MS = DISCOVERY_TIMEOUT_MS
+export const POOL_USAGE_TIMEOUT_MS = DISCOVERY_TIMEOUT_MS
 export { withTimeout } from './providers/common.js'
 
 /** Plugin config, validated by the same-named schemastery schema. */
@@ -278,48 +215,22 @@ export interface Config {
   providers?: ProviderId[]
   /** Maximum provider idle time while one stream read is outstanding (default five minutes). */
   streamIdleTimeoutMs?: number
-  /** Maximum unread bytes per Claude transport response; consumed bytes do not count (default 32 MiB). */
-  claudeTransportMaxQueuedBytes?: number
   /**
-   * What a Claude request tells the model about its own environment, in place of the harness
-   * identity section. Clamped to this route: the harness identity stays in force everywhere
-   * else. Empty omits the identity entirely.
+   * How long Anthropic keeps the Claude conversation cache after its last use:
+   * `'5m'` (default, the API's own default) or `'1h'`. One hour writes cache
+   * entries at 2× the input price instead of 1.25×, and pays off when you
+   * regularly pause longer than five minutes between messages. Claude only;
+   * compaction and session-title requests always stay on five minutes.
    */
-  claudeIdentityLine?: string
+  claudePromptCacheTtl?: PromptCacheTtl
   /**
-   * Whether a refresh of a keychain-imported Claude account is written back into Claude
-   * Code's own credential store. Off by default: that store belongs to another application,
-   * and a browser-authorized account never touches it. Turning it on keeps an installed
-   * `claude` CLI in sync with a rotation this plugin performs.
+   * Claude only: tool-name patterns sent with `defer_loading: true`, with the
+   * server-side tool search tool added, so the model loads those definitions
+   * on demand instead of carrying them in every request. A pattern is a
+   * literal name or a prefix ending in `*` (`mcp__*`). Default empty: the
+   * request body is unchanged.
    */
-  syncClaudeCodeCredentials?: boolean
-  /** Demand-driven metadata freshness; no duration starts a polling timer. */
-  cache?: Partial<SubscriptionCachePolicy>
-  /**
-   * Claude account-maintenance bounds. Every value is validated at load: a zero
-   * or negative bound is a misconfiguration, because none of them switches a
-   * maintenance capability off. The credential lead defaults to the provider's
-   * own `CLAUDE_PREEMPT_MS` baseline rather than a second copy of the constant.
-   */
-  claudeMaintenance?: {
-    /** Lead time before credential expiry at which the renewal timer runs. */
-    refreshLeadMs?: number
-    /** How long an accepted account profile stays fresh. */
-    profileMaxAgeMs?: number
-    /** Period between managed-settings polls while an account is bound. */
-    policyPollMs?: number
-    /** Bound on one profile or settings read. */
-    readTimeoutMs?: number
-    /** First retry delay after a failed maintenance cycle. */
-    failureBackoffMs?: number
-    /** Ceiling the failure backoff doubles up to. */
-    maxFailureBackoffMs?: number
-    /**
-     * Floor between two credential checks, so a server that keeps answering with a
-     * short-lived or unchanged expiry cannot turn a successful cycle into a zero-delay loop.
-     */
-    minRefreshDelayMs?: number
-  }
+  claudeDeferTools?: string[]
   /** Whether and how long a route waits out a closed rate-limit window. */
   rateLimit?: RateLimitConfig
   /** Advisory model catalogs overriding the built-in defaults, per provider. */
@@ -328,61 +239,51 @@ export interface Config {
     claude?: ModelEntry[]
     grok?: ModelEntry[]
     copilot?: ModelEntry[]
-    antigravity?: ModelEntry[]
-    cursor?: ModelEntry[]
+    'google-ai-ultra'?: ModelEntry[]
+    kimi?: ModelEntry[]
+    glm?: ModelEntry[]
+    qwen?: ModelEntry[]
   }
-  /** Antigravity-specific OAuth and endpoint configuration. */
-  antigravity?: AntigravityRuntimeConfig & {
-    /** Google OAuth client id. May instead be supplied as ANTIGRAVITY_CLIENT_ID. */
-    clientId?: string
-    /** Google OAuth client secret, when required by the client registration. */
-    clientSecret?: string
-  }
+  /**
+   * GLM Coding Plan station. `bigmodel` (mainland, bigmodel.cn) is the
+   * default; `zai` targets the international z.ai account system. New logins follow this choice. Saved accounts keep their station.
+   */
+  glm?: { station?: 'bigmodel' | 'zai' }
+  /** Google AI Ultra Desktop OAuth credentials and optional Interactions API base URL. */
+  googleAiUltra?: GoogleAiUltraConfig
   /** Same-subscription account pools (and optional extra tier models). */
   pool?: {
-    /** Enable account pooling (default true; needs ≥2 accounts of one provider). */
+    /** Enable account pooling, including single-account routes (default true). */
     enabled?: boolean
     /** Member selection: plain priority failover, or quota-aware urgency scheduling. */
-    strategy?: 'priority' | 'quota_aware'
-    /** Bounded reset/finishing preferences and per-account concurrency penalty. */
-    scheduling?: Partial<PoolSchedulingPolicy>
-    /**
-     * Account concurrency, request limiter and backoff. A subscription account
-     * serves at most this many sessions; each session sends one request at a
-     * time, and each account's request limiter is shared by all of them.
-     */
-    concurrency?: PoolGateConfig
+    strategy?: 'priority' | 'quota_aware' | 'quota_normalized'
+    /** A challenger must out-score the sticky member by this factor to take over (default 2). */
+    switchMargin?: number
     /** Auto-pool every catalog model across a provider's logged-in accounts (default true). */
     autoAccounts?: boolean
+    /** @deprecated Use {@link autoAccounts}. */
+    autoFamilies?: boolean
+    /**
+     * Remember failed members and skip them on later requests (default true).
+     * Set false to leave retry/backoff entirely to the host LLM retry policy:
+     * failover inside one request still works, but a transient failure no
+     * longer parks the account, so a single-account setup can retry.
+     */
+    cooldown?: boolean
     /** Explicit account lists for one catalog model (same provider); replaces the auto pool. */
     families?: Record<string, PoolMemberRef[]>
     /** Extra picker entries with heterogeneous fallbacks, listed under the first member's provider. */
     tiers?: Record<string, PoolMemberRef[]>
   }
-  /**
-   * Advisory accounting for one Claude continuation-state operation (default 5000).
-   *
-   * It never ends a wait and never refuses a request: every state wait runs until its operation
-   * settles and ends only when the caller cancels or the plugin is disposed. The resolved value is
-   * still raised to at least the lock input plus 2000 ms, so an existing configuration keeps the
-   * value it resolved before; that margin changes no outcome now.
-   */
-  continuationStateDeadlineMs?: number
-  /**
-   * Backoff and lease input for one continuation-state lock (default 2000). It is not a wait bound:
-   * a live holder is waited out, and only a lock path that cannot be created refuses the operation
-   * instead of running it unowned.
-   */
-  continuationStateLockTimeoutMs?: number
 }
 
-const providerIdSchema = z.union(['codex', 'claude', 'grok', 'copilot', 'antigravity', 'cursor'])
+const providerIdSchema = z.union(['codex', 'claude', 'grok', 'copilot', 'google-ai-ultra', 'kimi', 'glm', 'qwen'])
 const modelEntrySchema: z<ModelEntry> = z.object({
   id: z.string().required(),
   name: z.string(),
   contextWindow: z.number().step(1).min(1),
   maxTokens: z.number().step(1).min(1),
-  inputModalities: z.union([z.array(z.union(['text', 'image'])).min(1), z.const(undefined)]),
+  inputModalities: z.union([z.array(z.union(['text', 'image'])).min(1)]),
   wire: z.union(['chat-completions', 'responses']),
 })
 
@@ -392,60 +293,14 @@ const poolMemberSchema: z<PoolMemberRef> = z.object({
   model: z.string().required(),
 })
 
-/** The per-operation accounting input in force when the configuration states none. */
-export const DEFAULT_CONTINUATION_STATE_DEADLINE_MS = 5_000
-
-/** The lock backoff and lease input in force when the configuration states none. */
-export const DEFAULT_CONTINUATION_STATE_LOCK_TIMEOUT_MS = 2_000
-
-/** The margin the resolved accounting input keeps above the lock input for compatibility. */
-const CONTINUATION_STATE_DEADLINE_MARGIN_MS = 2_000
-
-/**
- * The validated accounting input this installation runs with.
- *
- * The schema validates and defaults this field, so a configuration that reached `apply` states a
- * number; this is the one place that reads it, rather than defaulting it again at a call site.
- * The value is raised to at least the lock input plus
- * {@link CONTINUATION_STATE_DEADLINE_MARGIN_MS}, so an existing configuration keeps the value it
- * resolved before. No wait ends or refuses because of either value, so the margin changes no
- * outcome.
- * @param config - the resolved plugin configuration.
- * @returns the accounting input in milliseconds.
- */
-export function resolveContinuationStateDeadlineMs(config: Config): number {
-  const stated = config.continuationStateDeadlineMs ?? DEFAULT_CONTINUATION_STATE_DEADLINE_MS
-  return Math.max(stated, resolveContinuationStateLockTimeoutMs(config) + CONTINUATION_STATE_DEADLINE_MARGIN_MS)
-}
-
-/**
- * The validated lock backoff and lease input this installation runs with.
- * @param config - the resolved plugin configuration.
- * @returns the input in milliseconds.
- */
-export function resolveContinuationStateLockTimeoutMs(config: Config): number {
-  return config.continuationStateLockTimeoutMs ?? DEFAULT_CONTINUATION_STATE_LOCK_TIMEOUT_MS
-}
-
 export const Config: z<Config> = z.object({
-  providers: z.array(providerIdSchema).default(['codex', 'claude', 'grok', 'copilot', 'antigravity', 'cursor']),
+  providers: z.array(providerIdSchema).default([
+    'codex', 'claude', 'grok', 'copilot', 'google-ai-ultra', 'kimi', 'glm', 'qwen',
+  ]),
   codexClientVersion: z.string(),
   streamIdleTimeoutMs: z.number().min(1).default(DEFAULT_STREAM_IDLE_TIMEOUT_MS),
-  claudeTransportMaxQueuedBytes: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(DEFAULT_MAX_QUEUED_BYTES),
-  claudeIdentityLine: z.string(),
-  continuationStateDeadlineMs: z.number().step(1).min(100).max(10_000).default(DEFAULT_CONTINUATION_STATE_DEADLINE_MS),
-  continuationStateLockTimeoutMs: z.number().step(1).min(100).max(10_000).default(DEFAULT_CONTINUATION_STATE_LOCK_TIMEOUT_MS),
-  syncClaudeCodeCredentials: z.boolean(),
-  cache: SubscriptionCacheSchema,
-  claudeMaintenance: z.object({
-    refreshLeadMs: z.number(),
-    profileMaxAgeMs: z.number(),
-    policyPollMs: z.number(),
-    readTimeoutMs: z.number(),
-    failureBackoffMs: z.number(),
-    maxFailureBackoffMs: z.number(),
-    minRefreshDelayMs: z.number(),
-  }),
+  claudePromptCacheTtl: z.union(['5m', '1h']).default(DEFAULT_PROMPT_CACHE_TTL),
+  claudeDeferTools: z.array(z.string()).default([]),
   rateLimit: z.object({
     wait: z.boolean().default(true),
     maxWaitMs: z.number().min(1).default(DEFAULT_RATE_LIMIT_MAX_WAIT_MS),
@@ -455,22 +310,26 @@ export const Config: z<Config> = z.object({
     claude: z.array(modelEntrySchema),
     grok: z.array(modelEntrySchema),
     copilot: z.array(modelEntrySchema),
-    antigravity: z.array(modelEntrySchema),
-    cursor: z.array(modelEntrySchema),
+    'google-ai-ultra': z.union([z.array(modelEntrySchema)]),
+    kimi: z.array(modelEntrySchema),
+    glm: z.array(modelEntrySchema),
+    qwen: z.array(modelEntrySchema),
   }),
-  antigravity: z.object({
+  glm: z.object({
+    station: z.union(['bigmodel', 'zai']).default('bigmodel'),
+  }),
+  googleAiUltra: z.object({
     clientId: z.string(),
     clientSecret: z.string().role('secret'),
     baseURL: z.string(),
-    userAgent: z.string(),
-    onboard: z.boolean().default(true),
   }),
   pool: z.object({
     enabled: z.boolean().default(true),
-    strategy: z.union(['priority', 'quota_aware']).default('quota_aware'),
-    scheduling: PoolSchedulingSchema,
-    concurrency: PoolGateSchema,
+    strategy: z.union(['priority', 'quota_aware', 'quota_normalized']).default('quota_aware'),
+    switchMargin: z.number().min(1).default(2),
     autoAccounts: z.boolean().default(true),
+    autoFamilies: z.boolean(),
+    cooldown: z.boolean().default(true),
     families: z.dict(z.array(poolMemberSchema)),
     tiers: z.dict(z.array(poolMemberSchema)),
   }),
@@ -503,25 +362,103 @@ const DEFAULT_MODELS: Record<ProviderId, ModelEntry[]> = {
     { id: 'claude-sonnet-4.5', name: 'Claude Sonnet 4.5', inputModalities: ['text', 'image'] },
     { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', inputModalities: ['text', 'image'] },
   ],
-  // Static fallback only; the authenticated fetchAvailableModels response wins.
-  antigravity: [
-    { id: 'gemini-3-flash', name: 'Gemini 3 Flash', inputModalities: ['text', 'image'] },
-    { id: 'gemini-3.1-pro-high', name: 'Gemini 3.1 Pro High', inputModalities: ['text', 'image'] },
-    { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', inputModalities: ['text', 'image'] },
-    { id: 'claude-opus-4-6-thinking', name: 'Claude Opus 4.6 Thinking', inputModalities: ['text', 'image'] },
+  'google-ai-ultra': GOOGLE_AI_ULTRA_MODELS,
+  // Static fallback only; the authenticated /coding/v1/models response wins.
+  kimi: [
+    { id: 'kimi-for-coding', name: 'Kimi for Coding (K2.8)', contextWindow: 1_048_576 },
+    { id: 'kimi-for-coding-highspeed', name: 'Kimi for Coding Highspeed', contextWindow: 262_144 },
+    { id: 'k3', name: 'K3', contextWindow: 1_048_576 },
+    { id: 'k3-256k', name: 'K3 256K', contextWindow: 262_144 },
+    { id: 'k3.1-pro', name: 'K3.1 Pro', contextWindow: 1_048_576 },
+    { id: 'k3.1-pro-highspeed', name: 'K3.1 Pro Highspeed', contextWindow: 1_048_576 },
   ],
-  // Static fallback only. `Cursor.models.list` replaces it after login.
-  cursor: [
-    { id: 'composer-2.5', name: 'Composer 2.5' },
+  // Static fallback; `GET /api/paas/v4/models` replaces it after login.
+  glm: [
+    { id: 'glm-5.4', name: 'GLM-5.4', contextWindow: 1_000_000, maxTokens: 128_000,
+      inputModalities: ['text', 'image'] },
+    { id: 'glm-5.3', name: 'GLM-5.3', contextWindow: 1_000_000, maxTokens: 128_000 },
+    { id: 'glm-5.3-flash', name: 'GLM-5.3 Flash', contextWindow: 1_000_000, maxTokens: 128_000,
+      inputModalities: ['text', 'image'] },
+  ],
+  // 千问AI平台 has no GET /models; this is the documented fallback catalog.
+  // The console catalog (ListModelSeries) replaces it after the quota login,
+  // which is how preview models such as qwen4-max-preview appear.
+  qwen: [
+    { id: 'qwen4-max-preview', name: 'Qwen4 Max Preview', contextWindow: 1_000_000, maxTokens: 131_072 },
+    { id: 'qwen4-max', name: 'Qwen4 Max', contextWindow: 1_000_000, maxTokens: 131_072 },
+    { id: 'qwen3.8-max', name: 'Qwen3.8 Max', contextWindow: 1_000_000, maxTokens: 131_072 },
+    { id: 'qwen3.8-flash', name: 'Qwen3.8 Flash', contextWindow: 1_000_000, maxTokens: 131_072 },
+    { id: 'qwen3.7-plus', name: 'Qwen3.7 Plus', contextWindow: 1_000_000, maxTokens: 131_072 },
+    { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro', contextWindow: 1_000_000, maxTokens: 393_216 },
   ],
 }
 
+/**
+ * Kimi Code thinking depths: K3.1/K3/K2.8 Preview take low|high|max (default
+ * high, K2.8 Preview max); K2.7 Code Highspeed is fixed-on and has no levels.
+ */
+const KIMI_REASONING = [
+  { id: 'low', name: 'Low' },
+  { id: 'high', name: 'High' },
+  { id: 'max', name: 'Max' },
+] as const
+
+/** @internal Exported for tests only. */
+export function kimiReasoning(model: string): ChatSubscriptionReasoning | undefined {
+  switch (model) {
+    case 'k3.1-pro':
+    case 'k3.1-pro-highspeed':
+    case 'k3':
+    case 'k3-256k':
+      return { efforts: KIMI_REASONING, defaultEffort: 'high', body: effort => ({ reasoning_effort: effort }) }
+    case 'kimi-for-coding':
+      return { efforts: KIMI_REASONING, defaultEffort: 'max', body: effort => ({ reasoning_effort: effort }) }
+    default:
+      return undefined
+  }
+}
+
+/** GLM-5.3 always thinks; the effort level selects low|high|max depth. */
+const GLM_REASONING = [
+  { id: 'low', name: 'Low' },
+  { id: 'high', name: 'High' },
+  { id: 'max', name: 'Max' },
+] as const
+
+/** @internal Exported for tests only. */
+export function glmReasoning(model: string): ChatSubscriptionReasoning | undefined {
+  if (!/^glm-5(?:[.-]|$)/i.test(model) || /-legal$/i.test(model)) return undefined
+  return {
+    efforts: GLM_REASONING,
+    defaultEffort: 'max',
+    body: effort => ({ thinking: { type: 'enabled' }, reasoning_effort: effort }),
+  }
+}
+
+/**
+ * 千问AI平台 exposes low|medium|xhigh directly on Qwen3.8 (default xhigh);
+ * other catalog entries keep the provider default.
+ */
+const QWEN_REASONING = [
+  { id: 'low', name: 'Low' },
+  { id: 'medium', name: 'Medium' },
+  { id: 'xhigh', name: 'Extra High' },
+] as const
+
+/** @internal Exported for tests only. */
+export function qwenReasoning(model: string): ChatSubscriptionReasoning | undefined {
+  if (!model.startsWith('qwen4') && !model.startsWith('qwen3.8') && model !== 'deepseek-v4-pro') return undefined
+  return { efforts: QWEN_REASONING, defaultEffort: 'xhigh', body: effort => ({ reasoning_effort: effort }) }
+}
+
 /** Validate and detach the model catalog for every provider. */
-function resolveCatalog(models: Config['models']): Record<ProviderId, ModelEntry[]> {  const resolve = (provider: ProviderId): ModelEntry[] => {
-    // Schemastery injects `[]` for omitted array fields, so an empty list
-    // cannot be told apart from an absent one: both mean the built-ins.
+function resolveCatalog(models: Config['models']): Record<ProviderId, ModelEntry[]> {
+  const resolve = (provider: ProviderId): ModelEntry[] => {
     const configured = models?.[provider]
-    const entries = configured !== undefined && configured.length > 0 ? configured : DEFAULT_MODELS[provider]
+    // An explicit Google AI Ultra list replaces its fixed catalog. Other
+    // providers' discovery settings treat omitted and empty lists alike.
+    const useConfigured = configured !== undefined && (provider === 'google-ai-ultra' || configured.length > 0)
+    const entries = useConfigured ? configured : DEFAULT_MODELS[provider]
     return validateModels(entries, `${name}: models.${provider}`)
   }
   return {
@@ -529,8 +466,10 @@ function resolveCatalog(models: Config['models']): Record<ProviderId, ModelEntry
     claude: resolve('claude'),
     grok: resolve('grok'),
     copilot: resolve('copilot'),
-    antigravity: resolve('antigravity'),
-    cursor: resolve('cursor'),
+    'google-ai-ultra': resolve('google-ai-ultra'),
+    kimi: resolve('kimi'),
+    glm: resolve('glm'),
+    qwen: resolve('qwen'),
   }
 }
 
@@ -547,8 +486,10 @@ function accountOf(provider: ProviderId, session: StoredSession | undefined): st
     case 'claude': return (session as ClaudeSession).emailAddress
     case 'grok': return (session as GrokSession).account
     case 'copilot': return (session as CopilotSession).account
-    case 'antigravity': return (session as AntigravitySession).account
-    case 'cursor': return (session as CursorSession).email
+    case 'google-ai-ultra': return (session as GoogleAiUltraSession).account ?? (session as GoogleAiUltraSession).name
+    case 'kimi': return (session as KimiSession).account
+    case 'glm': return (session as GlmSession).account
+    case 'qwen': return (session as QwenSession).account
   }
 }
 
@@ -559,590 +500,27 @@ function planOf(provider: ProviderId, session: StoredSession): string | undefine
     case 'claude': return (session as ClaudeSession).subscriptionType
     case 'grok': return undefined
     case 'copilot': return undefined
-    case 'antigravity': return undefined
-    case 'cursor': return undefined
+    case 'kimi': return undefined
+    case 'glm': return (session as GlmSession).station
+    case 'qwen': return (session as QwenSession).plan
   }
 }
 
-/** Per-provider per-account usage lookup; providers without a usage endpoint are absent. */
-type UsageFetchers = Partial<Record<ProviderId, (account: string, signal: AbortSignal) => Promise<ProviderUsage>>>
-
-/** A metadata read respects both the owning cache lifecycle and its deadline. */
-function usageReadSignal(lifecycle?: AbortSignal): AbortSignal {
-  const timeout = AbortSignal.timeout(POOL_USAGE_TIMEOUT_MS)
-  return lifecycle === undefined ? timeout : AbortSignal.any([lifecycle, timeout])
+function activeQwenConsole(session: QwenSession): QwenSession['console'] {
+  const console = session.console
+  return console !== undefined && console.expiresAt > Date.now() ? console : undefined
 }
 
-/** A stable harness error code, without carrying a provider message into a trace. */
-function usageRefreshErrorCode(error: unknown): string | undefined {
-  if (!(error instanceof Error) || !('code' in error)) return undefined
-  return typeof error.code === 'string' ? error.code : undefined
-}
-
-/**
- * Classify one provider-operation failure into the allowlisted fields the RPC
- * reports.
- *
- * The status projection must never carry provider or transport text: a token
- * endpoint's message quotes `error_description`, and a store or transport error
- * can quote a path or body. Only a fixed code, the operation, the HTTP status
- * the provider stated, its own error code, and the retry instant it stated are
- * reported; the client renders localized copy per code.
- * @param error - the failure a login, import, or logout path threw.
- * @param operation - the operation the failure belongs to.
- * @param at - epoch ms the failure is recorded at.
- * @returns the recorded failure.
- * @internal Exported for tests only; not part of the plugin's public surface.
- */
-export function providerFailure(
-  error: unknown,
-  operation: ProviderOperation,
-  at = Date.now(),
-): ProviderOperationFailure {
-  const base = { operation, at }
-  if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
-    return { ...base, code: error.name === 'TimeoutError' ? 'TIMEOUT' : 'CANCELLED' }
-  }
-  if (error instanceof OAuthEndpointError) {
-    const stated = {
-      ...base,
-      status: error.status,
-      ...error.oauthCode === undefined ? {} : { providerCode: error.oauthCode },
-      ...error.retryAfterMs === undefined ? {} : { retryAt: at + error.retryAfterMs },
-    }
-    // A rejected grant is a dead password, not a momentary outage: the user has
-    // to log in again, and the UI must not present it as a waiting window.
-    return error.status === 401 || error.status === 403 || error.oauthCode === 'invalid_grant'
-      ? { ...stated, code: 'CREDENTIALS_REJECTED' }
-      : { ...stated, code: 'PROVIDER_REJECTED' }
-  }
-  if (error instanceof LlmError) {
-    return { ...base, code: failureCodeOfLlmError(error.code) }
-  }
-  if (isMissingOrInvalidCredential(error)) return { ...base, code: 'CREDENTIALS_UNAVAILABLE' }
-  return { ...base, code: 'UNKNOWN' }
-}
-
-/**
- * Map one `LlmError` code to the status projection's fixed failure code.
- * @param code - the adapter's error code.
- * @returns the reported failure code.
- */
-function failureCodeOfLlmError(code: string): ProviderFailureCode {
-  switch (code) {
-    case 'MISSING_CREDENTIAL': return 'CREDENTIALS_UNAVAILABLE'
-    case 'INVALID_CREDENTIAL':
-    case 'AUTH': return 'CREDENTIALS_REJECTED'
-    case 'TIMEOUT': return 'TIMEOUT'
-    case 'TRANSPORT': return 'NETWORK'
-    case 'SERVER':
-    case 'EMPTY_RESPONSE':
-    case 'ENFORCEMENT': return 'PROVIDER_REJECTED'
-    default: return 'UNKNOWN'
-  }
-}
-
-/**
- * The failure-recovery contract version the Claude route requires of its Host:
- * a hard non-retry disposition must survive failure normalization, the Session
- * log, and every automatic resend path before an adapter may rely on it.
- */
-const REQUIRED_FAILURE_RECOVERY_VERSION = 1
-
-/**
- * The user agent the independent policy reads carry.
- *
- * It is the pinned protocol's own settings role, so these requests present the same
- * first-party client identity the other account endpoints do; no separate agent is invented.
- */
-const CLAUDE_POLICY_USER_AGENT = claudeRoleHeaders('settings')['user-agent'] ?? 'claude-code'
-
-/** Fixed log code for a Host that does not declare the required contract. */
-export const CLAUDE_HOST_INCOMPATIBLE = 'CLAUDE_HOST_INCOMPATIBLE'
-
-/**
- * Host-registered consumers for the remote managed-settings keys this build can enforce.
- *
- * The one entry is the organization pin: `forceLoginOrgUUID` restricts which account may serve,
- * and this build enforces it exactly — every request passes the organization validation before
- * the wire — so the key is consumed here instead of being reported as an unhandled remote
- * setting, which would block every operation. This build maps no wire tool name onto a DSH
- * tool, so `permissions` keeps its fail-closed treatment: an adopted `permissions` value blocks
- * the tool scope, the status card reports `POLICY_UNSUPPORTED`, and the affected operations are
- * refused rather than run.
- * @returns the consumer for the pinned organization key.
- */
-function claudeOrganizationPinConsumer(): ClaudePolicyConsumer {
-  return {
-    key: 'forceLoginOrgUUID',
-    scope: 'unknown',
-    parse(value: unknown) {
-      const pin = parseOrgPin(value)
-      if (pin.kind === 'invalid') {
-        // A present-but-unusable pin is a refusal, never an absence: nothing is served for an
-        // account whose organization this build cannot even read.
-        return {
-          restrictions: [],
-          unsupported: [{
-            key: 'forceLoginOrgUUID',
-            scope: 'unknown',
-            code: 'POLICY_INVALID_VALUE',
-            detail: 'the pinned organization value is not usable',
-          }],
-        }
-      }
-      // A stated pin, or the absence of one, carries no per-operation restriction of its own:
-      // the organization validation every request passes before the wire is what enforces it.
-      return { restrictions: [], unsupported: [] }
-    },
-    decide: () => ({ decision: 'allow', reason: 'the organization validation enforces this pin before the wire' }),
-  }
-}
-
-const CLAUDE_POLICY_CONSUMERS: readonly ClaudePolicyConsumer[] = [claudeOrganizationPinConsumer()]
-
-/**
- * The trusted engine policy one request states, from the account's own accepted policy.
- *
- * One confirmed HIPAA taint withholds the mid-conversation betas for that account's builds; the
- * top-level system prompt the ordinary client sends is untouched, and nothing else changes. The
- * state this reads is the owner's own normalized projection: no raw document, no remote value
- * and no unnormalized taint crosses this seam, and a state whose snapshot could not be trusted
- * carries blockers and is refused before any request is built, so it never reaches this
- * decision.
- * @param status - the account's `policy_limits` status, or undefined when it holds none.
- * @returns the policy the engine builds this request under.
- * @internal Exported for tests only; not part of the plugin's public surface.
- */
-export function claudeRequestPolicyFor(
-  status: { readonly taints?: readonly string[] } | undefined,
-): ClaudeEnginePolicy {
-  return { suppressMidConversationSystem: status?.taints?.includes(HIPAA_TAINT) === true }
-}
-
-/** The identity one tool execution carries, as the execution-stage guard receives it. */
-interface ToolExecutionIdentity {
-  readonly name: string
-  readonly agent?: { readonly session: { readonly id: unknown } }
-}
-
-/** One account's decision about one tool operation. */
-interface ToolPolicyDecision {
-  readonly decision: 'allow' | 'deny'
-  /** Stable code naming what refused the call, when it was refused. */
-  readonly code?: string
-  /** The registered policy key behind a `policy_limits` refusal, for the model-facing reason. */
-  readonly key?: string
-  /** The answer's own fixed reason code, for the model-facing reason. */
-  readonly reason?: string
-}
-
-/** The provider route every Claude protocol refusal is filed under. */
-const CLAUDE_PROVIDER = 'claude'
-
-/** The fixed code a key the live document refuses reports when it stops an operation. */
-export const POLICY_LIMITS_DENIED = 'POLICY_LIMITS_DENIED'
-
-/** The fixed code a key this build cannot map exactly reports when it stops an operation. */
-export const POLICY_LIMITS_UNSUPPORTED = 'POLICY_LIMITS_UNSUPPORTED'
-
-/** The fixed code a request refused because its `policy_limits` read failed reports. */
-export const POLICY_LIMITS_UNAVAILABLE = 'POLICY_LIMITS_UNAVAILABLE'
-
-/**
- * The redacted key name for a refusal whose supplied mapping names an unregistered key.
- *
- * The default operation mapping ignores unregistered keys. Any enforcing mapping still must
- * not echo remote key text into a model-facing error or a Session log.
- */
-export const UNSUPPORTED_POLICY_KEY = 'unsupported_policy_key'
-
-/**
- * The fixed code a request refused by the organization pin its accepted policy stated reports.
- *
- * The owner's own finer code (`org_pin_mismatch`, `org_verify_failed`, `invalid_input`) stays
- * inside the message: the client and the pool route read this one, which is the same for every
- * way a pin refuses an account.
- */
-export const POLICY_ORG_PIN_REFUSED = 'POLICY_ORG_PIN_REFUSED'
-
-/**
- * The name the harness's own web-fetch capability is registered under.
- *
- * `@deepseek-ai/dsh-tool-web` registers exactly this name (`src/fetch.ts`), and the harness
- * publishes no constant for it, so the literal lives here with its evidence rather than being
- * inferred from a tool name that merely looks similar.
- */
-const HOST_WEB_FETCH_TOOL = 'web_fetch'
-
-/** The pinned registry's own key names, the only key text a refusal may carry. */
-const REGISTERED_POLICY_KEYS: ReadonlySet<string> = new Set(POLICY_KEYS)
-
-/**
- * The provider, origin and protocol fingerprint one refusal is filed and matched by.
- *
- * Both values are this build's own constants — the route serves exactly one origin under one
- * pinned protocol profile — so a refusal discovered by any account's read names the whole
- * configuration, not just the account that happened to observe it.
- */
-function claudeProtocolFence(): { provider: string; origin: string; fingerprint: string } {
-  return {
-    provider: CLAUDE_PROVIDER,
-    origin: CLAUDE_DEFAULT_POLICY_ORIGIN,
-    fingerprint: claudeProtocolFingerprint(CLAUDE_PROTOCOL_PROFILE),
-  }
-}
-
-/**
- * The refusal a request observes once the protocol configuration it would use is blocked.
- *
- * It is the same typed refusal the maintenance preflight throws, so a configuration refused
- * through the `policy_limits` path stops the request exactly like one refused through the
- * settings path, and no caller can retry or route around it.
- * @returns the refusal.
- */
-function claudeProtocolBlockedError(): LlmError {
-  return pluginLlmError(
-    'claude protocol configuration is blocked for this origin; update the client before retrying',
-    CLIENT_VERSION_UNSUPPORTED_CODE,
-    { retryDisposition: 'forbid', status: 400 },
-  )
-}
-
-/**
- * The refusal a `policy_limits` verdict produces for one of this plugin's own operations.
- *
- * Its code is the policy decision's own, so the status card and the caller read the same
- * vocabulary a managed-settings refusal uses, and the disposition forbids a resend: the
- * verdict belongs to the account this request was going to use.
- * @param decision - the denial, with the key and reason that produced it.
- * @returns the refusal.
- */
-function policyLimitsRefusalError(decision: { readonly code?: string; readonly key?: string }): LlmError {
-  return pluginLlmError(
-    'claude request refused by the accepted policy_limits document'
-    + `${decision.key === undefined ? '' : `: "${decision.key}"`}`,
-    decision.code ?? POLICY_LIMITS_DENIED,
-    { retryDisposition: 'forbid' },
-  )
-}
-
-/**
- * The refusal a failed `policy_limits` read produces for a request.
- *
- * The failure's own fixed code and sub-reason are named; no status text, header or body
- * crosses this seam. A read that settled before producing an outcome is a transient fact, so
- * it is retryable; one the pinned retry policy forbade keeps that prohibition, which is what
- * stops the Host and the pool route from spending another account on it.
- * @param failure - the core failure the read produced.
- * @returns the refusal.
- */
-function policyLimitsReadError(failure: CoreFailure): LlmError {
-  return pluginLlmError(
-    `claude policy_limits could not be read for this account (${failure.code}`
-    + `${failure.reason === undefined ? '' : `: ${failure.reason}`}); `
-    + 'the request is refused rather than sent under an unknown policy',
-    POLICY_LIMITS_UNAVAILABLE,
-    failure.skipRetry === true ? { retryDisposition: 'forbid' } : {},
-  )
-}
-
-/**
- * The DSH operation one Host-registered tool exercises.
- *
- * The identity comes from the registry's own definition, never from a similar name: a tool
- * called `web-fetch` or `fetch_web` is a Host tool, not the harness web-fetch capability.
- * This build declares no other per-tool capability, and it publishes no file-transfer tool,
- * so every other definition reaches `host.tools` — the conservative answer that keeps a
- * capability this build cannot place inside the refusal rather than outside it.
- * @param definition - the Host's registered definition for the call, when it has one.
- * @returns the operation the call exercises.
- * @internal Exported for tests only; not part of the plugin's public surface.
- */
-export function claudeToolOperation(definition: ToolDefinition | undefined): DshPolicyOperation {
-  return definition?.name === HOST_WEB_FETCH_TOOL ? 'web_fetch' : 'host.tools'
-}
-
-/**
- * Decide one operation against the accepted `policy_limits` verdicts.
- *
- * An account this owner holds nothing for is never constrained by it. The owner's own
- * fail-closed state refuses the operation outright: an incomplete or untrusted snapshot could
- * have restricted anything, and a restriction that cannot be re-stated must not be read as
- * permission.
- *
- * With nothing adopted, the no-live-policy registry defaults are the provider's own capability
- * defaults, not a statement about this caller's operation — a registry key's `onCacheMiss`
- * deny is not evidence that the provider restricted anything — so they never refuse one here.
- * Only a document in force decides, and then a key is consulted only for the operations its
- * mapping declares: a refusal that reaches the web-fetch capability never stops the plugin's
- * own egress, and one that reaches the catalogue fetch never stops model inference. A key
- * whose mapping is `inapplicable` reaches nothing here. Unregistered keys are explicitly
- * `ignored` for forward compatibility; the owner reports their presence without their names.
- * A registered key this build cannot enforce exactly still refuses its mapped operations.
- * @param input - the owner's status, the keys in force, the operation and the answers.
- * @returns a denial, or an allow when nothing in force reaches the operation.
- * @internal Exported for tests only; not part of the plugin's public surface.
- */
-export function policyLimitsOperationDenial(input: {
-  readonly status: { readonly fallback: 'live' | 'stale' | 'none'; readonly blockers?: readonly string[] } | undefined
-  readonly operation: DshPolicyOperation
-  readonly keys: readonly string[]
-  readonly verdict: (key: string) => PolicyAnswer
-  readonly mapping: (key: string) => PolicyKeyMapping
-}): ToolPolicyDecision {
-  const status = input.status
-  if (status === undefined) return { decision: 'allow' }
-  const blocker = status.blockers?.[0]
-  if (blocker !== undefined) {
-    return { decision: 'deny', code: POLICY_LIMITS_UNSUPPORTED, reason: blocker }
-  }
-  if (status.fallback === 'none') return { decision: 'allow' }
-  for (const key of input.keys) {
-    const mapped = input.mapping(key)
-    if (mapped.enforcement === 'inapplicable' || mapped.enforcement === 'ignored') continue
-    const answer = input.verdict(key)
-    // Ignoring an unregistered key does not turn an unsupported verdict for a mapped operation
-    // into permission: known operation restrictions still require an explicit allow.
-    if (answer.verdict === 'allow') continue
-    if (!mapped.operations.includes(input.operation)) continue
-    // Refusals may name only registered keys. A supplied enforcing mapping cannot expose
-    // remote key text to the model, error projection or Session log.
-    const registered = REGISTERED_POLICY_KEYS.has(key)
-    return {
-      decision: 'deny',
-      code: mapped.enforcement === 'enforced' ? POLICY_LIMITS_DENIED : POLICY_LIMITS_UNSUPPORTED,
-      key: registered ? key : UNSUPPORTED_POLICY_KEY,
-      ...registered ? { reason: answer.reason } : {},
-    }
-  }
-  return { decision: 'allow' }
-}
-
-/**
- * Non-serializable hooks that make an otherwise network-bound decision deterministic in
- * tests. The Loader never supplies them; every decision they replace is still enforced at
- * the same place.
- */
-export interface SubscriptionInternals {
-  /**
-   * Replace the per-account tool-policy decision a guard asks for. Absent reads the live
-   * accepted policy from the account-maintenance owner.
-   */
-  readonly toolPolicyDecision?: (account: string, tool: string) => ToolPolicyDecision
-  /**
-   * Replace the transport the independent `policy_limits` read uses. Absent performs the
-   * request with this plugin's own fetch, exactly as a deployment does.
-   */
-  readonly policyLimitsTransport?: CoreTransport
-  /**
-   * Replace the transport the organization validation uses. Absent performs the request with
-   * this plugin's own fetch, exactly as a deployment does.
-   */
-  readonly orgPinTransport?: CoreTransport
-  /**
-   * Replace the reader of Claude Code's own credential store. Absent reads the real store — the
-   * credentials file, or the macOS Keychain on darwin. A test supplies a synthetic reader so no
-   * case runs a real `security` command, reads the user's own credential file, or writes one.
-   * The returned value keeps the scopes the source itself declared separate from the session
-   * shape this plugin records.
-   */
-  readonly claudeCredentialSource?: () => ClaudeSourceCredential | undefined
-  /**
-   * Replace the transport one Claude Messages request is issued through. Absent uses this
-   * plugin's own Bun transport, exactly as a deployment does. A test supplies a synthetic
-   * transport so a successful request can be observed without a real runtime, the same way the
-   * `policy_limits` and organization transports are injected.
-   */
-  readonly claudeMessagesFetch?: FetchFn
-}
-
-/**
- * Decide one tool call against the accepted policy of the accounts its session uses.
- *
- * Evaluated per execution rather than once when the agent is created, so a managed policy
- * adopted long afterwards still stops the call, and a restriction that is no longer present
- * stops denying.
- *
- * Every tool the calling session runs is decided — including tools another plugin
- * registered: this build has no verified per-tool capability mapping, so a restriction it
- * cannot prove inapplicable must stop the operation rather than be skipped because the
- * plugin classified the operation too narrowly. The decision reads only the accounts THIS
- * session actually routed to, so one session's restriction can never reach another, and a
- * session with no bound account is never affected.
- * @param input - the call, the session's accounts, and the policy owner.
- * @returns a denial reason, or undefined to leave the call allowed.
- * @internal Exported for tests only; not part of the plugin's public surface.
- */
-export function claudeToolPolicyDenial(input: {
-  readonly execution: ToolExecutionIdentity
-  readonly accountsFor: (sessionId: string) => ReadonlySet<string> | undefined
-  readonly decide: (account: string, tool: string) => ToolPolicyDecision
-}): string | undefined {
-  const { execution } = input
-  const sessionId = execution.agent === undefined ? undefined : String(execution.agent.session.id)
-  if (sessionId === undefined) return undefined
-  const accounts = input.accountsFor(sessionId)
-  if (accounts === undefined || accounts.size === 0) return undefined
-  for (const account of accounts) {
-    const decision = input.decide(account, execution.name)
-    if (decision.decision !== 'deny') continue
-    // Model-facing: names the refusal, its stable code and — for a `policy_limits` refusal —
-    // the registered key and fixed reason, never the remote document or any of its values.
-    const named = decision.key === undefined
-      ? ''
-      : `; the accepted policy_limits document refuses "${decision.key}" (${decision.reason ?? 'denied'})`
-    return `Managed policy${decision.code === undefined ? '' : ` (${decision.code})`} refuses the `
-      + `"${execution.name}" tool for this session's bound subscription account${named}`
-  }
-  return undefined
-}
-
-/** ChatGPT reset-credit reads and spends. Absent when the Codex provider is not registered. */
-interface CodexResetCreditOps {
-  list(account: string, signal: AbortSignal): Promise<ResetCreditList>
-  consume(account: string, creditId: string, redeemRequestId: string, signal: AbortSignal): Promise<ResetCreditConsumeResult>
-}
-
-/** A cached credit list, or a failure held through its cooldown. */
-interface CreditCacheHit {
-  at: number
-  value: ResetCreditList
-  error?: undefined
-  cooldownMs?: undefined
-}
-
-interface CreditCacheMiss {
-  at: number
-  value?: undefined
-  error: unknown
-  cooldownMs: number
-}
-
-type CreditCacheEntry = CreditCacheHit | CreditCacheMiss
-
-/** Failures worth holding. A missing login or a cancelled call must stay retryable. */
-function cacheableCreditError(error: unknown, signal: AbortSignal): boolean {
-  if (signal.aborted) return false
-  if (isMissingOrInvalidCredential(error)) return false
-  return !(error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError'))
-}
-
-/**
- * The account dimensions an owner other than the credential store reports.
- * Every member is optional: an owner with nothing to say leaves its dimension
- * absent, which the client renders as "not reported" rather than as healthy.
- * @internal Exported for the projection's tests; not part of the plugin's public surface.
- */
-export interface AccountStateReport {
-  /** Overrides the credential dimension (a parked re-login, a replaced source). */
-  credential?: CredentialStatus
-  availability?: AvailabilityStatus
-  protocol?: ProtocolStatus
-  profile?: ProfileStatus
-  policy?: PolicyStatus
-  /**
-   * The independent `policy_limits` dimension, projected by its own owner. Absent while that
-   * owner reports nothing for the account, so a status read never presents an unread
-   * restriction state as a healthy one.
-   */
-  policyLimits?: PolicyLimitsStatus
-}
-
-/**
- * Read one account's locally recorded state without any provider request. The
- * plugin supplies this over its own state owners (pool health, protocol-block
- * store, account maintenance); absent means the account is reported from the
- * credential store alone.
- */
-type AccountStateReader = (provider: ProviderId, account: string) => AccountStateReport | undefined | Promise<AccountStateReport | undefined>
-
-/**
- * Fold one pool cooldown record into the account dimensions it describes.
- *
- * The pool's reason decides the dimension: a credential refusal is a re-login,
- * never a quota cooldown, and a stated enforcement refusal is neither — which is
- * exactly the distinction the Settings card has to show.
- * @param record - the account's longest-lived unexpired cooldown, when any.
- * @returns the dimensions the record states, or undefined when it states none.
- * @internal Exported for tests only; not part of the plugin's public surface.
- */
-export function cooldownDimensions(record: { unavailableUntil: number; reason: string } | undefined): AccountStateReport | undefined {
-  if (record === undefined) return undefined
-  const until = record.unavailableUntil
-  if (isAuthCooldownReason(record.reason)) {
-    return { credential: { state: 'reauth_required', code: 'REAUTH_REQUIRED', until } }
-  }
-  if (record.reason === ENFORCEMENT_CODE) {
-    return { availability: { state: 'refused', code: 'ENFORCEMENT_REFUSAL', until } }
-  }
-  if (record.reason === QUOTA_EXCEEDED_CODE) {
-    return { availability: { state: 'cooling', code: 'QUOTA_EXHAUSTED', until } }
-  }
-  if (record.reason === 'RATE_LIMIT') {
-    return { availability: { state: 'cooling', code: 'RATE_LIMITED', until } }
-  }
-  if (record.reason === 'TIMEOUT') {
-    return { availability: { state: 'transient', code: 'REQUEST_TIMEOUT', until } }
-  }
-  if (record.reason === 'HTTP_402' || record.reason === 'HTTP_404') {
-    return { availability: { state: 'transient', code: 'MODEL_UNAVAILABLE', until } }
-  }
-  if (record.reason === 'SERVER' || record.reason === 'EMPTY_RESPONSE') {
-    return { availability: { state: 'transient', code: 'PROVIDER_UNAVAILABLE', until } }
-  }
-  return { availability: { state: 'transient', code: 'PROVIDER_ERROR', until } }
-}
-/**
- * How one stored Claude credential is owned, as the Settings surface reports it.
- *
- * A pure projection of the stored record: it reads no credential source and performs no
- * request, so a status or account-list read never touches Claude Code's store.
- * @param session - the stored session.
- * @returns the mode, whether an external store owns the credential, and whether this plugin's
- *   coordination with that holder is unproven.
- */
-function credentialOwnershipStatus(session: ClaudeSession): CredentialOwnershipStatus {
-  const mode = claudeCredentialModeOf(session)
-  return {
-    mode,
-    external: claudeCredentialIsExternal(mode),
-    ...claudeCredentialCoordinationUnproven(mode) ? { coordinationUnproven: true as const } : {},
-  }
-}
-
-/**
- * Route one credential refresh to the path its ownership mode allows.
- *
- * The manager's refresh selector usually sees only credentials this plugin owns, but that is not
- * a guarantee: a mode change landing between the manager's own load and its refresh hands this
- * selector a record whose ownership has moved. Every mode is therefore routed explicitly, and the
- * read-only one never falls through to this plugin's own grant — it is served from its external
- * source, checked against the reference the manager already holds, or the refresh stops. The
- * plugin's store is deliberately not read again here: this runs while the manager holds its own
- * durable lock on that account, and a second read through the same lock would deadlock.
- * @param session - the credential the refresh cycle is about to spend.
- * @param deps - the sync opt-in, the one credential-source reader and a warning sink.
- * @returns the credential to store.
- */
-export function refreshForClaudeOwnership(
-  session: ClaudeSession,
-  deps: {
-    readonly syncClaudeCodeCredentials: boolean
-    readonly readSource: () => ClaudeSourceCredential | undefined
-    readonly onWarn?: (message: string) => void
-  },
-): Promise<ClaudeSession> {
-  switch (resolveClaudeCredentialMode(session)) {
-    case 'read-only-import':
-      return Promise.resolve(resolveClaudeReadOnlyRefresh(session, deps.readSource))
-    case 'legacy-writeback':
-      return deps.syncClaudeCodeCredentials
-        ? refreshClaudeSynced(session, refreshClaude, deps.onWarn)
-        : refreshClaude(session)
-    case 'independent-oauth':
-      return refreshClaude(session)
-  }
+/** Keep a late gateway exchange from replacing a newer console login or token. */
+async function persistQwenCliToken(account: string, session: QwenSession, cliAccessToken: string): Promise<void> {
+  const previous = session.console
+  await updateAccountSession('qwen', account, current => {
+    const console = current.console
+    if (console === undefined || previous === undefined || current.accessToken !== session.accessToken
+      || console.accessToken !== previous.accessToken || console.expiresAt !== previous.expiresAt
+      || console.cliAccessToken !== previous.cliAccessToken) return undefined
+    return { ...current, console: { ...console, cliAccessToken } }
+  })
 }
 
 /**
@@ -1152,55 +530,45 @@ export function refreshForClaudeOwnership(
  *
  * @internal Exported for tests only; not part of the plugin's public surface.
  */
-/**
- * The identity gate the auth lifecycle runs a Claude credential mutation behind.
- *
- * The real composition supplies the durable continuation state; a composition that owns no such
- * state leaves the gate unset and keeps its previous behaviour. Nothing here mints an identity:
- * `establish` prepares the account's owner, and `changed` runs the caller's write inside that
- * owner's gate and reports whether the change really published.
- */
-export interface ClaudeAuthIdentityPort {
-  /**
-   * Establish the account's identity owner, which every change needs first.
-   * @param account - the canonical account key.
-   * @throws Error when the account's generation could not be established.
-   */
-  establish(account: string): Promise<void>
-  /**
-   * Run one whole identity change, the caller's credential mutation included.
-   *
-   * A commit that throws keeps its own error: the change is reported fail-closed, and the caller
-   * still sees the failure its own write produced.
-   * @param account - the canonical account key.
-   * @param change - which identity change this is.
-   * @param commit - the credential mutation itself.
-   * @throws Error when the change was refused or did not settle; the commit's own error otherwise.
-   */
-  changed(
-    account: string,
-    change: 'login' | 'logout' | 'removal' | 'ownership',
-    commit: () => Promise<void>,
-  ): Promise<void>
-}
-
 export class SubscriptionsAuthController implements AuthController {
-  /** Last failed provider operation, reported as a fixed code until the next success. */
-  private lastError = new Map<ProviderId, ProviderOperationFailure>()
+  /** Last login failure per provider, surfaced as `detail` until the next success. */
+  private lastError = new Map<ProviderId, string>()
   /**
-   * Device-flow logins whose poll already settled but whose token exchange +
-   * persist is still running. Between those two moments the attempt is gone
-   * from the flow manager (busy=false) while no session exists yet
-   * (loggedIn=false) — counting this window as busy keeps the Settings page
-   * polling until the card can show the real outcome.
+   * Logins per provider whose attempt has left its flow manager (the code
+   * arrived, or the device poll settled) but whose token exchange + persist
+   * is still running. In that window the flow manager says busy=false while
+   * no session exists yet (loggedIn=false); the Settings page polls only
+   * while busy, so without counting it the card would stop at "not logged
+   * in" one tick before the session lands and never refresh on its own. A
+   * count rather than a set: a superseded attempt finishing late must not
+   * clear the window of the attempt that replaced it.
    */
-  private finalizing = new Set<ProviderId>()
+  private finalizing = new Map<ProviderId, number>()
+
+  private beginFinalizing(provider: ProviderId): void {
+    this.finalizing.set(provider, (this.finalizing.get(provider) ?? 0) + 1)
+  }
+
+  private endFinalizing(provider: ProviderId): void {
+    const left = (this.finalizing.get(provider) ?? 1) - 1
+    if (left <= 0) this.finalizing.delete(provider)
+    else this.finalizing.set(provider, left)
+  }
 
   /** In-flight OAuth completions, one per provider at most. */
   private completions = new Map<ProviderId, Promise<void>>()
 
-  /** Cursor browser logins, keyed by the claim that started them. */
-  private cursorLogins = new Map<number, CursorLoginHandle>()
+  /**
+   * In-flight ZCode login (GLM). Its polling runs against the official
+   * CLI flow instead of the loopback engine, so it is tracked separately;
+   * `busy` must include it or the Settings card would stop polling while the
+   * user completes the browser step.
+   */
+  private zcodeLogins = new Map<ProviderId, GlmLoginAttempt>()
+  /** In-flight Qwen console login (quota reads only; inference stays key-based). */
+  private qwenConsoleLogins = new Map<ProviderId, QwenConsoleAttempt>()
+  /** Reserve the login slot before reading accounts or contacting the provider. */
+  private loginStarts = new Map<ProviderId, AbortController>()
 
   /**
    * Per-provider claim counter. Everything that takes ownership of a
@@ -1216,57 +584,12 @@ export class SubscriptionsAuthController implements AuthController {
    */
   private claims = new Map<ProviderId, number>()
 
-  /**
-   * Commit one Claude credential behind the identity gate.
-   *
-   * The account's owner is established first, the change closes the request gate synchronously,
-   * and the caller's write is the change's own operation. A refused or failed write therefore
-   * publishes nothing and leaves the account closed, rather than reporting a login that did not
-   * happen.
-   * @param account - the canonical account key.
-   * @param change - which identity change this is.
-   * @param commit - the credential mutation itself.
-   * @throws Error when the account's identity could not be established or the change did not settle.
-   */
-  private async commitClaudeIdentity(
-    account: string,
-    change: 'login' | 'logout' | 'removal' | 'ownership',
-    commit: () => Promise<void>,
-  ): Promise<void> {
-    const identity = this.claudeIdentity
-    if (identity === undefined) {
-      // An isolated controller composition that owns no durable continuation state keeps its
-      // previous behaviour. The plugin's own composition always injects the port, and a test that
-      // proves that is what keeps this branch out of production.
-      await commit()
-      return
-    }
-    await identity.establish(account)
-    await identity.changed(account, change, commit)
-  }
-
-  /** Shared local usage snapshots even when account pooling is disabled. */
-  private readonly usageCache: PoolUsageTracker
-
-  /** Cached reset-credit lists, keyed `provider/account`. Not consulted by pool selection. */
-  private readonly creditCache = new Map<string, CreditCacheEntry>()
-
-  /** One in-flight list per account generation, so a spend cannot join a stale read. */
-  private readonly creditInflight = new Map<string, { epoch: number; promise: Promise<ResetCreditList> }>()
-
-  /** Bumped when a list must not be written back (logout, or a successful spend). */
-  private readonly creditEpoch = new Map<string, number>()
-
   constructor(
     private readonly flows: OAuthFlowManager,
     /** Device-flow attempts (copilot); polled in the background like the loopback flows. */
     private readonly deviceFlows: DeviceFlowManager,
     /** Announces an auth-state change so catalog readers re-query (fires `llm/adapters-updated`). */
-    private readonly onAuthChanged: (
-      provider: ProviderId,
-      account?: string,
-      reason?: 'login' | 'logout' | 'default' | 'ownership',
-    ) => void,
+    private readonly onAuthChanged: (provider: ProviderId, account?: string) => void,
     /** Lazy attachment-store lookup for the `image` endpoint. */
     private readonly resolveAttachments: () => AttachmentStore | undefined,
     /** Usage lookups for providers that expose a usage endpoint. */
@@ -1277,211 +600,55 @@ export class SubscriptionsAuthController implements AuthController {
      * plugin itself always uses the default.
      */
     private readonly readClaudeCreds: () => ClaudeSession | undefined = readClaudeCodeCredentials,
-    /** Usage snapshots shared with routing; absent only in isolated controller compositions. */
-    poolUsage: PoolUsageTracker | undefined = undefined,
-    /** Antigravity OAuth/runtime configuration. */
-    private readonly antigravityConfig: Config['antigravity'] = {},
-    /** ChatGPT reset-credit operations. Other providers never call them. */
-    private readonly resetCreditOps: CodexResetCreditOps | undefined = undefined,
     /**
-     * Carries an account's frozen device identity onto a session a fresh authorization
-     * produced. Injected so both login paths can be driven without a token store; the
-     * plugin itself reads the stored session for that account, because re-authorizing
-     * must not change the device the account presents.
+     * Shared usage cache (TTL, in-flight dedupe, negative-cache cooldown, and
+     * badge forced-refresh pacing). Routing `usage` through it (instead of the
+     * raw fetcher) means Settings, the status-bar badge, and `quota_aware`
+     * selection share the same negative cache even when account pooling is
+     * disabled — reopening the page or clicking the badge cannot re-hit an
+     * endpoint that is still cooling down from a 429.
      */
-    private readonly preserveClaudeIdentity: (
-      session: ClaudeSession,
-    ) => Promise<ClaudeSession> = async session => session,
+    private readonly poolUsage: PoolUsageTracker | undefined = undefined,
+    private readonly googleCredentials: () => GoogleAiUltraCredentials = () => resolveGoogleAiUltraCredentials(),
+    /** The CLI version each route presents, shown beside the provider in Settings. */
+    private readonly clientVersions: Partial<Record<ProviderId, () => Promise<CliVersion | undefined>>> = {},
+    private readonly resetRedemption?: ResetRedemption,
     /**
-     * The account pool's view of one account, for the `usage` endpoint's
-     * attribution line. Undefined while the pool is disabled, which is also
-     * when nothing routes around a parked account.
+     * Runs on a forced usage refresh unless resetPoolHealth is false. The plugin
+     * clears that account's pool cooldowns here: the Settings "Refresh"
+     * button is the user's "retry now" — a stale cooldown left by a transient
+     * failure must not outlive an explicit re-check (issue #139).
      */
-    private readonly poolState: (
-      provider: ProviderId,
-      account: string,
-    ) => Promise<UsagePoolState | undefined> = () => Promise.resolve(undefined),
-    /** Local identity reconciliation, shared with the registered model routes. */
-    private readonly beforeRead: () => Promise<void> = () => Promise.resolve(),
-    /**
-     * Locally recorded per-account dimensions beyond the credential store — pool
-     * cooldowns, protocol blocks, account maintenance. Read without any provider
-     * request, and absent in compositions that own none of that state.
-     */
-    private readonly accountState: AccountStateReader | undefined = undefined,
-    /**
-     * Provider routes this plugin refused to register for this Host, so the
-     * status projection states the reason instead of an unexplained logout.
-     */
-    private readonly refusedRoutes: readonly ProviderId[] = [],
-    /**
-     * The identity gate Claude's credential mutations run behind; absent keeps an isolated
-     * composition's previous behaviour, and the real composition always supplies one.
-     */
-    private readonly claudeIdentity: ClaudeAuthIdentityPort | undefined = undefined,
-  ) {
-    this.usageCache = poolUsage ?? new PoolUsageTracker((provider, account) => {
-      const fetcher = this.usageFetchers[provider]
-      return fetcher === undefined ? undefined : lifecycle => fetcher(account, usageReadSignal(lifecycle))
+    private readonly onUsageForced?: (provider: ProviderId, account: string) => void,
+    private readonly googleCooldowns?: GoogleAllowanceCooldowns,
+    /** Which ZCode station the GLM login and inference use. */
+    private readonly glmStation: () => 'bigmodel' | 'zai' = () => 'bigmodel',
+  ) {}
+
+  prepareReset(account: string, signal: AbortSignal) {
+    if (!this.resetRedemption) throw new BadRequest('Reset redemption unavailable')
+    return this.resetRedemption.prepare(account, AbortSignal.any([signal, AbortSignal.timeout(20_000)]))
+  }
+
+  async consumeReset(account: string, ticket: string, signal: AbortSignal): Promise<ResetConsumeOutcome> {
+    if (!this.resetRedemption) throw new BadRequest('Reset redemption unavailable')
+    return this.resetRedemption.redeem(account, ticket, AbortSignal.any([signal, AbortSignal.timeout(20_000)]))
+  }
+
+  usage(provider: ProviderId, account: string, signal: AbortSignal, force = false, resetPoolHealth = true): Promise<ProviderUsage> {
+    if (force && resetPoolHealth) this.onUsageForced?.(provider, account)
+    const fetcher = this.usageFetchers[provider]
+    if (fetcher === undefined) return Promise.resolve({ supported: false })
+    if (this.poolUsage === undefined) return fetcher(account, signal).then(snapshot => {
+      const fetchedAt = Date.now()
+      return { ...snapshot, fetchedAt, staleAt: fetchedAt + 5 * 60_000 }
     })
-  }
-
-  /** Append one safe refresh-diagnostic line; a failed write never changes the read. */
-  private traceUsageRefresh(trace: UsageRefreshTrace): void {
-    const enabledFile = dshHomePath('plugins', 'subscriptions', 'usage-refresh.enabled')
-    if (!existsSync(enabledFile)) return
-    void appendUsageRefreshTrace(dshHomePath('plugins', 'subscriptions', 'usage-refresh.log'), trace)
-      .catch(() => { /* Diagnostics must never change a usage read. */ })
-  }
-
-  /** Record the safe cache outcome of one explicit usage refresh. */
-  private traceUsageOutcome(
-    mode: UsageRefreshMode,
-    provider: ProviderId,
-    account: string,
-    startedAt: number,
-    usage: ProviderUsage,
-  ): void {
-    this.traceUsageRefresh({
-      at: startedAt,
+    return this.poolUsage.displaySnapshotFor(
       provider,
       account,
-      mode,
-      phase: 'ok',
-      durationMs: Date.now() - startedAt,
-      ...usage.cache?.state === undefined ? {} : { state: usage.cache.state },
-      ...usage.cache?.error === undefined ? {} : { reason: usage.cache.error },
-      ...usage.cache?.errorCode === undefined ? {} : { errorCode: usage.cache.errorCode },
-      ...usage.cache?.cause === undefined ? {} : { cause: usage.cache.cause },
-      ...usage.cache?.causeCode === undefined ? {} : { causeCode: usage.cache.causeCode },
-      ...usage.cache?.status === undefined ? {} : { status: usage.cache.status },
-      ...usage.cache?.code === undefined ? {} : { code: usage.cache.code },
-    })
-  }
-
-  async usage(provider: ProviderId, account: string, signal: AbortSignal, force = false, refresh = false): Promise<ProviderUsage> {
-    const mode: UsageRefreshMode | undefined = force ? 'force' : refresh ? 'refresh' : undefined
-    const startedAt = Date.now()
-    if (mode !== undefined) {
-      this.traceUsageRefresh({ at: startedAt, provider, account, mode, phase: 'start' })
-    }
-    try {
-      await this.beforeRead()
-      signal.throwIfAborted()
-      const usage = force || refresh
-        ? await this.usageCache.refreshSnapshot(provider, account, force)
-        : this.usageCache.snapshotFor(provider, account)
-      signal.throwIfAborted()
-      if (!usage.supported) {
-        if (mode !== undefined) this.traceUsageOutcome(mode, provider, account, startedAt, usage)
-        return usage
-      }
-      // Both additions are plugin-local state read without a round trip, so a
-      // provider or composition without them answers exactly as before.
-      const rateLimit = unifiedRateLimitFor(provider, account)
-      const pool = await this.poolState(provider, account)
-      const result = {
-        ...usage,
-        ...rateLimit === undefined ? {} : { rateLimit },
-        ...pool === undefined ? {} : { pool },
-      }
-      if (mode !== undefined) this.traceUsageOutcome(mode, provider, account, startedAt, result)
-      return result
-    } catch (error) {
-      if (mode !== undefined) {
-        const errorCode = usageRefreshErrorCode(error)
-        this.traceUsageRefresh({
-          at: startedAt,
-          provider,
-          account,
-          mode,
-          phase: 'error',
-          durationMs: Date.now() - startedAt,
-          ...usageFailureFacts(error),
-          ...errorCode === undefined ? {} : { errorCode },
-        })
-      }
-      throw error
-    }
-  }
-
-  listResetCredits(provider: ProviderId, account: string, signal: AbortSignal, force = false): Promise<ResetCreditList> {
-    const ops = this.resetCreditOps
-    if (provider !== 'codex' || ops === undefined) return Promise.resolve({ supported: false })
-    const key = `${provider}/${account}`
-    const cached = this.creditCache.get(key)
-    if (cached !== undefined && Date.now() - cached.at < (cached.cooldownMs ?? USAGE_TTL_MS)) {
-      if (cached.value === undefined) return Promise.reject(cached.error)
-      if (!force) return Promise.resolve(cached.value)
-    }
-    return this.fetchCreditList(ops, key, account, signal)
-  }
-
-  async consumeResetCredit(
-    provider: ProviderId,
-    account: string,
-    creditId: string,
-    redeemRequestId: string,
-    signal: AbortSignal,
-  ): Promise<ResetCreditConsumeResult> {
-    const ops = this.resetCreditOps
-    if (provider !== 'codex' || ops === undefined) throw new Error('ChatGPT reset credits are unavailable')
-    const result = await ops.consume(account, creditId, redeemRequestId, signal)
-    this.forgetResetCredits(provider, account)
-    this.usageCache.invalidate(provider, account)
-    return result
-  }
-
-  /** Drop cached credit lists for one account, or every account of a provider. */
-  forgetResetCredits(provider: ProviderId, account?: string): void {
-    const bump = (key: string): void => {
-      this.creditEpoch.set(key, (this.creditEpoch.get(key) ?? 0) + 1)
-      this.creditCache.delete(key)
-    }
-    if (account !== undefined) {
-      bump(`${provider}/${account}`)
-      return
-    }
-    const prefix = `${provider}/`
-    const keys = new Set([...this.creditCache.keys(), ...this.creditEpoch.keys(), ...this.creditInflight.keys()])
-    for (const key of keys) {
-      if (key.startsWith(prefix)) bump(key)
-    }
-  }
-
-  /** Join the in-flight list for this generation, or start one. Failures cool down like usage. */
-  private fetchCreditList(
-    ops: CodexResetCreditOps,
-    key: string,
-    account: string,
-    signal: AbortSignal,
-  ): Promise<ResetCreditList> {
-    const epoch = this.creditEpoch.get(key) ?? 0
-    const pending = this.creditInflight.get(key)
-    if (pending !== undefined && pending.epoch === epoch) return pending.promise
-    const request = ops.list(account, signal).then(
-      (value) => {
-        if ((this.creditEpoch.get(key) ?? 0) === epoch) {
-          this.creditCache.set(key, { at: Date.now(), value })
-        }
-        return value
-      },
-      (error: unknown) => {
-        if ((this.creditEpoch.get(key) ?? 0) === epoch && cacheableCreditError(error, signal)) {
-          const retryAfterMs = error instanceof OAuthEndpointError ? error.retryAfterMs : undefined
-          this.creditCache.set(key, {
-            at: Date.now(),
-            error,
-            cooldownMs: retryAfterMs ?? USAGE_TTL_MS,
-          })
-        }
-        throw error
-      },
-    ).finally(() => {
-      if (this.creditInflight.get(key)?.promise === request) this.creditInflight.delete(key)
-    })
-    this.creditInflight.set(key, { epoch, promise: request })
-    return request
+      force,
+      force && !resetPoolHealth ? { minForceIntervalMs: BADGE_FORCE_MIN_INTERVAL_MS } : undefined,
+    )
   }
 
   async readImage(ref: ImageAttachmentRef, signal: AbortSignal): Promise<ImageBytesResult> {
@@ -1502,52 +669,44 @@ export class SubscriptionsAuthController implements AuthController {
 
   async status(provider: ProviderId): Promise<ProviderStatus> {
     const entries = await listAccounts(provider)
-    const pendingRotations = await pendingRotationAccounts(provider)
-    const failure = this.lastError.get(provider)
-    // A status read is a read: it uses the credential store and this plugin's
-    // own recorded state, and never contacts the provider.
-    const accounts = await Promise.all(entries.map(async ({ key, session }, index): Promise<AccountStatus> => {
-      const account = accountOf(provider, session)
-      const plan = planOf(provider, session)
-      const reported = await this.accountState?.(provider, key)
-      return {
-        key,
-        isDefault: index === 0,
-        expiresAt: session.expiresAt,
-        // The roster itself is the credential evidence: this account has a
-        // stored authorization. A re-login requirement is stated by the
-        // dimension's own owner instead of being guessed from a cooldown. A
-        // rotation marker the journal still holds is a second source: recovery
-        // could not confirm which credential is current, so the account reports
-        // needing re-authentication until it is resolved.
-        credential: reported?.credential
-          ?? (pendingRotations.has(key) ? { state: 'reauth_required' } : { state: 'ready' }),
-        ...provider !== 'claude' ? {} : { credentialOwnership: credentialOwnershipStatus(session as ClaudeSession) },
-        ...account === undefined ? {} : { account },
-        ...plan === undefined ? {} : { plan },
-        ...reported?.availability === undefined ? {} : { availability: reported.availability },
-        ...reported?.protocol === undefined ? {} : { protocol: reported.protocol },
-        ...reported?.profile === undefined ? {} : { profile: reported.profile },
-        ...reported?.policy === undefined ? {} : { policy: reported.policy },
-        ...reported?.policyLimits === undefined ? {} : { policyLimits: reported.policyLimits },
-      }
-    }))
+    // The plan name is shown by the usage section, so `detail` only carries errors.
+    const detail = this.lastError.get(provider)
+    const clientVersion = await this.clientVersions[provider]?.()
     return {
-      busy: this.flows.isBusy(provider) || this.deviceFlows.isBusy(provider) || this.finalizing.has(provider),
-      accounts,
-      ...failure === undefined ? {} : { lastError: failure },
-      ...this.refusedRoutes.includes(provider) ? { unavailable: 'CLAUDE_HOST_INCOMPATIBLE' as const } : {},
+      ...provider === 'qwen'
+        ? { quotaLinked: entries.some(({ session }) => {
+          const console = (session as QwenSession).console
+          return console !== undefined && console.expiresAt > Date.now()
+        }) }
+        : {},
+      busy: this.flows.isBusy(provider) || this.deviceFlows.isBusy(provider)
+        || this.zcodeLogins.has(provider) || this.qwenConsoleLogins.has(provider)
+        || this.finalizing.has(provider)
+        || this.loginStarts.has(provider),
+      accounts: entries.map(({ key, session }, index) => {
+        const account = accountOf(provider, session)
+        const plan = planOf(provider, session)
+        return {
+          key,
+          isDefault: index === 0,
+          // A static platform key has no real expiry; do not show a fake one.
+          ...provider === 'qwen' ? {} : { expiresAt: session.expiresAt },
+          ...account === undefined ? {} : { account },
+          ...plan === undefined ? {} : { plan },
+          ...provider === 'qwen'
+            ? { quotaLinked: (() => {
+              const console = (session as QwenSession).console
+              return console !== undefined && console.expiresAt > Date.now()
+            })() }
+            : {},
+        }
+      }),
+      ...detail === undefined ? {} : { detail },
+      ...clientVersion === undefined ? {} : { clientVersion },
     }
   }
 
-  async login(provider: ProviderId, method?: LoginMethod): Promise<{ authorizeUrl: string; userCode?: string }> {
-    if (provider === 'claude' && method === 'manual') {
-      // Cross-device: the browser authorizes elsewhere and shows the code, so this attempt
-      // opens no loopback listener and the code arrives through the paste path.
-      const attempt = await this.flows.start('claude', claudeFlow, { manual: true })
-      this.completions.set('claude', this.complete('claude', attempt, this.claim('claude')))
-      return { authorizeUrl: attempt.authorizeUrl }
-    }
+  async login(provider: ProviderId, method?: LoginMethod, account?: string): Promise<{ authorizeUrl: string; userCode?: string }> {
     if (provider === 'claude' && method !== 'oauth') {
       const imported = this.readClaudeCreds()
       if (imported !== undefined) {
@@ -1556,26 +715,14 @@ export class SubscriptionsAuthController implements AuthController {
         // it is still waiting for its code or already exchanging one; the
         // cancel on top of that frees the listener, so `busy` clears and the
         // still-open browser tab cannot finish the flow.
-        const claim = this.claim('claude')
+        this.claim('claude')
         this.flows.pending('claude')?.cancel()
-        // Keychain imports are bound and read-only: the credential stays Claude Code's, this
-        // plugin reads it on every use, and it neither spends that account's refresh grant nor
-        // writes a rotation back. `keychainBound` stays the fact a pre-existing record is
-        // inferred from; the explicit mode is what this path records.
-        const session: ClaudeSession = {
-          ...imported,
-          keychainBound: true,
-          credentialOwnershipMode: 'read-only-import',
-        }
-        await this.commitClaudeIdentity(accountKeyOf('claude', session), 'login', async () => {
-          // The claim is re-checked in the same synchronous stretch as the store call: establishing
-          // the identity owner awaits, so the check that ran before it is no longer adjacent to this
-          // write, and a claim that moved meanwhile must not persist a superseded import.
-          if (this.claims.get('claude') !== claim) throw new Error('login cancelled')
-          await this.persist('claude', session)
-        })
+        // Keychain imports are bound: only they sync refreshes back to
+        // Claude Code's credential store.
+        const session: ClaudeSession = { ...imported, keychainBound: true }
+        await this.persist('claude', session)
         this.lastError.delete('claude')
-        this.onAuthChanged('claude', accountKeyOf('claude', session), 'login')
+        this.onAuthChanged('claude', accountKeyOf('claude', session))
         return { authorizeUrl: '' }
       }
       if (method === 'keychain') {
@@ -1592,40 +739,92 @@ export class SubscriptionsAuthController implements AuthController {
       this.completions.set('claude', this.complete('claude', attempt, this.claim('claude')))
       return { authorizeUrl: attempt.authorizeUrl }
     }
+    if (provider === 'kimi') {
+      // Device flow: the UI shows the user code while the background task
+      // polls the provider's OAuth host for the token pair.
+      const attempt = await this.deviceFlows.start(provider, await kimiDeviceFlow())
+      this.beginFinalizing(provider)
+      this.completions.set(provider, this.completeKimiDevice(attempt))
+      return { authorizeUrl: attempt.verificationUrl, userCode: attempt.userCode }
+    }
+    if (provider === 'qwen') {
+      // Inference is key-based; this browser flow only connects the console
+      // session that can read quota.
+      if (this.qwenConsoleLogins.has(provider) || this.loginStarts.has(provider)) {
+        throw new Error('a qwen console login attempt is already in progress')
+      }
+      const start = new AbortController()
+      this.loginStarts.set(provider, start)
+      const claim = this.claim(provider)
+      try {
+        const accounts = await listAccounts(provider)
+        start.signal.throwIfAborted()
+        if (accounts.length === 0) {
+          throw new BadRequest('Save the Qwen API key first, then log in to read quota')
+        }
+        const selected = account === undefined
+          ? (accounts.length === 1 ? accounts[0] : undefined)
+          : accounts.find(entry => entry.key === account)
+        if (selected === undefined) {
+          throw new BadRequest('Choose which Qwen account this quota login belongs to')
+        }
+        const attempt = await startQwenConsoleLogin({ signal: start.signal })
+        if (this.claims.get(provider) !== claim) {
+          attempt.cancel()
+          throw new Error('login cancelled')
+        }
+        this.qwenConsoleLogins.set(provider, attempt)
+        this.beginFinalizing(provider)
+        this.completions.set(provider, this.completeQwenConsole(attempt, selected.key, claim))
+        return { authorizeUrl: attempt.authorizeUrl }
+      } finally {
+        if (this.loginStarts.get(provider) === start) this.loginStarts.delete(provider)
+      }
+    }
+    if (provider === 'glm') {
+      // ZCode server-mediated flow: the browser completes against the station's
+      // own callback; the plugin polls the flow and then mints the plan key.
+      if (this.zcodeLogins.has(provider) || this.loginStarts.has(provider)) {
+        throw new Error('a glm login attempt is already in progress')
+      }
+      const start = new AbortController()
+      this.loginStarts.set(provider, start)
+      const claim = this.claim(provider)
+      try {
+        const attempt = await startGlmLogin(this.glmStation(), { signal: start.signal })
+        if (this.claims.get(provider) !== claim) {
+          attempt.cancel()
+          throw new Error('login cancelled')
+        }
+        this.zcodeLogins.set(provider, attempt)
+        this.beginFinalizing(provider)
+        this.completions.set(provider, this.completeGlm(attempt, claim))
+        return { authorizeUrl: attempt.authorizeUrl }
+      } finally {
+        if (this.loginStarts.get(provider) === start) this.loginStarts.delete(provider)
+      }
+    }
     if (provider === 'copilot') {
       // Device flow: no redirect URI — the UI shows the user code while the
       // background task polls GitHub for the token.
       const attempt = await this.deviceFlows.start(provider, copilotDeviceFlow())
-      this.finalizing.add(provider)
+      this.beginFinalizing(provider)
       void this.completeDevice(provider, attempt)
       return { authorizeUrl: attempt.verificationUrl, userCode: attempt.userCode }
     }
-    if (provider === 'cursor') {
-      // Browser login stays inside the SDK. The Settings page only opens the
-      // URL; the key is stored when `done` resolves. `store: null` keeps the
-      // key out of `~/.cursor/sdk/auth.json`.
-      this.cancelCursorLogins()
-      const claim = this.claim('cursor')
-      const handle = beginCursorLogin()
-      this.cursorLogins.set(claim, handle)
-      this.finalizing.add('cursor')
-      this.completions.set('cursor', this.finishCursorLogin(claim, handle.done))
-      try {
-        return { authorizeUrl: await handle.authorizeUrl }
-      } catch (error) {
-        handle.cancel()
-        throw error
+    let googleCredentials: GoogleAiUltraCredentials | undefined
+    if (provider === 'google-ai-ultra') {
+      try { googleCredentials = this.googleCredentials() } catch (error) {
+        throw new BadRequest(redactGoogleAiUltraOAuthError(error instanceof Error ? error.message : String(error)))
       }
     }
-    const spec = provider === 'grok'
-      ? await grokFlow()
-      : provider === 'antigravity'
-        ? antigravityFlow(resolveAntigravityOAuthConfig(this.antigravityConfig))
-        : codexFlow
+    const spec = provider === 'grok' ? await grokFlow()
+      : googleCredentials ? googleAiUltraFlow(googleCredentials) : codexFlow
     const attempt = await this.flows.start(provider, spec)
     // Claimed only once the attempt exists: a rejected `start()` (one attempt
     // per provider) must not supersede the attempt already running.
-    this.completions.set(provider, this.complete(provider, attempt, this.claim(provider)))
+    this.beginFinalizing(provider)
+    this.completions.set(provider, this.complete(provider, attempt, this.claim(provider), googleCredentials))
     return { authorizeUrl: attempt.authorizeUrl }
   }
 
@@ -1646,34 +845,21 @@ export class SubscriptionsAuthController implements AuthController {
    * flow manager as soon as its code arrives — so the result is stored only
    * while `claim` still owns the provider's session.
    */
-  private async complete(provider: ProviderId, attempt: OAuthAttempt, claim: number): Promise<void> {
+  private async complete(provider: ProviderId, attempt: OAuthAttempt, claim: number, googleCredentials?: GoogleAiUltraCredentials): Promise<void> {
     try {
       const code = await attempt.waitCode()
-      const exchanged = await this.exchange(provider, code, attempt)
-      // Re-authorizing an account must not change the device it presents, so the earlier
-      // identity is carried onto the fresh session before it is stored.
-      const session = provider !== 'claude'
-        ? exchanged
-        : await this.preserveClaudeIdentity(exchanged as ClaudeSession) as StoredSession
+      const session = await this.exchange(provider, code, attempt, googleCredentials)
       // Whoever claimed the session while the exchange ran owns it now, and
       // this result is stale. The check and the store call sit in one
       // synchronous stretch, and the store queues a write the moment it is
       // called, so a claim arriving after the check is ordered after this
       // write too.
       if (this.claims.get(provider) !== claim) return
-      if (provider === 'claude') {
-        await this.commitClaudeIdentity(accountKeyOf('claude', session), 'login', async () => {
-          // The claim is re-checked in the same synchronous stretch as the store call: establishing
-          // the identity owner awaits, so the check above is no longer adjacent to this write, and a
-          // claim that moved meanwhile must not persist a superseded authorization.
-          if (this.claims.get('claude') !== claim) throw new Error('login cancelled')
-          await this.persist('claude', session)
-        })
-      } else {
-        await this.persist(provider, session)
-      }
+      await this.persist(provider, session)
       this.lastError.delete(provider)
-      this.onAuthChanged(provider, accountKeyOf(provider, session), 'login')
+      const account = accountKeyOf(provider, session)
+      if (provider === 'google-ai-ultra') this.googleCooldowns?.clear(account)
+      this.onAuthChanged(provider, account)
     } catch (error) {
       // A failure is as stale as a success would have been: whoever claimed
       // the session while the exchange ran owns what the card shows, so a
@@ -1685,8 +871,11 @@ export class SubscriptionsAuthController implements AuthController {
       // this; the check stands on its own so the invariant does not depend on
       // callers ordering the two.
       if (!(error instanceof Error && error.message === 'login cancelled')) {
-        this.lastError.set(provider, providerFailure(error, 'login'))
+        const detail = errorChain(error)
+        this.lastError.set(provider, googleCredentials ? redactGoogleAiUltraOAuthError(detail, googleCredentials.clientSecret) : detail)
       }
+    } finally {
+      this.endFinalizing(provider)
     }
   }
 
@@ -1697,18 +886,129 @@ export class SubscriptionsAuthController implements AuthController {
       const session = await completeCopilotLogin(githubToken)
       await this.persist(provider, session)
       this.lastError.delete(provider)
-      this.onAuthChanged(provider, accountKeyOf(provider, session), 'login')
+      this.onAuthChanged(provider, accountKeyOf(provider, session))
     } catch (error) {
       // A user-cancelled attempt is not a failure worth surfacing.
       if (!(error instanceof Error && error.message === 'login cancelled')) {
-        this.lastError.set(provider, providerFailure(error, 'login'))
+        this.lastError.set(provider, errorChain(error))
       }
     } finally {
-      this.finalizing.delete(provider)
+      this.endFinalizing(provider)
     }
   }
 
-  private exchange(provider: ProviderId, code: string, attempt: OAuthAttempt): Promise<StoredSession> {
+  /** Drive one Kimi device grant to a stored session. */
+  private async completeKimiDevice(attempt: DeviceAttempt): Promise<void> {
+    const provider = 'kimi'
+    const claim = this.claim(provider)
+    try {
+      const tokens = await attempt.waitTokens()
+      const session = completeKimiLogin(tokens)
+      if (this.claims.get(provider) !== claim) return
+      if (session.account === undefined) {
+        const identity = await fetchKimiIdentity(session)
+        if (identity !== undefined) session.account = identity
+      }
+      if (this.claims.get(provider) !== claim) return
+      const account = await this.persist(provider, session)
+      this.lastError.delete(provider)
+      this.onAuthChanged(provider, account)
+    } catch (error) {
+      if (this.claims.get(provider) !== claim) return
+      if (!(error instanceof Error && error.message === 'login cancelled')) {
+        this.lastError.set(provider, errorChain(error))
+      }
+    } finally {
+      this.endFinalizing(provider)
+    }
+  }
+
+  /** Merge a finished console login into the Qwen key session (quota only). */
+  private async completeQwenConsole(attempt: QwenConsoleAttempt, account: string, claim: number): Promise<void> {
+    try {
+      const credentials = await attempt.wait()
+      if (this.claims.get('qwen') !== claim) return
+      const current = await getAccountSession('qwen', account) as QwenSession | undefined
+      // The account may already be gone (logout) when the flow completes.
+      if (current === undefined) return
+      let cliAccessToken: string | undefined
+      try {
+        cliAccessToken = await exchangeQwenCliToken(credentials.accessToken)
+      } catch {
+        // Usage will retry the exchange with the stored device token.
+      }
+      const console = { ...credentials, ...cliAccessToken === undefined ? {} : { cliAccessToken } }
+      // The exchange is a network call: logout or key replacement may have
+      // happened since the snapshot above. Apply the console fields only, and
+      // only when the account and its inference key are still the same.
+      const wrote = await updateAccountSession('qwen', account, candidate => {
+        if (this.claims.get('qwen') !== claim) return undefined
+        if (candidate.accessToken !== current.accessToken) return undefined
+        return { ...candidate, console }
+      })
+      if (!wrote) return
+      this.lastError.delete('qwen')
+      this.onAuthChanged('qwen', account)
+    } catch (error) {
+      if (this.claims.get('qwen') !== claim) return
+      if (!(error instanceof Error && error.message === 'login cancelled')) {
+        this.lastError.set('qwen', errorChain(error))
+      }
+    } finally {
+      if (this.qwenConsoleLogins.get('qwen') === attempt) this.qwenConsoleLogins.delete('qwen')
+      this.endFinalizing('qwen')
+    }
+  }
+
+  /**
+   * Store one provider API key as a non-expiring session (Qwen 千问AI平台).
+   * @throws BadRequest when the provider or the key is not one this route accepts.
+   */
+  async saveKey(provider: ProviderId, key: string): Promise<void> {
+    if (provider !== 'qwen') throw new BadRequest('API-key login is only available for qwen')
+    let session: QwenSession
+    try {
+      session = qwenSessionFromKey(key)
+    } catch (error) {
+      throw new BadRequest(error instanceof Error ? error.message : String(error))
+    }
+    // Reuse a stored row for the same credential (including a legacy row keyed
+    // by the bare plan name), so re-saving a key updates it instead of
+    // appending a duplicate; a different key is a different account.
+    const accounts = await listAccounts('qwen')
+    const same = accounts.find(entry => (entry.session as QwenSession).accessToken === session.accessToken)
+    const account = same?.key ?? accountKeyOf(provider, session)
+    const existing = same?.session as QwenSession | undefined
+    if (existing?.console !== undefined) session = { ...session, console: existing.console }
+    this.claim(provider)
+    await saveAccountSession('qwen', account, session as never)
+    this.lastError.delete(provider)
+    this.onAuthChanged(provider, account)
+  }
+
+  /** Drive one ZCode login through provisioning to a stored GLM session. */
+  private async completeGlm(attempt: GlmLoginAttempt, claim: number): Promise<void> {
+    try {
+      const session = await attempt.wait()
+      if (this.claims.get('glm') !== claim) return
+      const account = await this.persist('glm', session)
+      this.lastError.delete('glm')
+      this.onAuthChanged('glm', account)
+    } catch (error) {
+      if (this.claims.get('glm') !== claim) return
+      if (!(error instanceof Error && error.message === 'login cancelled')) {
+        this.lastError.set('glm', errorChain(error))
+      }
+    } finally {
+      // Only the owning attempt may clear the slot: a cancel + immediate retry
+      // installs a new attempt before this one finishes.
+      if (this.zcodeLogins.get('glm') === attempt) this.zcodeLogins.delete('glm')
+      this.endFinalizing('glm')
+    }
+  }
+
+  /** Token exchange for one OAuth code; `protected` so tests can stand in for the provider endpoint. */
+  protected exchange(provider: ProviderId, code: string, attempt: OAuthAttempt, googleCredentials?: GoogleAiUltraCredentials): Promise<StoredSession> {
     switch (provider) {
       case 'codex':
         return exchangeCodexCode(code, attempt.pkce.verifier, attempt.redirectUri)
@@ -1719,48 +1019,43 @@ export class SubscriptionsAuthController implements AuthController {
       case 'copilot':
         // Device flow: exchange happens in completeDevice, never here.
         return Promise.reject(new Error('copilot uses the device flow; no authorization code to exchange'))
-      case 'antigravity':
-        return exchangeAntigravityCode(
-          code,
-          attempt.pkce.verifier,
-          attempt.redirectUri,
-          resolveAntigravityOAuthConfig(this.antigravityConfig),
-          this.antigravityConfig,
-        )
-      case 'cursor':
-        return Promise.reject(new Error('Cursor login finishes in the browser; there is no authorization code to exchange'))
+      case 'google-ai-ultra':
+        return exchangeGoogleAiUltraCode(code, attempt, googleCredentials ?? this.googleCredentials())
+      case 'kimi':
+      case 'qwen':
+        return Promise.reject(new Error(`${provider} uses the device flow; no authorization code to exchange`))
+      case 'glm':
+        return Promise.reject(new Error('glm uses the ZCode flow; no authorization code to exchange'))
     }
   }
 
-  /** Store one Cursor login if this claim still owns the provider. */
-  private async finishCursorLogin(claim: number, done: Promise<CursorSession>): Promise<void> {
-    try {
-      const session = await done
-      if (this.claims.get('cursor') !== claim) return
-      await this.persist('cursor', session)
-      this.lastError.delete('cursor')
-      this.onAuthChanged('cursor', accountKeyOf('cursor', session), 'login')
-    } catch (error) {
-      if (this.claims.get('cursor') !== claim) return
-      if (!(error instanceof Error && error.message === 'login cancelled')) {
-        this.lastError.set('cursor', providerFailure(error, 'login'))
-      }
-    } finally {
-      this.finalizing.delete('cursor')
-      this.cursorLogins.delete(claim)
-    }
-  }
-
-  /** Abort every Cursor login this controller started. */
-  private cancelCursorLogins(): void {
-    for (const handle of this.cursorLogins.values()) handle.cancel()
-  }
-
-  private persist(provider: ProviderId, session: StoredSession): Promise<void> {
+  private async persist(provider: ProviderId, session: StoredSession): Promise<string> {
     // Keyed by the account's stable identity: re-logging the same account
     // updates in place, a different account appends.
-    return saveAccountSession(provider, accountKeyOf(provider, session), session as never)
-      .then(() => undefined)
+    let account = accountKeyOf(provider, session)
+    if (provider === 'kimi') {
+      const kimi = session as KimiSession
+      const existing = (await listAccounts('kimi')).find(({ session: stored }) =>
+        (kimi.account !== undefined && stored.account === kimi.account)
+        || stored.accessToken === kimi.accessToken || stored.refreshToken === kimi.refreshToken)
+      if (existing !== undefined) {
+        account = existing.key
+        if (kimi.account === undefined && existing.session.account !== undefined) kimi.account = existing.session.account
+      }
+    }
+    if (provider === 'glm') {
+      // Account keys now include the station (the same email can exist on
+      // bigmodel and zai). A row written before that change is still keyed by
+      // the bare email: reuse it for the same station instead of duplicating.
+      const glm = session as GlmSession
+      const existing = (await listAccounts('glm')).find(entry => {
+        const stored = entry.session as GlmSession
+        return stored.account !== undefined && stored.account === glm.account && stored.station === glm.station
+      })
+      if (existing !== undefined) account = existing.key
+    }
+    await saveAccountSession(provider, account, session as never)
+    return account
   }
 
   /**
@@ -1775,9 +1070,6 @@ export class SubscriptionsAuthController implements AuthController {
   }
 
   manual(provider: ProviderId, input: string): Promise<void> {
-    if (provider === 'cursor') {
-      return Promise.reject(new Error('Cursor login finishes in the browser; there is no code to paste'))
-    }
     const attempt = this.flows.pending(provider)
     if (attempt === undefined) {
       return Promise.reject(new Error(`no ${provider} login attempt is in progress`))
@@ -1790,344 +1082,107 @@ export class SubscriptionsAuthController implements AuthController {
     // Claiming covers the attempt whose code already arrived: it is no longer
     // pending, but its token exchange may still be on its way to a store write.
     this.claim(provider)
+    this.loginStarts.get(provider)?.abort(new Error('login cancelled'))
+    this.loginStarts.delete(provider)
     this.flows.pending(provider)?.cancel()
     this.deviceFlows.pending(provider)?.cancel()
-    if (provider === 'cursor') this.cancelCursorLogins()
+    this.zcodeLogins.get(provider)?.cancel()
+    this.zcodeLogins.delete(provider)
+    this.qwenConsoleLogins.get(provider)?.cancel()
+    this.qwenConsoleLogins.delete(provider)
     return Promise.resolve()
   }
 
-  async logout(provider: ProviderId, account: string): Promise<void> {
-    this.claim(provider)
-    this.flows.pending(provider)?.cancel()
-    this.deviceFlows.pending(provider)?.cancel()
-    if (provider === 'cursor') this.cancelCursorLogins()
-    if (provider === 'claude') {
-      // The deletion is the identity change's own operation, so the account is closed to requests
-      // before its credential is removed and stays closed unless the deletion really committed.
-      const key = await resolveAccountKey('claude', account)
-      await this.commitClaudeIdentity(key, 'logout', async () => {
-        await deleteAccountSession('claude', account)
-      })
+  async logout(provider: ProviderId, account: string, revoke = false): Promise<void | string> {
+    void this.cancel(provider)
+    let warning: string | undefined
+    if (provider === 'google-ai-ultra') {
+      account = await resolveAccountKey(provider, account)
+      const session = await getAccountSession(provider, account)
+      if (session) {
+        if (revoke) {
+          try { await revokeGoogleAiUltraToken(session.refreshToken) } catch (error) {
+            warning = error instanceof Error ? error.message : 'Google could not revoke the grant.'
+          }
+        }
+        // Refresh preserves the key, while a new sign-in generates a new one.
+        await deleteAccountSession(provider, account, undefined, current =>
+          'dpopKey' in current && current.dpopKey.d === session.dpopKey.d)
+      }
+      this.googleCooldowns?.clear(account)
     } else {
       await deleteAccountSession(provider, account)
     }
     this.lastError.delete(provider)
-    this.onAuthChanged(provider, account, 'logout')
+    this.onAuthChanged(provider, account)
+    return warning
   }
 
   async setDefault(provider: ProviderId, account: string): Promise<void> {
     await setDefaultAccount(provider, account)
-    this.onAuthChanged(provider, account, 'default')
-  }
-
-  /**
-   * Persist one Claude account's credential-ownership mode.
-   *
-   * The change is a setting, not an authorization: this plugin's own OAuth flow is the only
-   * thing that can produce an independently authorized credential, and an account this plugin
-   * authorized itself has no external store to move to, so both directions are refused by
-   * {@link planClaudeCredentialConversion}. Nothing else about the account changes — no token is
-   * deleted, rewritten or re-authorized, the account keeps its key, and no background pass
-   * touches any other account's mode.
-   *
-   * Moving onto `legacy-writeback` is the one conversion that may spend the same refresh grant
-   * an external holder spends, so it needs the caller's explicit acknowledgement that the risk
-   * was shown and accepted. That rule belongs to this server: a client's dialog is not what
-   * makes the mode safe, and any other caller of the channel is held to the same statement. A
-   * request that already names the account's current mode is an exact no-op — nothing is
-   * written, so it needs no acknowledgement.
-   * @param provider - the provider route; only `claude` owns an ownership mode.
-   * @param account - the account key, canonical or a recorded alias.
-   * @param mode - the mode to persist.
-   * @param riskAcknowledged - whether the caller states the legacy-writeback risk was accepted.
-   * @throws BadRequest when the account is unknown, the requested conversion is refused, or a
-   *   real conversion onto legacy-writeback arrives unacknowledged.
-   */
-  async setCredentialOwnership(
-    provider: ProviderId,
-    account: string,
-    mode: ClaudeCredentialMode,
-    riskAcknowledged: boolean,
-  ): Promise<void> {
-    if (provider !== 'claude') {
-      throw new BadRequest('credential ownership applies to the claude provider only')
-    }
-    const key = await resolveAccountKey('claude', account)
-    const credential = await getAccountCredential('claude', key)
-    if (credential === undefined) throw new BadRequest(`no claude account "${account}" is logged in`)
-    const from = resolveClaudeCredentialMode(credential.session)
-    if (from === mode) return
-    if (mode === 'legacy-writeback' && riskAcknowledged !== true) {
-      throw new BadRequest(
-        'moving this account onto legacy-writeback spends the shared refresh grant and writes the '
-        + 'rotation back to Claude Code\'s store; the request must state riskAcknowledged: true',
-      )
-    }
-    const conversion = planClaudeCredentialConversion({
-      from,
-      to: mode,
-      externallySourced: credential.session.keychainBound === true,
-    })
-    if (conversion.kind === 'refused') throw new BadRequest(conversion.message)
-    // Conditional on the revision the mode was decided from: a rotation that landed while this
-    // ran keeps its own record rather than being overwritten by one field's change. The save is the
-    // identity change's own operation, so a refused compare-and-set publishes nothing and leaves
-    // this account closed rather than counting a change that never committed.
-    await this.commitClaudeIdentity(credential.key, 'ownership', async () => {
-      const written = await saveAccountSession(
-        'claude',
-        credential.key,
-        { ...credential.session, credentialOwnershipMode: mode },
-        undefined,
-        { expectedRevision: credential.revision },
-      )
-      if (!written) {
-        throw new BadRequest('this account changed while the ownership mode was being saved; try again')
-      }
-    })
-    // The mode decides the refresh path and the maintenance timer, so the caches built under
-    // the previous mode are dropped; the credential itself is untouched.
-    this.onAuthChanged('claude', credential.key, 'ownership')
+    this.onAuthChanged(provider, account)
   }
 }
+
+/** How long the Settings status waits on a CLI version refresh before showing the last one. */
+const STATUS_VERSION_WAIT_MS = 1000
 
 /**
- * The attribution one session's tool calls are judged by.
- *
- * A session is judged by the account its CURRENT request targets, never by every account it
- * has ever used: a session that moved from one Claude account to another, or from Claude to
- * another provider, must not keep answering to a retired account's restrictions. The
- * provider switch is observed on the committed request (`llm/stream`), not on a menu read,
- * and a request that names `claude` replaces the session's account set outright.
- *
- * A tool call dispatched for a session reads whatever is current at that instant; a call
- * already dispatched keeps the decision it was given, and a parallel child agent has its own
- * session, so no other session's policy can reach it.
- * @internal Exported for tests only; not part of the plugin's public surface.
+ * Read the CLI version a route presents for the Settings page. The first
+ * lookup is awaited (bounded by its own 5s deadline) so a slow registry is
+ * not misreported as a fallback; a later refresh is waited on only briefly,
+ * because the whole page waits on `status`, and the last result shows.
  */
-export function sessionAttribution(): {
-  /** Record the provider of one committed model request for a session. */
-  noteRequestOwner: (provider: string, sessionId: string | undefined) => void
-  /** Record the account one committed Claude request targets, replacing any earlier one. */
-  attributeAccount: (sessionId: string, account: string) => void
-  /** The accounts the session's current request is judged by. */
-  accountsFor: (sessionId: string) => ReadonlySet<string> | undefined
-  /** Drop one session's attribution. */
-  forgetSession: (sessionId: string) => void
-  /** Drop every attribution of one account (logout, removal, rename). */
-  forgetAccount: (account: string) => void
-  /** Whether any session is still routing to this account. */
-  hasAccount: (account: string) => boolean
-} {
-  const bySession = new Map<string, Set<string>>()
-  return {
-    noteRequestOwner: (provider, sessionId) => {
-      if (sessionId === undefined) return
-      // Another provider serves this session now, so no Claude account's policy may decide
-      // its tool calls any more.
-      if (provider !== 'claude') bySession.delete(sessionId)
-    },
-    attributeAccount: (sessionId, account) => { bySession.set(sessionId, new Set([account])) },
-    accountsFor: sessionId => bySession.get(sessionId),
-    forgetSession: (sessionId) => { bySession.delete(sessionId) },
-    forgetAccount: (account) => {
-      for (const [sessionId, accounts] of [...bySession]) {
-        accounts.delete(account)
-        if (accounts.size === 0) bySession.delete(sessionId)
-      }
-    },
-    hasAccount: (account) => {
-      for (const accounts of bySession.values()) {
-        if (accounts.has(account)) return true
-      }
-      return false
-    },
-  }
-}
-
-/**
- * The maintenance cleanups this plugin has started and still owes.
- *
- * A release may be asynchronous, so it is tracked here the moment it starts: disposal waits
- * for every cleanup, and a rejection is reported through the warning sink instead of
- * surfacing as an unhandled rejection on a logout or a rename. The synchronous part of a
- * release — dropping the session's attribution — has already happened in the caller before
- * anything is tracked.
- * @internal Exported for tests only; not part of the plugin's public surface.
- */
-export function ownedReleases(onWarn: (message: string) => void): {
-  /** Track one started cleanup; the returned promise settles when it does. */
-  track: (cleanup: Promise<void>, label: string) => Promise<void>
-  /** Await every cleanup started so far. */
-  drain: () => Promise<void>
-} {
-  const pending = new Set<Promise<void>>()
-  return {
-    track: (cleanup, label) => {
-      const settling = cleanup.catch((error: unknown) => { onWarn(`${label}: ${errorChain(error)}`) })
-      pending.add(settling)
-      void settling.finally(() => { pending.delete(settling) })
-      return settling
-    },
-    drain: async () => { await Promise.allSettled([...pending]) },
-  }
-}
-
-/**
- * The classifier the managed-settings read reports a non-success response with.
- *
- * It is the reliability module's own classifier and bounded body reader, so a client-version
- * or permission refusal discovered on the settings endpoint carries exactly the decision —
- * including the hard-stop disposition — the Messages path produces. It classifies only: the
- * account-maintenance owner owns every side effect of a refusal it accepts, the shared
- * protocol-block record included, and awaits that before it refuses the request.
- * @returns the classifier the maintenance owner injects into its settings read.
- * @internal Exported for tests only; not part of the plugin's public surface.
- */
-export function claudeSettingsFailureClassifier(): ClaudePolicyHttpClassifier {
-  return async (response, context) => {
-    let decided: ClaudeFailureDecision | undefined
-    try {
-      // The reliability helper reports its classified failure by throwing it; the ordered
-      // decision it hands to `onDecision` is what this seam reports.
-      await claudeHttpLlmError(response, {
-        label: 'claude managed settings',
-        profile: CLAUDE_PROTOCOL_PROFILE,
-        onDecision: (decision) => { decided = decision },
-      })
-    } catch (error: unknown) {
-      if (decided === undefined) throw error
+export function presentedVersion(
+  cache: Pick<NpmCliVersionCache, 'resolve' | 'current'>,
+  waitMs = STATUS_VERSION_WAIT_MS,
+): () => Promise<CliVersion | undefined> {
+  return async () => {
+    if (cache.current() === undefined) {
+      await cache.resolve()
+      return cache.current()
     }
-    if (decided === undefined) return undefined
-    return {
-      reason: decided.reason,
-      ...decided.serverCode === undefined ? {} : { serverCode: decided.serverCode },
-      ...decided.status === undefined ? {} : { status: decided.status },
-      stage: decided.stage,
-      scope: decided.scope,
-      ...decided.retryDisposition === 'forbid' ? { retryDisposition: 'forbid' as const } : {},
-      ...decided.retryAfterMs === undefined ? {} : { retryAfterMs: decided.retryAfterMs },
-      outputDelivered: decided.outputDelivered,
-      // The identity the caller was already reading under: never recomputed here.
-      origin: context.origin,
-      protocolFingerprint: context.protocolFingerprint,
-    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    await Promise.race([
+      cache.resolve(),
+      new Promise<void>(resolve => { timer = setTimeout(resolve, waitMs) }),
+    ]).finally(() => { clearTimeout(timer) })
+    return cache.current()
   }
 }
 
-  /**
-   * The unified classifier for one failed `policy_limits` read.
-   *
-   * It reuses the same ordered reliability classifier the Messages and settings paths use —
-   * no second regex lives here — and reports the reader's own vocabulary: a refusal the
-   * classifier called final becomes `skipRetry`, so the reader stops rather than spending its
-   * budget on it. It classifies only: it owns no side effect, and the shared protocol-block
-   * record is written by the owner's failure handler, which is the plugin's single writer.
-   * @returns the classifier the `policy_limits` owner injects into its read.
-   * @internal Exported for tests only; not part of the plugin's public surface.
-   */
-export function claudePolicyLimitsFailureClassifier(): NonNullable<ClaudePolicyLimitsOptions['classifyFailure']> {
-  return async (input) => {
-    // The classifier reads `retry-after`; every other header it needs is not part of this
-    // decision, so the synthetic response carries only what the shared rules read.
-    const headers = new Headers()
-    const retryAfter = input.headers.get('retry-after')
-    if (retryAfter !== null) headers.set('retry-after', retryAfter)
-    const response = new Response(input.body, { status: input.status, headers })
-    let decided: ClaudeFailureDecision | undefined
-    try {
-      await claudeHttpLlmError(response, {
-        label: 'claude policy limits',
-        profile: CLAUDE_PROTOCOL_PROFILE,
-        onDecision: (decision) => { decided = decision },
-      })
-    } catch (error: unknown) {
-      if (decided === undefined) throw error
-    }
-    if (decided === undefined) return undefined
-    // The reader's own failure vocabulary: a refusal the classifier called final is
-    // terminal for both ends, and its fixed reason is carried without a response excerpt.
-    return coreFailure(
-      decided.retryDisposition === 'forbid' && decided.reason === CLIENT_VERSION_UNSUPPORTED_CODE
-        ? 'unsupported'
-        : 'request_failed',
-      {
-        status: input.status,
-        reason: decided.reason,
-        ...decided.retryDisposition === 'forbid' ? { skipRetry: true } : {},
-      },
-    )
-  }
-}
-
-export function apply(ctx: Context, config: Config, internals: SubscriptionInternals = {}): void {
-  const scheduling = resolvePoolScheduling(config.pool?.scheduling)
-  const cachePolicy = resolveSubscriptionCachePolicy(config.cache)
-  configureClaudeTransport(config.claudeTransportMaxQueuedBytes ?? DEFAULT_MAX_QUEUED_BYTES)
+export function apply(ctx: Context, config: Config): void {
   // Outbound requests (catalog discovery, the npm version lookup, token
   // refresh) must survive links where one TCP handshake exceeds Node's 250ms
-  // The Bun transport child is a process. Disabling or reloading the plugin has to
-  // take it down, or a reload leaves a live child holding a stdio pipe behind.
-  ctx.effect(() => () => { void stopBridge() }, 'dsh-plugin-subscriptions: bun transport child')
+  // Happy Eyeballs attempt budget; see MIN_CONNECT_ATTEMPT_TIMEOUT_MS.
+  const previousAttemptTimeout = ensureConnectAttemptTimeout()
+  ctx.effect(() => () => { restoreConnectAttemptTimeout(previousAttemptTimeout) }, 'dsh-plugin-subscriptions: connect attempt timeout')
   const preferences = new ProviderSettingsStore()
+  // The Settings toggle's explicit choice wins over `pool.cooldown`; absent
+  // means "follow the config", so a YAML-only profile stays single-sourced.
+  const poolCooldownStore = new PoolCooldown()
+  const poolCooldownEnabled = (): boolean => poolCooldownStore.get() ?? (config.pool?.cooldown !== false)
   const codexVersion = new CodexClientVersionCache()
+  const claudeVersion = new ClaudeCliVersionCache()
   const providers = [...new Set(config.providers ?? [...PROVIDER_IDS])]
   const streamIdleTimeoutMs = config.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS
-  // Claude Code's credential store belongs to another application; writing a rotation
-  // into it is opt-in, because a browser-authorized account never needs it.
-  const syncClaudeCodeCredentials = config.syncClaudeCodeCredentials === true
-  /**
-   * The one reader of Claude Code's own credential store in this composition.
-   *
-   * The import path and every read-only credential use read through it, so the store is read
-   * once per use and the injected test double never runs a real `security` command. It reports
-   * the scopes the source itself declared alongside the session shape the plugin records, so a
-   * read-only use can refuse a source that declares none.
-   */
-  const readClaudeCredentialSource: () => ClaudeSourceCredential | undefined =
-    internals.claudeCredentialSource ?? readClaudeCodeCredentialSource
   if (!Number.isFinite(streamIdleTimeoutMs) || streamIdleTimeoutMs <= 0) {
     throw new Error(`${name}: streamIdleTimeoutMs must be a positive finite number`)
   }
+  // The schema rejects anything else in the settings UI, but `apply` is also
+  // called with a plain object (tests, `--patch` overlays), so check here too.
+  const claudePromptCacheTtl = config.claudePromptCacheTtl ?? DEFAULT_PROMPT_CACHE_TTL
+  if (claudePromptCacheTtl !== '5m' && claudePromptCacheTtl !== '1h') {
+    throw new Error(`${name}: claudePromptCacheTtl must be '5m' or '1h'`)
+  }
+  const claudeDeferTools = config.claudeDeferTools ?? []
+  if (!Array.isArray(claudeDeferTools)
+    || claudeDeferTools.some(pattern => typeof pattern !== 'string' || pattern.length === 0 || pattern !== pattern.trim())) {
+    // A pattern with surrounding whitespace would silently match nothing, so it is rejected rather than trimmed.
+    throw new Error(`${name}: claudeDeferTools must be an array of non-empty strings without surrounding whitespace`)
+  }
   const rateLimit = resolveRateLimitWait(config.rateLimit, `${name}: rateLimit`)
   const catalog = resolveCatalog(config.models)
-  // The reliability route's Host prerequisite, read before any adapter is
-  // registered and without any provider request. A Host that does not declare
-  // the contract loses the Claude route and nothing else: refusing here is the
-  // only honest alternative to running a retry guarantee this Host cannot keep.
-  const failureRecoveryVersion: number | undefined = ctx.llm.failureRecoveryVersion
-  const refused: ProviderId[] = []
-  /**
-   * Record that a route is not registered for this Host, so the status projection states the
-   * fixed reason instead of an unexplained logout.
-   * @param provider - the route this plugin did not register.
-   */
-  const refuseRoute = (provider: ProviderId): void => {
-    if (!refused.includes(provider)) refused.push(provider)
-  }
-  /**
-   * Withdraw that refusal once the Host provides what the route needs.
-   * @param provider - the route that is registered again.
-   */
-  const allowRoute = (provider: ProviderId): void => {
-    const at = refused.indexOf(provider)
-    if (at >= 0) refused.splice(at, 1)
-  }
-  /**
-   * The recording port the Claude route holds.
-   *
-   * The scoped injection below binds it to the Host's service for exactly as long as that
-   * service is mounted, so the adapter reads one stable port while the route's lifetime is
-   * decided by the service's own lifetime.
-   */
-  const claudeRecordPort = new ClaudeRequestRecordPort()
-  // Validated at load, whether or not the Claude route ends up registered: a zero or
-  // negative bound is a misconfiguration, and none of these values switches a
-  // maintenance capability off, so it must not be silently ignored.
-  const claudeMaintenanceConfig = resolveClaudeMaintenanceConfig({
-    refreshLeadMs: CLAUDE_PREEMPT_MS,
-    ...config.claudeMaintenance ?? {},
-  })
   // A non-empty configured catalog is an explicit override: it wins over live
   // discovery entirely (schemastery injects [] for omitted arrays, so only a
   // non-empty list counts as configured).
@@ -2139,214 +1194,20 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
   const onWarn = (message: string): void => {
     ctx.logger.warn(`dsh-plugin-subscriptions: ${message}`)
   }
-  // A refresh that spent its grant but crashed before the store write left a durable marker
-  // beside the store. Recovery applies it only while the store still holds the credential the
-  // rotation started from; the pass never deletes a credential and never blocks startup.
-  void recoverPendingRefreshRotations({ onWarn }).then((report) => {
-    for (const { provider, account } of report.unresolved) {
-      onWarn(`refresh journal for ${provider}/${account} needs inspection`)
-    }
-  }, (error: unknown) => {
-    onWarn(`the pending-refresh journal could not be recovered (${errorChain(error)})`)
-  })
-  /**
-   * Which account each session's current request is judged by.
-   *
-   * Enforcement attribution only. The account-maintenance owner remains the single owner of
-   * session bindings and their lifecycle; this answers one question at tool-execution time —
-   * is THIS session, right now, bound to an account whose accepted policy refuses THIS tool.
-   */
-  const attribution = sessionAttribution()
-  /**
-   * The maintenance cleanups this plugin owes: a release may be asynchronous, so every one of
-   * them is tracked and awaited by disposal, and a rejection is reported rather than becoming
-   * an unhandled rejection on a logout or a rename.
-   */
-  const claudeReleases = ownedReleases(onWarn)
-  /**
-   * The durable owner of the Claude wire identity, the ATIS pin and the identity generation.
-   *
-   * One state per installation: the salt names accounts, the span store owns the wire identity and
-   * the pin, and the generation store owns the epoch. It is created before any route registers and
-   * its documents live in this plugin's own home beside the other private state.
-   */
-  const claudeContinuation = new ClaudeContinuationState({
-    deadlineMs: resolveContinuationStateDeadlineMs(config),
-    lockTimeoutMs: resolveContinuationStateLockTimeoutMs(config),
-    root: dshHomePath('plugins', 'subscriptions', 'claude-continuation'),
-    onWarn,
-  })
-  /**
-   * Establish every Claude account the installation already holds.
-   *
-   * A request only reads and waits, so an account whose baseline was never established refuses
-   * until this ran; a normal restart finds the baseline already recorded and leaves the count
-   * alone. Started rather than awaited because registration must not block on private files, and
-   * the refusal is fail-closed in the meantime.
-   */
-  /**
-   * The startup hydration, as a settled result its consumers read.
-   *
-   * A promise rather than a flag, because the registration that builds the Claude route runs before
-   * this finishes: a boolean sampled there would always look successful, and a hydration that failed
-   * afterwards could never revoke the owner it had already passed on. The result states whether
-   * startup completed, not whether any account is usable now — each request resolves its own
-   * account's current identity, and an account a user repairs afterwards is usable without a restart.
-   */
-  const claudeContinuationReady: Promise<ClaudeContinuationReadiness> = (async () => {
-    try {
-      // The store's own key is the account key: it is what the adapter's credential resolution uses,
-      // including a stored alias or a historical key whose session does not restate it.
-      for (const { key } of await listAccounts('claude')) {
-        const established = await claudeContinuation.initialize(key)
-        if (established.kind !== 'advanced') {
-          // One account's baseline could not be established — a state only that account's next
-          // explicit change may judge. It is reported and left to that account; a route-wide failure
-          // here would refuse every other account and outlive the user's own repair.
-          onWarn(`claude continuation state for ${key} could not be established: ${established.reason}`)
-        }
-      }
-      return { kind: 'ready' } as const
-    } catch (error: unknown) {
-      // Hydration that failed is not a healthy route: every Claude request reads this result and
-      // refuses with the fixed code, so a startup that could not establish its accounts is never
-      // mistaken for one that simply has none. Other providers are unaffected.
-      const reason = `claude continuation state could not be hydrated (${errorChain(error)})`
-      onWarn(reason)
-      return { kind: 'failed', reason } as const
-    }
-  })()
-  /**
-   * The gate the auth lifecycle runs a Claude credential mutation behind.
-   *
-   * It establishes the account's owner first and then runs the caller's own write inside that
-   * owner's synchronous transition: the request gate closes before the credential is touched, the
-   * account's spans are dropped inside the same change, and only a write that really committed
-   * publishes the new generation.
-   */
-  const claudeAuthIdentity: ClaudeAuthIdentityPort = {
-    establish: async account => {
-      // The auth side, not the request side: the owner is established even when the account's
-      // generation is in a state only the change itself may judge, so a user's explicit login can
-      // replace a known failed one without waiting for a restart.
-      const owner = await claudeContinuation.establishForChange(account)
-      if ('kind' in owner) {
-        throw new Error(`the claude identity owner for this account could not be established (${owner.reason})`)
-      }
-    },
-    changed: async (account, change, commit) => {
-      const owner = claudeContinuation.owner(account)
-      if ('kind' in owner) {
-        throw new Error(`the claude identity change was refused (${owner.reason})`)
-      }
-      // The commit's own failure is kept: the transition reports it fail-closed, and the caller
-      // must still see the error its own write produced instead of a replacement.
-      let failure: unknown
-      const transition = owner.changed(change, async () => {
-        try {
-          await commit()
-        } catch (error: unknown) {
-          failure = error
-          throw error
-        }
-        // The account's maintenance state is released inside the same change and awaited: the new
-        // identity must not inherit the previous one's timers and reads, and the request gate opens
-        // only once that release really settled.
-        await releaseClaudeAccountSettled(account)
-      })
-      const outcome = await transition.result
-      if (outcome.kind === 'advanced') return
-      if (failure !== undefined) throw failure
-      throw new Error(`the claude identity change did not complete (${outcome.reason})`)
-    },
-  }
-  /**
-   * The Claude route's continuation options: the durable owner every request is prepared under, and
-   * the startup hydration each request reads as a settled result.
-   */
-  const claudeRouteOptions = {
-    continuation: claudeContinuation,
-    continuationReady: claudeContinuationReady,
-  }
-  /**
-   * Release one account's maintenance state and wait for it to settle.
-   *
-   * This is the awaitable form an identity change's own operation uses: the change publishes only
-   * after its release settled, and a release failure fails the change instead of being tracked as
-   * disposal accounting.
-   * @param account - the account whose maintenance state is released.
-   */
-  const releaseClaudeAccountSettled = async (account: string): Promise<void> => {
-    attribution.forgetAccount(account)
-    claudeOrgPins?.forget(account)
-    const limits = claudePolicyLimits
-    if (limits !== undefined) await limits.releaseAccount(account)
-    const controller = claudeMaintenance
-    if (controller !== undefined) await controller.releaseAccount(account)
-  }
-  /**
-   * Release one account's maintenance state. The attribution change is synchronous; only the
-   * owner's own cleanup is asynchronous, and it is tracked from the moment it starts.
-   */
-  const releaseClaudeAccount = (account: string): void => {
-    // The identity generation is not advanced here: the durable owner advances it inside the
-    // identity change that really committed a new credential, so a release that merely drops this
-    // account's local state cannot move the epoch or reuse another account's.
-    attribution.forgetAccount(account)
-    // The identity ends here: its policy document and its pin judgments are dropped, and the
-    // owner's own I/O is aborted and awaited like every other release.
-    claudeOrgPins?.forget(account)
-    const limits = claudePolicyLimits
-    if (limits !== undefined) {
-      void claudeReleases.track(
-        Promise.resolve().then(() => limits.releaseAccount(account)),
-        'claude policy_limits account release failed',
-      )
-    }
-    const controller = claudeMaintenance
-    if (controller === undefined) return
-    void claudeReleases.track(
-      Promise.resolve().then(() => controller.releaseAccount(account)),
-      'claude maintenance account release failed',
-    )
-  }
-  /**
-   * Release one session's maintenance binding, keeping the attribution change synchronous.
-   *
-   * Every owner's cleanup is awaited here, not merely started: a caller that continues after
-   * this promise settles can rely on the binding being gone everywhere, which is what makes
-   * the caller's next readiness check decide on settled state.
-   * @returns a promise that settles once every owner's cleanup for this session has.
-   */
-  const releaseClaudeSession = (sessionId: string): Promise<void> => {
-    const accounts = attribution.accountsFor(sessionId)
-    attribution.forgetSession(sessionId)
-    // A cadence belongs to a live binding: the owner suspends the account itself once this
-    // was its last session, and keeps the adopted document while it is merely paused.
-    const cleanups: Promise<void>[] = []
-    const limits = claudePolicyLimits
-    if (limits !== undefined && accounts !== undefined) {
-      for (const account of accounts) {
-        cleanups.push(claudeReleases.track(
-          Promise.resolve().then(() => limits.releaseSession(account, sessionId)),
-          'claude policy_limits session release failed',
-        ))
-      }
-    }
-    const controller = claudeMaintenance
-    if (controller !== undefined) {
-      cleanups.push(claudeReleases.track(
-        Promise.resolve().then(() => controller.releaseSession(sessionId)),
-        'claude maintenance session release failed',
-      ))
-    }
-    return Promise.all(cleanups).then(() => undefined)
-  }
   // Optional: resolves ImageBlock references to bytes for vision-capable
   // models. Resolved per request — the attachments service may start after
   // this plugin's apply, so a one-time capture would stay undefined forever.
   const resolveAttachments = (): AttachmentStore | undefined =>
     ctx.get('attachments') as AttachmentStore | undefined
+  // Optional, resolved per request for the same reason: maps an attachment's
+  // host path into the tool execution world, so an image offloaded to text
+  // names a read-only copy the model can reopen. Structural face of the
+  // filesystem service; only this one method is consumed.
+  const resolveHostPathMapper = (): HostPathMapper | undefined => {
+    const fs = ctx.get('fs') as { processPathFromHostPath?: HostPathMapper } | undefined
+    const map = fs?.processPathFromHostPath
+    return typeof map === 'function' ? hostPath => map.call(fs, hostPath) : undefined
+  }
 
   // Registration handles are kept so an auth-state change can re-announce the
   // route (`replace` fires `llm/adapters-updated`), which makes the web model
@@ -2354,9 +1215,6 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
   const handles = new Map<string, AdapterRegistrationHandle>()
   // The constructed adapters, for the pool route to fail over between.
   const adapters = new Map<ProviderId, AccountAwareAdapter>()
-  // The `/claude-recover` command's durable state: the Claude adapter reads it
-  // while assembling, and the Host endpoint arms one session.
-  const claudeRecovery = new ClaudeSessionRecovery()
   // Per-provider account token managers; also the pool's account lists.
   const accountTokens = new Map<ProviderId, AccountTokenManager<StoredSession>>()
   // Pool state, assigned when the pool route registers below; read here so an
@@ -2365,166 +1223,126 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
   let poolHealth: PoolHealthRegistry | undefined
   let poolUsage: PoolUsageTracker | undefined
   let poolAdapter: PoolAdapter | undefined
-  let subscriptionsAuth: SubscriptionsAuthController | undefined
   const imagePool = new ImageAccountPool({
-    enabled: config.pool?.enabled !== false && (config.pool?.autoAccounts ?? true),
+    enabled: config.pool?.enabled !== false && (config.pool?.autoAccounts ?? config.pool?.autoFamilies ?? true),
+    cooldown: poolCooldownEnabled(),
     onWarn,
   })
-  let codexTokens: AccountTokenManager<CodexSession> | undefined
-  // DSH's search-provider probe is synchronous, so the Codex gate reads a cached flag
-  // that every login, logout and credential death refreshes.
-  let codexAccountPresent = false
-  const refreshCodexPresence = (): void => {
-    void codexTokens?.list().then(
-      (accounts) => { codexAccountPresent = accounts.length > 0 },
-      () => undefined,
-    )
+  // Disabling clears existing records, so change neither pool until the save succeeds.
+  const applyPoolCooldown = async (enabled: boolean): Promise<void> => {
+    await poolCooldownStore.set(enabled)
+    poolHealth?.setEnabled(enabled)
+    imagePool.setCooldown(enabled)
   }
-  let cacheActive = true
-  const authChanged = (provider: ProviderId, account?: string, reason: 'login' | 'logout' | 'default' | 'ownership' = 'login'): void => {
-    if (!cacheActive) return
-    if (provider === 'codex') refreshCodexPresence()
+  const catalogChanged = (): void => {
     poolAdapter?.invalidate()
-    if (reason !== 'default') {
-      subscriptionsAuth?.forgetResetCredits(provider, account)
-      if (provider === 'codex' || provider === 'grok') imagePool.clear(provider, account)
-      if (provider === 'copilot') copilotAdapter?.clearReplayState()
-      if (provider === 'codex') codexAdapter?.clearReplayState()
-      adapters.get(provider)?.clearAccountCatalog(account)
-      poolHealth?.clear(provider, account)
-      poolUsage?.forget(provider, account)
-      forgetUnifiedRateLimit(provider, account)
-      // The account's own maintenance release is not done here: for Claude it runs inside the
-      // identity change that committed the new credential, awaited before the request gate opens
-      // again. A post notification that released a second time would race that owner.
-    }
-    handles.get(provider)?.replace([provider])
-    // An explicit login initializes only its own catalogue. Default-account changes
-    // and ordinary token renewal reuse account-scoped snapshots without any query.
-    if (reason === 'login' && account !== undefined) {
-      void adapters.get(provider)?.refreshOwnCatalog?.(provider, account).catch(error => {
-        if (cacheActive) onWarn(`catalogue initialization failed for ${provider}: ${errorChain(error)}`)
-      })
-    }
+    for (const [route, handle] of handles) handle.replace([route])
   }
-  const renameAccountState = async (provider: ProviderId, from: string, to: string): Promise<void> => {
-    poolUsage?.renameAccount(provider, from, to)
-    poolHealth?.renameAccount(provider, from, to)
-    renameUnifiedRateLimit(provider, from, to)
-    imagePool.renameAccount(provider, from, to)
-    // The owner keys its state by the account key the store reported; the retired key's
-    // state is dropped rather than left addressing a key the store no longer resolves, and
-    // the account's next real request binds it again under the canonical key.
-    if (provider === 'claude') releaseClaudeAccount(from)
-    subscriptionsAuth?.forgetResetCredits(provider, from)
-    subscriptionsAuth?.forgetResetCredits(provider, to)
-    const move = async (label: string, operation: () => Promise<void>): Promise<void> => {
-      try { await operation() } catch (error: unknown) {
-        onWarn(`${label} could not persist renamed account state (${errorChain(error)})`)
-      }
-    }
-    // Policy projection is installed before either durable migration can fail.
-    await Promise.all([
-      move('account policy', () => preferences.renameAccount(provider, from, to)),
-      move('catalogue cache', async () => { await adapters.get(provider)?.renameAccountCatalog?.(from, to) }),
-    ])
+  const authChanged = (provider: ProviderId, account?: string): void => {
+    if (provider === 'codex' || provider === 'grok') imagePool.clear(provider, account)
+    // Login, logout, and credential death all pass through here; a copilot
+    // auth transition also drops the adapter's captured reasoning replay
+    // state (isolation is already account-scoped — this is memory hygiene).
+    if (provider === 'copilot') copilotAdapter?.clearReplayState()
+    adapters.get(provider)?.clearAccountCatalog(account)
+    poolHealth?.clear(provider, account)
+    poolUsage?.invalidate(provider, account)
     poolAdapter?.invalidate()
-    if (cacheActive) handles.get(provider)?.replace([provider])
-  }
-  let identityReadiness: Promise<void> | undefined
-  const reconcileIdentities = (): Promise<void> => {
-    identityReadiness ??= providers.includes('codex')
-      ? reconcileStoredCodexAliases({ move: renameAccountState, onWarn })
-      : Promise.resolve()
-    return identityReadiness
-  }
-  const onCatalogChanged = (provider: string): void => {
-    if (!cacheActive) return
-    poolAdapter?.invalidate()
-    handles.get(provider)?.replace([provider])
+    // Pool membership follows the accounts: re-announce every route so the
+    // picker re-queries (the changed provider's own catalog may shift too).
+    for (const [route, handle] of handles) handle.replace([route])
   }
   // Per-model default effort overrides: start the load so the adapters'
   // synchronous `defaultEffortOf` callbacks see the persisted state as soon
   // as the model picker resolves; a load failure leaves the overrides empty.
-  // A load failure leaves the overrides empty, which is indistinguishable from
-  // "none configured" unless it is reported here.
-  void loadModelDefaults().then(
-    () => {
-      const failure = modelDefaultsLoadError()
-      if (failure !== undefined) {
-        onWarn(`subscriptions: model default overrides could not be loaded; the picker follows provider defaults (${String(failure)})`)
-      }
-    },
-    () => undefined,
-  )
+  void loadModelDefaults()
   // Token managers double as the tools' credential source, so they are
   // captured beside the registrations for the inject block below.
-  let codexResetCredits: CodexResetCreditOps | undefined
-  let codexAutoReset: CodexAutoReset | undefined
-  const recoverCodexQuota = async (account: string, signal?: AbortSignal): Promise<boolean> => {
-    if (codexAutoReset === undefined || preferences.get('codex').autoResetCredits !== true) return false
-    const key = await codexTokens!.resolveAccount(account)
-    return await withTimeout(deadline => codexAutoReset!.recover(key,
-      signal === undefined ? deadline : AbortSignal.any([signal, deadline])), streamIdleTimeoutMs) ?? false
-  }
+  let codexTokens: AccountTokenManager<CodexSession> | undefined
   let claudeTokens: AccountTokenManager<ClaudeSession> | undefined
-  /** Account-maintenance owner for the Claude route; absent when the route is refused. */
-  let claudeMaintenance: ClaudeMaintenanceController | undefined
-  /** The independent `policy_limits` owner for the Claude route. */
-  let claudePolicyLimits: ClaudePolicyLimitsOwner | undefined
-  /** The organization-pin checker the Claude route's readiness consults. */
-  let claudeOrgPins: ClaudeOrgPinChecker | undefined
-  /**
-   * The one hydration every Claude request awaits before it can be served.
-   *
-   * Shared on purpose: no request may be judged by a projection that is still loading the
-   * records a previous run stored, and every request waits on the same promise.
-   */
-  let claudeMaintenanceReady: Promise<void> | undefined
-  /**
-   * The one `policy_limits` hydration every Claude request awaits before a verdict is judged.
-   *
-   * The owner's own `ensure` waits for it too; this promise is what lets the status read and
-   * the readiness seam decide only on settled state, so no caller is ever answered from a
-   * projection that is still installing the records a previous run stored.
-   */
-  let claudePolicyLimitsReady: Promise<void> | undefined
-  /** The one protocol-block store the adapter and the maintenance owner share. */
-  let claudeProtocolBlocks: ClaudeProtocolBlockStore | undefined
-  /**
-   * The keys one account's `policy_limits` verdicts are consulted for: the pinned registry,
-   * plus every key the account's own state states — including a key this build does not know.
-   *
-   * Registered keys retain their core verdicts. The operation mapping explicitly ignores
-   * unregistered document keys; their diagnostic presence stays owned by the policy state.
-   * @param account - the canonical account key.
-   * @returns the keys to consult.
-   */
-  const limitsKeysFor = (account: string): readonly string[] => {
-    const stated = claudePolicyLimits?.restrictionKeys(account) ?? []
-    return [...new Set<string>([...POLICY_KEYS, ...stated])]
-  }
-  /**
-   * A counter naming the request-scoped binding one session-less request registers, so two
-   * concurrent requests for one account never share a binding they must each release.
-   */
-  let transientRequestScope = 0
   let grokTokens: AccountTokenManager<GrokSession> | undefined
   // Usage lookups resolve the session through the refresh-aware path, so an
   // expired access token renews instead of failing the lookup.
   const usageFetchers: UsageFetchers = {}
+  // Model-bound composer choices persist independently of subagent defaults.
+  // Legacy callers without a model retain the session-only override.
+  const modelSpeeds = new ModelSpeeds()
+  const speedBySession = new Map<string, SpeedTier>()
+  const speedBySessionModel = new Map<string, Map<string, SpeedTier>>()
+  const selectedSpeed = (sessionId: string, model?: string): SpeedTier => {
+    if (model !== undefined) model = parseAccountModelId(model)?.model ?? model
+    const explicit = (model === undefined ? undefined : speedBySessionModel.get(sessionId)?.get(model))
+      ?? speedBySession.get(sessionId)
+    if (explicit !== undefined) return explicit
+    // The request itself carries no subagent flag. The live registry exposes
+    // durable origin metadata for spawn, fork, and resumed subagents alike.
+    const agent = ctx.get('agents')?.get(sessionId as NonNullable<GenerateOptions['sessionId']>)
+    if (model !== undefined && agent?.session.header.origin === 'subagent') {
+      return preferences.subagentSpeed(parseAccountModelId(model)?.model ?? model)
+    }
+    return model === undefined ? 'standard' : modelSpeeds.get(model) ?? 'standard'
+  }
   let codexAdapter: CodexAdapter | undefined
   let claudeAdapter: ClaudeAdapter | undefined
+  let grokAdapter: GrokAdapter | undefined
   // Dropped on every copilot auth transition so replay state (captured
   // reasoning) never survives an account switch in memory.
   let copilotAdapter: CopilotAdapter | undefined
-  let cursorAdapter: CursorAdapter | undefined
   const memberAdapters = new Map<ProviderId, AccountAwareAdapter>()
+  // Usage window tracking: one store per plugin
+  // instance. It owns the window tracker, loads `trackingStartedAt` and the
+  // open entries from disk, and saves behind the request path; events that
+  // arrive before it has loaded are applied once it has. Dispose saves what
+  // is pending.
+  const usageStore = new WindowStore({ onWarn })
+  ctx.effect(() => () => usageStore.dispose(), 'dsh-plugin-subscriptions: usage window store')
+  // The provider total from before tracking: folded once from DSH's
+  // session history, which only `sessionQuery` reads. The service is
+  // optional (headless profiles have none), so the scan waits for it.
+  // It also waits for `sessionPersistence`: without it `sessionQuery`
+  // lists only the live sessions, and a scan then would store a total that
+  // misses every stored session and is never recomputed.
+  // Leaving either service aborts a running scan, which then writes nothing
+  // and is retried at the next startup; dispose waits for a scan already
+  // writing, within the shutdown bound.
+  const preTracking = new PreTracking({
+    onWarn,
+    trackingStartedAt: async () => {
+      await usageStore.ready
+      return usageStore.trackingStartedAt
+    },
+  })
+  ctx.inject(['sessionQuery', 'sessionPersistence'], queryCtx => {
+    queryCtx.effect(
+      () => preTracking.attach(queryCtx.get('sessionQuery') as HostSessionQuery),
+      'dsh-plugin-subscriptions: earlier usage history scan',
+    )
+  })
+  // Usage inspection does not fetch quota or make provider requests.
+  const usageService = new UsageService({ store: usageStore, preTracking })
+  ctx.effect(() => () => { usageService.dispose() }, 'dsh-plugin-subscriptions: usage service')
+  const onRequestEnd = (end: RequestEnd): void => { usageStore.recordRequest(end) }
+  const googleCooldowns = new GoogleAllowanceCooldowns()
+  const googleCredentials = () => resolveGoogleAiUltraCredentials(preferences.get('google-ai-ultra'), config.googleAiUltra)
+  const safePreferences = (provider: ProviderId) => {
+    const { oauthClientSecret: _secret, ...settings } = preferences.get(provider)
+    return settings
+  }
+  const googleOAuth = () => {
+    const settings = preferences.get('google-ai-ultra')
+    const { oauthClientId, oauthClientSecret } = settings
+    const view = { ...(oauthClientId ? { oauthClientId } : {}), oauthClientSecretSet: Boolean(oauthClientSecret) }
+    try {
+      const { source } = resolveGoogleAiUltraCredentials(settings, config.googleAiUltra)
+      return { ...view, oauthConfigured: true, oauthSource: source }
+    } catch (error) {
+      return { ...view, oauthConfigured: false, oauthError: redactGoogleAiUltraOAuthError(error instanceof Error ? error.message : String(error)) }
+    }
+  }
+
   const register = (provider: ProviderId, adapter: AccountAwareAdapter): AdapterRegistrationHandle => {
     const route = new AccountPreferencesAdapter({
-      provider, adapter, settings: preferences, pool: () => poolAdapter, onWarn,
-      beforeRead: reconcileIdentities,
-      resolveAccount: account => accountTokens.get(provider)?.resolveAccount(account) ?? Promise.resolve(account),
+      provider, adapter, settings: preferences, pool: () => poolAdapter, onRequestEnd,
       accounts: async () => (await accountTokens.get(provider)?.list() ?? []).map(({ key, session }) => ({ key, label: accountOf(provider, session) ?? key })),
     })
     memberAdapters.set(provider, route.poolMember())
@@ -2541,47 +1359,21 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
             refresh: refreshCodex,
             isPermanent: isCodexPermanentRefreshError,
           }),
-          onAccountRenamed: (from, to) => renameAccountState('codex', from, to),
-          onWarn,
+          onAccountRemoved: account => { authChanged('codex', account) },
         })
         codexTokens = tokens
-        refreshCodexPresence()
         accountTokens.set('codex', tokens as AccountTokenManager<StoredSession>)
-        const fetchUsage = async (account: string, signal: AbortSignal): Promise<ProviderUsage> =>
-          fetchCodexUsage(await tokens.session(account), proxiedFetch, signal)
         usageFetchers.codex = async (account, signal) => {
-          const startedAt = Date.now()
-          const snapshot = await fetchUsage(account, signal)
-          await codexAutoReset?.observeUsage(await tokens.resolveAccount(account), snapshot, startedAt)
-          return snapshot
-        }
-        const creditOps: CodexResetCreditOps = {
-          list: async (account, signal) => fetchCodexResetCredits(await tokens.session(account), proxiedFetch, signal),
-          consume: async (account, creditId, redeemRequestId, signal) => consumeCodexResetCredit(
-            await tokens.session(account),
-            creditId,
-            redeemRequestId,
-            proxiedFetch,
-            signal,
-          ),
-        }
-        codexAutoReset = new CodexAutoReset({
-          confirmationTimeoutMs: streamIdleTimeoutMs,
-          enabled: () => preferences.get('codex').autoResetCredits === true,
-          accounts: async () => (await tokens.list()).map(account => account.key),
-          usage: fetchUsage,
-          ...creditOps,
-          changed: account => {
-            subscriptionsAuth?.forgetResetCredits('codex', account)
-            poolUsage?.invalidate('codex', account)
-            poolHealth?.clear('codex', account)
-          },
-          onWarn,
-        })
-        codexResetCredits = {
-          list: creditOps.list,
-          consume: async (account, credit, requestId, signal) =>
-            codexAutoReset!.manual(await tokens.resolveAccount(account), credit, requestId, signal),
+          const session = await tokens.session(account)
+          const usage = await fetchCodexUsage(session, proxiedFetch, signal)
+          try {
+            const resetCredits = await fetchCodexResetCredits(session, proxiedFetch, signal)
+            return { ...usage, resetCredits }
+          } catch (error) {
+            // Reset credits are an optional private endpoint; preserve ordinary usage.
+            const message = error instanceof Error ? error.message : String(error)
+            return { ...usage, resetCreditsError: message }
+          }
         }
         let adapter!: CodexAdapter
         adapter = new CodexAdapter({
@@ -2590,21 +1382,24 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
           models: catalog.codex,
           streamIdleTimeoutMs,
           rateLimit,
-          catalogMaxAgeMs: cachePolicy.modelMaxAgeMs,
-          cacheRetryDelayMs: cachePolicy.retryDelayMs,
-          onCatalogChanged,
           tokens,
-          recoverQuota: recoverCodexQuota,
           discovery: !overridden.has('codex'),
           onWarn,
           resolveAttachments,
           // Durable catalog: capability metadata (reasoning efforts) survives
           // restarts, so a resumed session's selected effort keeps resolving.
-          catalogStore: catalogStore('codex', { onWarn }),
+          catalogStore: catalogStore('codex'),
+          onCatalogChanged: catalogChanged,
+          accountCatalogStore: account => accountCatalogStore('codex', account),
           defaultEffortOf: (model: string) => defaultEffortOf('codex', model),
           contextWindowOf: model => preferences.contextWindow('codex', model),
+          defaultContextWindow: () => preferences.get('codex').contextWindow,
+          defaultMaxTokens: () => preferences.get('codex').defaultMaxTokens,
           pool: () => poolAdapter,
-          speedFor: (model: string): boolean => defaultSpeedOf('codex', model) === 'fast',
+          speedFor: (sessionId: string | undefined, model: string): boolean | Promise<boolean> =>
+            sessionId !== undefined
+            && selectedSpeed(sessionId, model) === 'fast'
+            && adapter.supportsFastTier(model),
         })
         codexAdapter = adapter
         adapters.set('codex', adapter)
@@ -2612,424 +1407,48 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
         break
       }
       case 'claude': {
-        if (failureRecoveryVersion !== REQUIRED_FAILURE_RECOVERY_VERSION) {
-          // No probe request, no half-configured route: the route is simply not
-          // registered, the fixed code is logged, and the Settings card states
-          // the reason. Other providers keep working.
-          refused.push('claude')
-          ctx.logger.error(
-            `${name}: ${CLAUDE_HOST_INCOMPATIBLE}: this Host declares failureRecoveryVersion `
-            + `${String(failureRecoveryVersion ?? 'none')}, requiring ${String(REQUIRED_FAILURE_RECOVERY_VERSION)}; `
-            + 'the Claude route is not registered',
-          )
-          break
-        }
         const tokens = new AccountTokenManager<ClaudeSession>({
           provider: 'claude',
           displayName: 'Claude (Subscription)',
           makeOptions: () => ({
             preemptMs: CLAUDE_PREEMPT_MS,
-            // The resolved ownership mode decides the refresh path, never `keychainBound`
-            // alone. The selector itself routes all three modes, so a mode change that lands
-            // inside the manager's own window cannot hand a read-only record to this plugin's
-            // grant: a read-only-import record is served from its source there, or the refresh
-            // stops.
-            refresh: session => refreshForClaudeOwnership(session, {
-              syncClaudeCodeCredentials,
-              readSource: readClaudeCredentialSource,
-              onWarn,
-            }),
+            // Only keychain-imported accounts sync with Claude Code's own
+            // credential store; OAuth accounts refresh standalone so several
+            // accounts never fight over the Keychain entry.
+            refresh: session =>
+              session.keychainBound === true ? refreshClaudeSynced(session, refreshClaude) : refreshClaude(session),
             isPermanent: isClaudePermanentRefreshError,
           }),
-          // The one use path every credential consumer goes through — a Messages request, a
-          // forced refresh after a 401, usage, catalogue discovery and the maintenance reads.
-          // A read-only-import account answers here with the winner re-read from Claude Code's
-          // store, or fails closed; `list()` and `snapshot()` never call it, so no status read
-          // touches that store.
-          prepareSession: account => claudeReadOnlyUse(account, readClaudeCredentialSource),
-          // Cooperating plugin instances share this credential store: a rotation must
-          // take the store's own refresh ownership before spending a grant.
-          refreshOwnership: durableStoreRefreshOwnership(),
+          onAccountRemoved: account => { authChanged('claude', account) },
         })
         claudeTokens = tokens
         accountTokens.set('claude', tokens as AccountTokenManager<StoredSession>)
-        // One protocol-block store serves the adapter (which records and checks blocks)
-        // and the maintenance controller (which refuses a request under a blocked
-        // configuration). A second copy would let a refused profile be probed again.
-        claudeProtocolBlocks = new ClaudeProtocolBlockStore({ onWarn })
-        // The protocol configuration this route serves, and the answer to "was it refused":
-        // recorded in-process the moment a refusal is written, so a request never has to
-        // re-read the store to learn about a refusal its own readiness just discovered.
-        const limitsFence = claudeProtocolFence()
-        const refusedConfigurations = new Set<string>()
-        const refusedConfigurationKey = `${limitsFence.provider}\n${limitsFence.origin}\n${limitsFence.fingerprint}`
-        /**
-         * The plugin's single writer of a protocol refusal, awaited by the owner before the
-         * read result settles.
-         *
-         * It is handed the typed failure the shared classifier produced, and it records only
-         * a vendor `provider-profile` refusal: every other failed read keeps the disposition
-         * its own classifier and retry budget gave it, and no status or body text is
-         * second-guessed into a block here. The fence and every same-configuration cadence are
-         * fenced synchronously — the owner calls this from inside its own failure path, so it
-         * may not await anything that waits for that read to settle — and only then is the
-         * durable record awaited. The read that discovered the refusal is not stopped from
-         * inside this callback: the owner settles it and the readiness seam reports it.
-         * @param event - the account, its identity and the failure the owner classified.
-         */
-        const recordProtocolRefusal = async (event: PolicyLimitsReadFailure): Promise<void> => {
-          const failure = event.failure
-          if (failure.code !== 'unsupported' || failure.reason !== CLIENT_VERSION_UNSUPPORTED_CODE) return
-          refusedConfigurations.add(refusedConfigurationKey)
-          // A refusal is about the configuration, not the account that observed it: every
-          // account reading under the same origin and profile stops its cadence now.
-          const limits = claudePolicyLimits
-          if (limits !== undefined) {
-            for (const account of limits.accounts()) limits.stopCadence(account)
-          }
-          const blocks = claudeProtocolBlocks
-          if (blocks === undefined) return
-          const written = await blocks.block({
-            ...limitsFence,
-            reason: failure.code,
-            serverCode: failure.reason,
-          })
-          if (!written.persisted) {
-            onWarn('dsh-plugin-subscriptions: claude protocol refusal could not be persisted; it holds for this process only')
-          }
-        }
-        /**
-         * The timer source for the `policy_limits` cadence.
-         *
-         * A refused configuration is never polled again: the cadence is the owner's only
-         * background work, so gating the timer here stops every same-configuration read
-         * without a second copy of the refusal state. The authoritative record is consulted
-         * before each fire, and an unreadable authority counts as blocked — the store's own
-         * rule — so a refusal this process already wrote stops the next cycle too.
-         */
-        const claudeLimitsScheduler: ClaudePolicyLimitsScheduler = {
-          after: (delayMs, run) => {
-            if (refusedConfigurations.has(refusedConfigurationKey)) return () => {}
-            const timer = setTimeout(() => {
-              const blocks = claudeProtocolBlocks
-              if (blocks === undefined) { run(); return }
-              void blocks.isBlocked(limitsFence).then(
-                (blocked) => { if (!blocked) run() },
-                (error: unknown) => {
-                  onWarn(`dsh-plugin-subscriptions: claude protocol block check failed (${errorChain(error)}); the refused configuration is not polled`)
-                },
-              )
-            }, delayMs)
-            timer.unref()
-            return () => clearTimeout(timer)
-          },
-        }
-        claudeMaintenance = new ClaudeMaintenanceController({
-          tokens,
-          config: claudeMaintenanceConfig,
-          // Durable profile/policy state in the plugin's own home. Loading it reads one
-          // file: it takes no credential and makes no provider request.
-          persistence: new FileClaudeMaintenancePersistence({ onWarn }),
-          readProfile: claudeProfileReader({ fetchFn: proxiedFetch }),
-          fetchSettings: claudeSettingsFetch({ fetchFn: proxiedFetch }),
-          // The settings endpoint's refusals are classified by the reliability module's own
-          // classifier, so a version or permission refusal discovered here is the same hard
-          // stop the Messages path produces rather than a generic transient status. The
-          // maintenance owner records the shared protocol block for what it accepts.
-          classifyHttpFailure: claudeSettingsFailureClassifier(),
-          // Only the key meanings the fixed protocol schema states are enforced; this
-          // build maps no exact wire tool name onto a DSH tool, so `permissions` keeps
-          // the fail-closed treatment and the status card reports it.
-          policyConsumers: CLAUDE_POLICY_CONSUMERS,
-          protocolBlocks: claudeProtocolBlocks,
-          protocolFingerprint: () => claudeProtocolFingerprint(CLAUDE_PROTOCOL_PROFILE),
-          // No `onChanged` notification is wired: the only push this plugin owns re-announces
-          // the model route (`llm/adapters-updated`), and rebuilding it for a maintenance
-          // state change would disturb the sessions the change must not touch. Enforcement
-          // does not depend on a notification — the execution guard reads the live policy —
-          // and the Settings card states the new dimensions on its next status read.
-          onWarn,
-        })
-        // Started here rather than awaited by `apply`: the route cannot serve a request
-        // until this settles, because the pre-request seam awaits it, and plugin load does
-        // not wait on a file read.
-        claudeMaintenanceReady = claudeMaintenance.hydrate()
-        // The independent policy_limits owner and the pin checker. Both read through the
-        // plugin's own fetch, keep no credential of their own, and start nothing until a
-        // readiness check asks them to.
-        claudePolicyLimits = new ClaudePolicyLimitsOwner({
-          baseUrl: CLAUDE_DEFAULT_POLICY_ORIGIN,
-          userAgent: CLAUDE_POLICY_USER_AGENT,
-          transport: internals.policyLimitsTransport ?? (request => policyLimitsTransport(request, proxiedFetch)),
-          accessToken: async account => (await tokens.session(account)).accessToken,
-          // The same ordered classifier the Messages and settings paths use, so a refusal read
-          // here is the same decision; and the plugin's real forced-refresh path, which the
-          // reader may invoke at most once and only when the classifier did not forbid it.
-          // The classifier stays pure; this handler is the plugin's single writer of the
-          // shared protocol-block record, for a poll read exactly as for a readiness read.
-          classifyFailure: claudePolicyLimitsFailureClassifier(),
-          refreshOnUnauthorized: async account => (await tokens.session(account, true)).accessToken,
-          // Its own durable store, in the plugin's own home: adopted documents survive a
-          // restart without ever living beside the credential store or the settings record.
-          persistence: new FileClaudePolicyLimitsState({ onWarn }),
-          readFailure: recordProtocolRefusal,
-          scheduler: claudeLimitsScheduler,
-          onWarn,
-        })
-        // Started, not awaited: the owner awaits its own hydration inside every read, and the
-        // readiness seam awaits the shared promise before it judges an account.
-        claudePolicyLimitsReady = claudePolicyLimits.hydrate()
-        claudeOrgPins = new ClaudeOrgPinChecker({
-          url: `${CLAUDE_DEFAULT_POLICY_ORIGIN}/api/oauth/validate`,
-          userAgent: CLAUDE_POLICY_USER_AGENT,
-          transport: internals.orgPinTransport ?? (request => policyLimitsTransport(request, proxiedFetch)),
-          onWarn,
-        })
         usageFetchers.claude = async (account, signal) =>
-          // Refresh-and-replay on rejection, as the client issues this request.
-          fetchClaudeUsage(await tokens.session(account), proxiedFetch, signal,
-            async () => (await tokens.session(account, true)).accessToken)
-        let adapter!: ClaudeAdapter
-        adapter = new ClaudeAdapter({
+          fetchClaudeUsage(await tokens.session(account), proxiedFetch, signal, () => claudeVersion.resolve())
+        const adapter = new ClaudeAdapter({
           models: catalog.claude,
-          requestRecord: claudeRecordPort,
-          // The durable continuation owner and the startup hydration result: every request is
-          // prepared under the owner and reads the settled hydration result.
-          ...claudeRouteOptions,
-          ...config.claudeIdentityLine === undefined ? {} : { identityLine: config.claudeIdentityLine },
-          // The Messages transport a deployment leaves to this plugin's own Bun child; an
-          // injected one exists so a test can observe a successful request without a runtime.
-          ...internals.claudeMessagesFetch === undefined ? {} : { fetchFn: internals.claudeMessagesFetch },
           streamIdleTimeoutMs,
           rateLimit,
-          catalogMaxAgeMs: cachePolicy.modelMaxAgeMs,
-          cacheRetryDelayMs: cachePolicy.retryDelayMs,
-          onCatalogChanged,
           tokens,
           discovery: !overridden.has('claude'),
           onWarn,
-          onRawError: (message: string): void => {
-            ctx.logger.error(`dsh-plugin-subscriptions: ${message}`)
-          },
           resolveAttachments,
-          catalogStore: catalogStore('claude', { onWarn }),
-          usageObserverFor: account => poolUsage?.captureUnifiedObserver('claude', account) ?? (() => {}),
+          resolveHostPathMapper,
+          catalogStore: catalogStore('claude'),
+          onCatalogChanged: catalogChanged,
+          accountCatalogStore: account => accountCatalogStore('claude', account),
           defaultEffortOf: (model: string) => defaultEffortOf('claude', model),
+          resolveCliVersion: () => claudeVersion.resolve(),
+          promptCacheTtl: claudePromptCacheTtl,
+          promptCacheTtlOverride: () => preferences.promptCacheTtl(),
+          deferToolPatterns: () => claudeDeferTools,
           pool: () => poolAdapter,
-          speedFor: (model: string): boolean => defaultSpeedOf('claude', model) === 'fast',
-          protocolBlocks: claudeProtocolBlocks,
-          // The trusted policy this route states for one build, read from the account's own
-          // adopted policy_limits state: a confirmed HIPAA taint withholds the pinned
-          // mid-conversation betas, and every other account states nothing.
-          requestPolicy: ({ account }) => claudeRequestPolicyFor(claudePolicyLimits?.status(account)),
-          recovery: claudeRecovery,
-          maintenance: {
-            // The seam the live-session binding and the policy gate hang off: it is
-            // awaited before the first wire request, and a refusal throws so the
-            // request is never sent.
-            beforeAccountRequest: async (attempt) => {
-              const controller = claudeMaintenance
-              if (controller === undefined) return undefined
-              // No request is served before the state a previous run stored is installed:
-              // every request awaits the same hydration promise, so none can be judged by a
-              // projection that is still loading.
-              await claudeMaintenanceReady
-              await claudePolicyLimitsReady
-              // A real request from this session targets this account, so it is the account
-              // whose accepted policy may decide this session's tool calls. Recorded before
-              // the readiness decision: a refusal can then only remove a tool from that
-              // session, never grant one.
-              if (attempt.sessionId !== undefined) attribution.attributeAccount(attempt.sessionId, attempt.account)
-              const decision = await controller.ensureReady({
-                account: attempt.account,
-                ...attempt.sessionId === undefined ? {} : { sessionId: attempt.sessionId },
-                signal: attempt.signal,
-              })
-              if (!decision.ok) throw decision.error
-              // The independent policy_limits read and the organization pin are judged at the
-              // same readiness point, on facts this request already established: an account the
-              // entitlement excludes starts neither of them. The owner's own projection of the
-              // confirmed metadata is read once, for both the limits eligibility and the
-              // organization-pin identity key.
-              const view = controller.view().find(entry => entry.account === decision.account)
-              const limits = claudePolicyLimits
-              if (limits !== undefined) {
-                // The owner's own projection of the confirmed metadata decides eligibility.
-                // The stored session answers only when the profile said nothing at all about
-                // the subscription type: an explicit `null` is the provider's statement, not
-                // an absence, and must not be replaced by the stored copy.
-                const subscriptionType = view?.profile.subscriptionType !== undefined
-                  ? view.profile.subscriptionType
-                  : decision.session.subscriptionType
-                const eligibility = policyLimitsEligibilityFor({
-                  // This plugin's Claude route is the pinned first-party OAuth route, and an
-                  // imported credential was issued by that same first-party client. Ownership
-                  // mode and `keychainBound` state where a credential came from and who may
-                  // rotate it, which is not evidence about the OAuth client that issued it, so
-                  // neither may excuse an account from an applicable organization policy.
-                  firstPartyOAuth: CLAUDE_CREDENTIAL_IS_FIRST_PARTY_OAUTH,
-                  // This route serves exactly one pinned origin under one pinned protocol
-                  // profile, and the plugin publishes no Claude base-URL override: the pinned
-                  // constant is the whole proof this input needs. A configured override would
-                  // have to make this false.
-                  defaultBaseUrl: true,
-                  scopes: decision.session.scopes ?? '',
-                  accessToken: decision.session.accessToken,
-                  subscriptionType,
-                })
-                if (eligibility.kind === 'eligible') {
-                  // A request that names no session is judged exactly like one that does: it
-                  // registers a request-scoped binding, takes the one bounded read, and
-                  // releases that binding before returning, so no timer outlives it and no
-                  // operation is served under a policy this plugin never read.
-                  transientRequestScope += 1
-                  const scopeId = attempt.sessionId ?? `claude-request:${String(transientRequestScope)}`
-                  // The epoch is the durable identity generation this account is served under, read
-                  // from the one owner that keeps it: a maintenance record confirmed for one
-                  // identity is never reused for another, and no parallel counter can disagree. An
-                  // undefined epoch is a refusal — a disposed or cancelled state, or an account with
-                  // no baseline — and never the baseline: binding epoch-less policy state here would
-                  // let a hook that began during disposal reach managed settings.
-                  const epoch = await claudeContinuation.currentEpoch(decision.account)
-                  if (epoch === undefined) {
-                    throw pluginLlmError(
-                      'claude request refused: the continuation state is unavailable (the identity generation could not be read)',
-                      LOCAL_CONTINUATION_STATE_UNAVAILABLE,
-                      { retryDisposition: 'forbid' },
-                    )
-                  }
-                  // The binding is registered against this identity, and only its FIRST read
-                  // issues a request: a later readiness check reuses the confirmed state. The
-                  // UUID and organization are the credential's and the accepted policy's own,
-                  // so a state confirmed for one identity is never reused for another.
-                  const first = limits.bind(decision.account, scopeId, {
-                    account: decision.account,
-                    ...decision.session.accountUuid === undefined ? {} : { accountUuid: decision.session.accountUuid },
-                    ...view?.organization === undefined ? {} : { organization: view.organization },
-                    origin: CLAUDE_DEFAULT_POLICY_ORIGIN,
-                    profileFingerprint: claudeProtocolFingerprint(CLAUDE_PROTOCOL_PROFILE),
-                    ...epoch === 0 ? {} : { epoch: String(epoch) },
-                  })
-                  try {
-                    const read = await limits.ensure(decision.account, {
-                      force: first,
-                      sessionId: scopeId,
-                      ...attempt.signal === undefined ? {} : { signal: attempt.signal },
-                    })
-                    // The refusal is observed from the typed failure the shared classifier
-                    // produced, after the owner's failure handler has recorded it — never from
-                    // a status, a reason string or response text. A configuration the service
-                    // refused must not serve this request, and the `forbid` disposition is what
-                    // stops the pool from trying another account for it.
-                    if (read.failure !== undefined) {
-                      if (read.failure.code === 'unsupported'
-                        && read.failure.reason === CLIENT_VERSION_UNSUPPORTED_CODE) {
-                        throw claudeProtocolBlockedError()
-                      }
-                      // Any other failed read is a refusal too: this request must not be sent
-                      // under a policy the plugin could not read, and a failure the pinned
-                      // retry policy forbade keeps that prohibition for the Host and the pool.
-                      throw policyLimitsReadError(read.failure)
-                    }
-                    // The same owner state decides this plugin's own Messages operation, from
-                    // the same keys and the same mapping the execution guard uses: a key the
-                    // account's document refuses reaches model inference exactly as it reaches
-                    // a Host tool, so no path honours a restriction the other path ignores.
-                    const modelRefusal = policyLimitsOperationDenial({
-                      status: limits.status(decision.account),
-                      operation: 'provider.messages',
-                      keys: limitsKeysFor(decision.account),
-                      verdict: key => limits.verdict(decision.account, key),
-                      mapping: policyKeyMapping,
-                    })
-                    if (modelRefusal.decision === 'deny') throw policyLimitsRefusalError(modelRefusal)
-                    // A cadence belongs to a live binding, and arming it is idempotent. A
-                    // refused configuration is never armed: the scheduler itself refuses to
-                    // arm or fire one, so no account re-probes a profile the service refused.
-                    if (attempt.sessionId !== undefined) limits.arm(decision.account)
-                  } finally {
-                    // A request-scoped binding never becomes a background owner: releasing it
-                    // stops any cadence and awaits the owner's cleanup for it.
-                    if (attempt.sessionId === undefined) await limits.releaseSession(decision.account, scopeId)
-                  }
-                } else {
-                  // The entitlement excludes this account: nothing polls it, and its state is
-                  // dropped rather than left behind for a later read to trust.
-                  await limits.suspend(decision.account)
-                }
-              }
-              const pins = claudeOrgPins
-              if (pins !== undefined) {
-                const projected = controller.adoptedOrganizationPin(decision.account)
-                const outcome = await pins.check({
-                  account: decision.account,
-                  // Only the owner's projection crosses this seam: an account whose accepted
-                  // policy states no pin — an ordinary known Pro/Max account whose entitlement
-                  // excluded the settings read, for example — sends nothing and is never
-                  // refused for a pin it does not have.
-                  projected,
-                  // The judgment belongs to one identity. The credential revision is
-                  // deliberately absent: an ordinary refresh is not a new login and must not
-                  // re-send the validation, while a different account UUID, organization,
-                  // origin or protocol profile is re-checked.
-                  identity: {
-                    ...decision.session.accountUuid === undefined ? {} : { accountUuid: decision.session.accountUuid },
-                    ...view?.organization === undefined ? {} : { organization: view.organization },
-                    origin: CLAUDE_DEFAULT_POLICY_ORIGIN,
-                    profileFingerprint: claudeProtocolFingerprint(CLAUDE_PROTOCOL_PROFILE),
-                  },
-                  accessToken: async () => (await tokens.session(decision.account)).accessToken,
-                  signal: attempt.signal,
-                })
-                if (outcome.kind === 'denied') {
-                  // The refusal carries the hard stop: the Host must not retry the turn and the
-                  // pool route must not move the request onto another account, because no other
-                  // account satisfies the organization this one's accepted policy pinned.
-                  // An unverified pin is a statement about this process's own view, not a
-                  // provider rejection: the accepted record was restored without the settings
-                  // body it was projected from, so the next real request states it again. The
-                  // copy names the one request held back — the profile and settings reads this
-                  // account already made did reach the provider — and nothing about a server
-                  // validation; only a pin the policy itself stated, and this account then
-                  // failed, goes back to the operator as a refusal.
-                  const unverified = outcome.code === 'pin_unverified'
-                  const pinCheckReason = unverified && projected?.kind === 'unknown' ? ` (${projected.reason})` : ''
-                  throw pluginLlmError(
-                    unverified
-                      ? `claude organization policy not reverified locally; Messages request not sent; retry after policy check${pinCheckReason}`
-                      : `claude organization validation refused this account (${outcome.code})`,
-                    POLICY_ORG_PIN_REFUSED,
-                    { retryDisposition: 'forbid' },
-                  )
-                }
-              }
-              return decision.session
-            },
-          },
+          speedFor: (sessionId: string | undefined, model: string): boolean =>
+            sessionId !== undefined && selectedSpeed(sessionId, model) === 'fast',
         })
         claudeAdapter = adapter
         adapters.set('claude', adapter)
-        // Every prepared Messages request is published into its session log before the POST, so
-        // this route exists only while a Host provides `llmRequestRecord`. The scoped injection
-        // keeps that requirement off every other provider: a Host without the service loses this
-        // route, reports the fixed code on the route's status, and keeps codex, grok, copilot,
-        // antigravity and cursor. The injection is also the route's lifetime — a service mounted
-        // later registers the route, and one unmounted disposes it and restores the refusal.
-        ctx.inject(['llmRequestRecord'], claudeCtx => {
-          claudeRecordPort.bind(claudeCtx.llmRequestRecord)
-          const handle = register('claude', adapter)
-          handles.set('claude', handle)
-          allowRoute('claude')
-          return () => {
-            claudeRecordPort.unbind()
-            handles.delete('claude')
-            refuseRoute('claude')
-            handle()
-          }
-        })
-        // A Host that mounts no recording service never runs the injection above; the status
-        // projection says so now rather than after the first refused request.
-        if (ctx.get('llmRequestRecord') === undefined) refuseRoute('claude')
+        handles.set('claude', register('claude', adapter))
         break
       }
       case 'grok': {
@@ -3041,7 +1460,7 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
             refresh: refreshGrok,
             isPermanent: isGrokPermanentRefreshError,
           }),
-          onAccountRenamed: (from, to) => renameAccountState('grok', from, to),
+          onAccountRemoved: account => { authChanged('grok', account) },
         })
         grokTokens = tokens
         accountTokens.set('grok', tokens as AccountTokenManager<StoredSession>)
@@ -3051,19 +1470,22 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
           models: catalog.grok,
           streamIdleTimeoutMs,
           rateLimit,
-          catalogMaxAgeMs: cachePolicy.modelMaxAgeMs,
-          cacheRetryDelayMs: cachePolicy.retryDelayMs,
-          onCatalogChanged,
           tokens,
           discovery: !overridden.has('grok'),
           onWarn,
           resolveAttachments,
           // Durable catalog: capability metadata (reasoning efforts) survives
           // restarts, so a resumed session's selected effort keeps resolving.
-          catalogStore: catalogStore('grok', { onWarn }),
+          catalogStore: catalogStore('grok'),
+          onCatalogChanged: catalogChanged,
+          accountCatalogStore: account => accountCatalogStore('grok', account),
           defaultEffortOf: (model: string) => defaultEffortOf('grok', model),
+          // Catalog-driven context tiers (issue #149): the Settings page
+          // offers the window list and the adapter caps the request here.
+          contextWindowOf: model => preferences.contextWindow('grok', model),
           pool: () => poolAdapter,
         })
+        grokAdapter = adapter
         adapters.set('grok', adapter)
         handles.set('grok', register('grok', adapter))
         break
@@ -3077,23 +1499,23 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
             refresh: refreshCopilot,
             isPermanent: isCopilotPermanentRefreshError,
           }),
-          onAccountRenamed: (from, to) => renameAccountState('copilot', from, to),
+          onAccountRemoved: account => { authChanged('copilot', account) },
         })
         accountTokens.set('copilot', tokens as AccountTokenManager<StoredSession>)
         copilotAdapter = new CopilotAdapter({
           models: catalog.copilot,
           streamIdleTimeoutMs,
           rateLimit,
-          catalogMaxAgeMs: cachePolicy.modelMaxAgeMs,
-          cacheRetryDelayMs: cachePolicy.retryDelayMs,
-          onCatalogChanged,
           tokens,
           discovery: !overridden.has('copilot'),
           onWarn,
           resolveAttachments,
+          resolveHostPathMapper,
           // Durable catalog: capability metadata (per-model vision support,
           // context windows) survives restarts and network failures.
-          catalogStore: catalogStore('copilot', { onWarn }),
+          catalogStore: catalogStore('copilot'),
+          onCatalogChanged: catalogChanged,
+          accountCatalogStore: account => accountCatalogStore('copilot', account),
           defaultEffortOf: (model: string) => defaultEffortOf('copilot', model),
           pool: () => poolAdapter,
         })
@@ -3101,144 +1523,247 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
         handles.set('copilot', register('copilot', copilotAdapter))
         break
       }
-      case 'antigravity': {
-        const tokens = new AccountTokenManager<AntigravitySession>({
-          provider: 'antigravity',
-          displayName: 'Google Antigravity',
+      case 'google-ai-ultra': {
+        const tokens = new AccountTokenManager<GoogleAiUltraSession>({
+          provider,
+          displayName: 'Google AI Ultra (7-day sign-in window)',
           makeOptions: () => ({
-            preemptMs: ANTIGRAVITY_PREEMPT_MS,
-            refresh: session => refreshAntigravity(session, resolveAntigravityOAuthConfig(config.antigravity)),
-            isPermanent: isAntigravityPermanentRefreshError,
+            preemptMs: GOOGLE_AI_ULTRA_PREEMPT_MS,
+            refresh: session => refreshGoogleAiUltra(session, googleCredentials),
+            isPermanent: isGoogleAiUltraPermanentRefreshError,
           }),
-          onAccountRenamed: (from, to) => renameAccountState('antigravity', from, to),
+          onAccountRemoved: account => {
+            googleCooldowns.clear(account)
+            authChanged(provider, account)
+          },
         })
-        accountTokens.set('antigravity', tokens as AccountTokenManager<StoredSession>)
-        usageFetchers.antigravity = async (account, signal) => fetchAntigravityUsage(
-          await tokens.session(account), config.antigravity, proxiedFetch, signal,
-        )
-        const adapter = new AntigravityAdapter({
-          models: catalog.antigravity,
-          streamIdleTimeoutMs,
-          rateLimit,
-          catalogMaxAgeMs: cachePolicy.modelMaxAgeMs,
-          cacheRetryDelayMs: cachePolicy.retryDelayMs,
-          onCatalogChanged,
-          tokens,
-          discovery: !overridden.has('antigravity'),
-          ...config.antigravity === undefined ? {} : { runtime: config.antigravity },
-          onWarn,
-          resolveAttachments,
-          catalogStore: catalogStore('antigravity', { onWarn }),
-          defaultEffortOf: model => defaultEffortOf('antigravity', model),
-          pool: () => poolAdapter,
+        accountTokens.set(provider, tokens as AccountTokenManager<StoredSession>)
+        const adapter = new GoogleAiUltraAdapter({
+          models: catalog[provider], streamIdleTimeoutMs, tokens, resolveAttachments, cooldowns: googleCooldowns,
+          ...(config.googleAiUltra?.baseURL === undefined ? {} : { baseURL: config.googleAiUltra.baseURL }),
+          defaultEffortOf: model => defaultEffortOf(provider, model),
         })
-        adapters.set('antigravity', adapter)
-        handles.set('antigravity', register('antigravity', adapter))
+        usageFetchers[provider] = (account, signal) =>
+          fetchGoogleAiUltraUsage(force => tokens.session(account, force), signal, undefined, config.googleAiUltra?.baseURL)
+        adapters.set(provider, adapter)
+        handles.set(provider, register(provider, adapter))
         break
       }
-      case 'cursor': {
-        const tokens = new AccountTokenManager<CursorSession>({
-          provider: 'cursor',
-          displayName: 'Cursor',
+      case 'kimi': {
+        const tokens = new AccountTokenManager<KimiSession>({
+          provider: 'kimi',
+          displayName: 'Kimi Code',
           makeOptions: () => ({
-            preemptMs: CURSOR_PREEMPT_MS,
-            refresh: refreshCursor,
-            isPermanent: isCursorPermanentRefreshError,
+            preemptMs: KIMI_PREEMPT_MS,
+            refresh: refreshKimi,
+            isPermanent: isKimiPermanentRefreshError,
           }),
-          onAccountRenamed: (from, to) => renameAccountState('cursor', from, to),
+          onAccountRemoved: account => { authChanged('kimi', account) },
         })
-        accountTokens.set('cursor', tokens as AccountTokenManager<StoredSession>)
-        let adapter!: CursorAdapter
-        adapter = new CursorAdapter({
-          models: catalog.cursor,
+        accountTokens.set('kimi', tokens as unknown as AccountTokenManager<StoredSession>)
+        const adapter = new ChatSubscriptionAdapter({
+          definition: {
+            id: 'kimi',
+            name: 'Kimi Code',
+            label: 'Kimi Code',
+            endpoint: `${KIMI_API_BASE}/chat/completions`,
+            replayReasoning: true,
+            headers: () => kimiHeaders(),
+            reasoning: kimiReasoning,
+            discoveredReasoningBody: effort => ({ reasoning_effort: effort }),
+            discover: (session, fetchFn, signal) => fetchKimiModels(
+              session as KimiSession, fetchFn, signal,
+            ),
+          },
+          tokens: tokens as unknown as AccountTokenManager<ChatSubscriptionSession>,
+          models: catalog.kimi,
+          discovery: !overridden.has('kimi'),
+          catalogStore: catalogStore('kimi'),
+          accountCatalogStore: account => accountCatalogStore('kimi', account),
+          onCatalogChanged: catalogChanged,
+          defaultEffortOf: model => defaultEffortOf('kimi', model),
           streamIdleTimeoutMs,
           rateLimit,
-          catalogMaxAgeMs: cachePolicy.modelMaxAgeMs,
-          cacheRetryDelayMs: cachePolicy.retryDelayMs,
-          onCatalogChanged,
-          tokens,
-          discovery: !overridden.has('cursor'),
           onWarn,
           resolveAttachments,
-          catalogStore: catalogStore('cursor', { onWarn }),
-          defaultEffortOf: model => defaultEffortOf('cursor', model),
           pool: () => poolAdapter,
-          speedFor: (model: string): boolean => defaultSpeedOf('cursor', model) === 'fast',
-          contextWindowOf: model => preferences.contextWindow('cursor', model),
         })
-        cursorAdapter = adapter
-        usageFetchers.cursor = async (account, signal) => loadCursorAccountUsage(
-          await tokens.session(account),
-          proxiedFetch,
-          signal,
-          async next => { await saveAccountSession('cursor', account, next) },
-        )
-        adapters.set('cursor', adapter)
-        handles.set('cursor', register('cursor', adapter))
+        usageFetchers.kimi = async (account, signal) =>
+          fetchKimiUsage(await tokens.session(account), proxiedFetch, signal)
+        adapters.set('kimi', adapter)
+        handles.set('kimi', register('kimi', adapter))
+        break
+      }
+      case 'glm': {
+        const tokens = new AccountTokenManager<GlmSession>({
+          provider: 'glm',
+          displayName: 'GLM Coding Plan',
+          makeOptions: () => ({
+            preemptMs: 24 * 60 * 60_000,
+            refresh: refreshGlm,
+            isPermanent: isGlmPermanentRefreshError,
+          }),
+          onAccountRemoved: account => { authChanged('glm', account) },
+        })
+        accountTokens.set('glm', tokens as unknown as AccountTokenManager<StoredSession>)
+        const adapter = new ChatSubscriptionAdapter({
+          definition: {
+            id: 'glm',
+            name: 'GLM Coding Plan',
+            label: 'GLM Coding Plan',
+            // Follow the account's station, not the current config: a saved
+            // bigmodel account must keep talking to bigmodel after the config
+            // is switched to zai.
+            endpoint: session => (session as GlmSession).station === 'zai'
+              ? 'https://api.z.ai/api/coding/paas/v4/chat/completions'
+              : 'https://open.bigmodel.cn/api/coding/paas/v4/chat/completions',
+            replayReasoning: true,
+            reasoning: glmReasoning,
+            discover: async (session, fetchFn, signal) => {
+              const known = new Map(catalog.glm.map(entry => [entry.id, entry]))
+              return (await fetchGlmModels(session as GlmSession, fetchFn, signal)).map(id => {
+                const entry = known.get(id)
+                return {
+                  id,
+                  name: entry?.name ?? id,
+                  // New GLM-5 releases share the same 1M/128k coding window;
+                  // vision stays opt-in unless the catalog entry says so.
+                  contextWindow: entry?.contextWindow ?? 1_000_000,
+                  maxTokens: entry?.maxTokens ?? 128_000,
+                  inputModalities: entry?.inputModalities ?? ['text'],
+                }
+              })
+            },
+          },
+          tokens: tokens as unknown as AccountTokenManager<ChatSubscriptionSession>,
+          models: catalog.glm,
+          discovery: !overridden.has('glm'),
+          catalogStore: catalogStore('glm'),
+          accountCatalogStore: account => accountCatalogStore('glm', account),
+          onCatalogChanged: catalogChanged,
+          defaultEffortOf: model => defaultEffortOf('glm', model),
+          streamIdleTimeoutMs,
+          rateLimit,
+          onWarn,
+          resolveAttachments,
+          pool: () => poolAdapter,
+        })
+        usageFetchers.glm = async (account, signal) =>
+          fetchGlmUsage(await tokens.session(account), proxiedFetch, signal)
+        adapters.set('glm', adapter)
+        handles.set('glm', register('glm', adapter))
+        break
+      }
+      case 'qwen': {
+        const tokens = new AccountTokenManager<QwenSession>({
+          provider: 'qwen',
+          displayName: 'Qwen 千问AI平台',
+          makeOptions: () => ({
+            // A static key never refreshes; the manager only needs a no-op.
+            preemptMs: 60_000,
+            refresh: refreshQwen,
+            isPermanent: isQwenPermanentRefreshError,
+          }),
+          onAccountRemoved: account => { authChanged('qwen', account) },
+        })
+        accountTokens.set('qwen', tokens as unknown as AccountTokenManager<StoredSession>)
+        const adapter = new ChatSubscriptionAdapter({
+          definition: {
+            id: 'qwen',
+            name: 'Qwen 千问AI平台',
+            label: 'Qwen 千问AI平台',
+            endpoint: session => `${(session as QwenSession).baseURL ?? QWEN_STANDARD_BASE}/chat/completions`,
+            headers: () => ({ 'user-agent': QWEN_USER_AGENT }),
+            reasoning: qwenReasoning,
+            canDiscover: session => activeQwenConsole(session as QwenSession) !== undefined,
+            discover: async (session, fetchFn, signal, account) => {
+              // The console catalog reflects the account's real (including
+              // preview) list; without a console login the static fallback wins.
+              const qwen = session as QwenSession
+              const console = activeQwenConsole(qwen)
+              if (console === undefined) return undefined
+              const known = new Map(catalog.qwen.map(entry => [entry.id, entry]))
+              return (await listQwenConsoleModels(console, fetchFn, signal,
+                token => persistQwenCliToken(account, qwen, token))).map(id => {
+                const entry = known.get(id)
+                return {
+                  id,
+                  name: entry?.name ?? id,
+                  // The platform's text models share the 1M/131k window; known
+                  // entries keep their own metadata instead of losing it.
+                  contextWindow: entry?.contextWindow ?? 1_000_000,
+                  maxTokens: entry?.maxTokens ?? 131_072,
+                  inputModalities: entry?.inputModalities ?? ['text'],
+                }
+              })
+            },
+          },
+          tokens: tokens as unknown as AccountTokenManager<ChatSubscriptionSession>,
+          models: catalog.qwen,
+          discovery: !overridden.has('qwen'),
+          catalogStore: catalogStore('qwen'),
+          accountCatalogStore: account => accountCatalogStore('qwen', account),
+          onCatalogChanged: catalogChanged,
+          streamIdleTimeoutMs,
+          rateLimit,
+          onWarn,
+          resolveAttachments,
+          defaultEffortOf: model => defaultEffortOf('qwen', model),
+          pool: () => poolAdapter,
+        })
+        usageFetchers.qwen = async (account, signal) => {
+          const session = await tokens.session(account)
+          const result = await fetchQwenUsage(session, proxiedFetch, signal)
+          const cliAccessToken = result.updated?.console?.cliAccessToken
+          if (cliAccessToken !== undefined) await persistQwenCliToken(account, session, cliAccessToken)
+          return result.usage
+        }
+        adapters.set('qwen', adapter)
+        handles.set('qwen', register('qwen', adapter))
         break
       }
     }
   }
 
-  // Same-subscription account pools: a catalog model with ≥2 accounts of
-  // that provider is served through the pool (same id, same picker group).
-  // Configured tiers are extra picker rows. Built whenever enabled; a
-  // provider with fewer than two accounts simply has nothing to pool.
-  const poolConfig = config.pool
-  const autoAccounts = poolConfig?.autoAccounts ?? true
-  const fetcherFor = (provider: ProviderId, account: string): UsageFetcher | undefined => {
-    const fetchUsage = usageFetchers[provider]
-    if (fetchUsage === undefined) return undefined
-    if (provider === 'codex' && poolConfig?.enabled !== false && codexTokens !== undefined) {
-      const tokens = codexTokens
-      return async lifecycle => {
-        const startedAt = Date.now()
-        const snapshot = await fetchCodexPoolUsage(await tokens.session(account), proxiedFetch, usageReadSignal(lifecycle))
-        await codexAutoReset?.observeUsage(await tokens.resolveAccount(account), snapshot, startedAt)
-        return snapshot
-      }
-    }
-    return lifecycle => fetchUsage(account, usageReadSignal(lifecycle))
+  const trackUsage: SnapshotObserver = (provider, account, snapshot, at) => {
+    try { usageStore.observe(provider, account, snapshot, at) }
+    catch { onWarn(`Could not track the ${provider} quota window`) }
   }
-  const usageStore = createFileUsageStore({ file: dshHomePath('plugins', 'subscriptions', 'usage-cache.json'), onWarn })
-  poolUsage = new PoolUsageTracker(fetcherFor, {
-    freshMs: cachePolicy.usageMaxAgeMs,
-    retryDelayMs: cachePolicy.retryDelayMs,
-    store: usageStore,
-  })
-  const sharedUsage = poolUsage
-  ctx.effect(() => async () => {
-    cacheActive = false
-    await Promise.all([...adapters.values()].map(adapter => adapter.drainOwnCatalogs?.()))
-    await sharedUsage.dispose()
-  }, 'subscriptions: metadata cache lifecycle')
+  observeUsageFetchers(usageFetchers, trackUsage)
+
+  // Every usage poll gets a hard timeout: a cold usage cache AWAITS the first
+  // fetch during member selection, and a hanging usage endpoint must degrade
+  // gracefully rather than stalling a request. Constructed even when account
+  // pooling is disabled so Settings and the status-bar badge still share the
+  // TTL, in-flight dedupe, negative cache, and forced-refresh floor while pool
+  // routing itself stays gated on `pool.enabled !== false` below.
+  const usageFetcherFor = (provider: ProviderId, account: string): (() => Promise<ProviderUsage>) | undefined => {
+    const fetcher = usageFetchers[provider]
+    return fetcher === undefined ? undefined : () =>
+      fetcher(account, AbortSignal.timeout(POOL_USAGE_TIMEOUT_MS))
+  }
+  poolUsage = new PoolUsageTracker(usageFetcherFor)
+
+  // Each catalog model keeps its picker identity. A single eligible account
+  // still uses the pool for quota checks and cooldowns. Tiers add extra rows.
+  const poolConfig = config.pool
+  const autoAccounts = poolConfig?.autoAccounts ?? poolConfig?.autoFamilies ?? true
   if (poolConfig?.enabled !== false && adapters.size >= 1) {
-    poolHealth = new PoolHealthRegistry()
-    // One provider at a time: every pool read names its route, so listing one
-    // provider's accounts must not wait on another provider's discovery.
-    const families = async (only?: ProviderId): Promise<Map<string, PoolDefinition>> => {
+    poolHealth = new PoolHealthRegistry({ enabled: poolCooldownEnabled() })
+    const families = async (): Promise<Map<string, PoolDefinition>> => {
       const pools = new Map<string, PoolDefinition>()
       if (autoAccounts) {
         // Discover each account's catalog separately: a model only pools the
         // accounts that actually list it (Plus is not asked to serve Pro-only
-        // models). Pool membership is advisory, so a known catalog answers
-        // without waiting on its refresh and only an account with nothing known
-        // pays one fetch, inside this same bound. A hang or discovery failure
-        // sits that account out.
+        // models). A hang or discovery failure sits that account out.
         const sources: Parameters<typeof buildAccountPools>[0] = {}
-        const swept = [...adapters].filter(([provider]) => only === undefined || provider === only)
-        await Promise.all(swept.map(async ([provider, adapter]) => {
+        await Promise.all([...adapters].map(async ([provider, adapter]) => {
           try {
             const accounts = (await accountTokens.get(provider)?.list() ?? []).map(entry => entry.key)
             if (accounts.length === 0) return
             const catalogs = (await Promise.all(accounts.map(async account => {
-              // An adapter with an advisory read uses it; an unavailable result is
-              // cancellation, never a reason to start a second attempt.
-              const advisory = adapter.resolveOwnCatalog?.bind(adapter)
               const models = await withTimeout(
-                signal => advisory === undefined
-                  ? adapter.listOwnModels(provider, account, signal)
-                  : advisory(provider, account, signal),
+                signal => adapter.listOwnModels(provider, account, signal, true),
                 POOL_USAGE_TIMEOUT_MS,
               )
               const settings = preferences.get(provider).accounts
@@ -3255,7 +1780,6 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
       for (const [id, members] of Object.entries(poolConfig?.families ?? {})) {
         if (members.length === 0) continue
         const owner = members[0].provider
-        if (only !== undefined && owner !== only) continue
         const kept = members.filter(member => member.provider === owner)
         if (kept.length < members.length) {
           onWarn(`pool "${id}": cross-provider members are ignored; only ${owner} accounts are pooled`)
@@ -3269,47 +1793,14 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
       health: poolHealth,
       usage: poolUsage,
       strategy: poolConfig?.strategy ?? 'quota_aware',
-      scheduling,
-      ...poolConfig?.concurrency === undefined ? {} : { concurrency: poolConfig.concurrency },
+      switchMargin: poolConfig?.switchMargin ?? 2,
       defaultAccount: provider => accountTokens.get(provider)?.defaultAccount() ?? Promise.resolve(undefined),
       resolveAccount: (provider, account) => accountTokens.get(provider)?.resolveAccount(account) ?? Promise.resolve(account),
       families,
       tiers: poolConfig?.tiers ?? {},
-      recoverQuota: (member, signal) => member.provider === 'codex'
-        ? recoverCodexQuota(member.account, signal) : Promise.resolve(false),
-      // Read on each selection so the Settings switch needs no restart: only the
-      // route's own reserve is waived, never the account's 100% full band.
-      floorExempt: (provider, account) => waivesUsageFloor(preferences, provider, account),
       onWarn,
+      onRequestEnd,
     })
-    // The pool binds each session's turns to one account and limits how many
-    // sessions one account serves; both need the session log's own turn
-    // boundaries, and both must forget a session the moment it is disposed.
-    const pool = poolAdapter
-    ctx.on('session/event', (session, event) => {
-      const sessionId = String(session.id)
-      if (event.type === 'turn/start') pool.noteTurnStart(sessionId, event.data.turn)
-      else if (event.type === 'turn/end') pool.noteTurnEnd(sessionId, event.data.turn)
-    }, { global: true })
-    ctx.on('session/disposed', (session) => { pool.forgetSession(String(session.id)) })
-    ctx.on('agent/disposed', ({ agent }) => { pool.forgetSession(String(agent.session.id)) })
-    ctx.effect(() => () => { pool.dispose() }, 'dsh-plugin-subscriptions: account pool gate')
-  }
-
-  // The `usage` endpoint's pool attribution: whether THIS account is parked,
-  // and whether another account that may serve this provider's pool is clear.
-  // Membership comes from the account preferences the pool itself obeys rather
-  // than from a pool sweep, so a Settings read never triggers model discovery;
-  // the peer test is the pool's own rule, floors included, because a peer past
-  // its Claude usage floor cannot serve in this account's place.
-  const poolStateFor = async (provider: ProviderId, account: string): Promise<UsagePoolState | undefined> => {
-    const health = poolHealth
-    if (health === undefined) return undefined
-    const configured = preferences.get(provider).accounts
-    const pooled = (key: string): boolean =>
-      configured !== undefined && Object.hasOwn(configured, key) ? configured[key].poolEnabled !== false : true
-    const peers = (await accountTokens.get(provider)?.list() ?? []).map(entry => entry.key)
-    return await usagePoolState(health, poolAdapter, provider, account, peers, pooled)
   }
 
   // Keep the full catalog for the editor and routing; filter only picker enumeration.
@@ -3320,52 +1811,107 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
     adapter.listModels = async route => (await list(route)).filter(model => preferences.visible(provider, model.id))
   }
 
-  // The composer Speed control and the Settings per-model picker share one
-  // durable tier per provider model, stored beside the per-model effort
-  // defaults. Each route applies it only where its own catalog advertises the
-  // fast tier, so a stored fast on a model that cannot honour it — a
-  // hand-edited file naming a plain model, or a catalog that stopped
-  // advertising the tier — stays on standard routing.
   const speed: SpeedController = {
-    async speed(provider, model) {
-      await reconcileIdentities()
-      // A speed read belongs to one provider; unrelated catalog discovery must not delay it.
-      const fastModels = provider === 'codex'
-        ? await codexAdapter?.fastCapableModels() ?? []
-        : provider === 'cursor'
-          ? await cursorAdapter?.fastCapableModels() ?? []
-          : provider === 'claude'
-            ? await claudeAdapter?.fastCapableModels() ?? []
-            : []
-      if (provider === 'codex') {
-        const accountPreferences = preferences.get(provider).accounts
-        for (const { key } of await codexTokens?.list() ?? []) {
-          if (!accountPreferences || !Object.hasOwn(accountPreferences, key) || accountPreferences[key].independentEntry !== true) continue
-          for (const model of [...fastModels]) {
-            if (parseAccountModelId(model)) continue
-            if (await codexAdapter?.supportsFastTier(model, key)) fastModels.push(accountModelId(key, model))
-          }
+    async speed(sessionId, model) {
+      const fastModels = await codexAdapter?.fastCapableModels() ?? []
+      const accountPreferences = preferences.get('codex').accounts
+      for (const { key } of await codexTokens?.list() ?? []) {
+        if (!accountPreferences || !Object.hasOwn(accountPreferences, key) || accountPreferences[key].independentEntry !== true) continue
+        for (const model of [...fastModels]) {
+          if (parseAccountModelId(model)) continue
+          if (await codexAdapter?.supportsFastTier(model, key)) fastModels.push(accountModelId(key, model))
+        }
+      }
+      if (claudeAdapter !== undefined) {
+        const claudeFast = await claudeAdapter.fastCapableModels()
+        fastModels.push(...claudeFast.filter(id => !fastModels.includes(id)))
+        const claudeAccounts = preferences.get('claude').accounts
+        for (const { key } of await claudeTokens?.list() ?? []) {
+          if (!claudeAccounts || !Object.hasOwn(claudeAccounts, key) || claudeAccounts[key].independentEntry !== true) continue
+          for (const id of await claudeAdapter.fastCapableModels(key)) fastModels.push(accountModelId(key, id))
         }
       }
       return {
-        tier: defaultSpeedOf(provider, model) ?? 'standard',
+        tier: model !== undefined && !fastModels.includes(model) ? 'standard' : selectedSpeed(sessionId, model),
         fastModels,
       }
     },
-    async setSpeed(provider, model, tier) {
-      await setDefaultSpeed(provider, model, tier)
+    async setSpeed(sessionId, tier, model) {
+      if (model === undefined) {
+        speedBySession.set(sessionId, tier)
+        if (tier === 'fast') claudeAdapter?.clearFastCooldown()
+        return
+      }
+      const parsed = parseAccountModelId(model)
+      model = parsed?.model ?? model
+      await modelSpeeds.set(model, tier)
+      const choices = speedBySessionModel.get(sessionId) ?? new Map<string, SpeedTier>()
+      choices.set(model, tier)
+      speedBySessionModel.set(sessionId, choices)
+      if (tier === 'fast') claudeAdapter?.clearFastCooldown(parsed?.account, model)
     },
   }
-  const refreshCatalog = async (provider: ProviderId, force: boolean): Promise<void> => {
-    if (!cacheActive || overridden.has(provider)) return
-    const adapter = adapters.get(provider)
-    if (adapter?.refreshOwnCatalog === undefined) return
-    if (provider === 'codex' && force) codexVersion.invalidate()
-    const accounts = await accountTokens.get(provider)?.list() ?? []
-    await Promise.all(accounts.map(account => adapter.refreshOwnCatalog!(provider, account.key, { force })))
-  }
-  // Manage reads providerSettings; effort writes validate against the same cached capabilities.
+  // Per-model default effort overrides (the Settings page's model pickers).
+  // The catalog re-reads the live model info per model — same source as the
+  // session model picker, so the offered effort levels match the picker
+  // exactly, and the configured default merges in through the adapters.
   const modelDefaults: ModelDefaultsController = {
+    async catalog(force = false): Promise<ModelDefaultsCatalog[]> {
+      if (force) {
+        codexVersion.invalidate()
+        claudeVersion.invalidate()
+        // This is not an auth transition: retain health, usage and Copilot
+        // reasoning replay, but bypass every account's discovery cache.
+        for (const adapter of adapters.values()) adapter.clearAccountCatalog()
+        poolAdapter?.invalidate()
+        for (const [route, handle] of handles) handle.replace([route])
+      }
+      const visible = new Set((await ctx.llm.listProviders()).map(provider => provider.id))
+      const catalog: ModelDefaultsCatalog[] = []
+      for (const provider of PROVIDER_IDS) {
+        if (!visible.has(provider)) continue
+        let models: readonly { id: string; name: string }[] = []
+        try {
+          models = await ctx.llm.listModels(provider)
+        } catch {
+          continue // provider unregistered or catalog unavailable; leave it out
+        }
+        // Configured tier rows resolve through the pool, which intersects its
+        // members' own capabilities and never consults defaultEffortOf for the
+        // tier id — an override on one would save cleanly and do nothing. Leave
+        // them out rather than offer a control that cannot take effect.
+        let tierIds: ReadonlySet<string> = new Set()
+        try {
+          const tiers = await poolAdapter?.modelsForProvider(provider)
+          if (tiers !== undefined) tierIds = new Set(tiers.map(tier => tier.id))
+        } catch {
+          // A pool that cannot enumerate leaves every row listed; the worst
+          // case is the pre-existing behaviour, not a missing card.
+        }
+        const views: ModelDefaultView[] = []
+        for (const model of models) {
+          if (tierIds.has(model.id) || parseAccountModelId(model.id)) continue
+          let info: LlmResolvedModelInfo | undefined
+          try {
+            info = await ctx.llm.resolveModelInfo(provider, model.id)
+          } catch {
+            continue // one broken entry must not hide the rest
+          }
+          if (info === undefined) continue
+          // `defaultEffortOf` rather than a bare index: model ids are catalog
+          // data, and an id like `toString` would otherwise inherit a function.
+          const override = defaultEffortOf(provider, model.id)
+          views.push({
+            id: model.id,
+            name: model.name,
+            efforts: info.reasoning?.efforts.map(effort => ({ id: effort.id, name: effort.name })) ?? [],
+            ...override === undefined ? {} : { configured: override },
+          })
+        }
+        catalog.push({ provider, models: views })
+      }
+      return catalog
+    },
     async set(provider, model, effort) {
       // Garbage in, garbage out: accept only levels the model's own catalog
       // actually advertises (clearing with `undefined` always passes). A value
@@ -3391,221 +1937,134 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
       handles.get(provider)?.replace([provider])
     },
   }
-  /**
-   * The locally recorded account dimensions the status projection reports
-   * beside the credential store: the pool's parking records, the account
-   * maintenance owner's credential/profile/policy state, the independent
-   * `policy_limits` dimension and the protocol-block store. Read only — a
-   * status call never contacts a provider and never starts a cadence.
-   */
-  const accountStateFor: AccountStateReader = async (provider, account) => {
-    const health = cooldownDimensions(poolHealth?.accountCooling(provider, account))
-    if (provider !== 'claude') return health
-    // A status read waits for the same hydration every request waits for. It starts no
-    // upstream work; it only avoids reporting an empty projection as if no restriction had
-    // ever been accepted.
-    await claudeMaintenanceReady
-    await claudePolicyLimitsReady
-    const view = claudeMaintenance?.view().find(entry => entry.account === account)
-    const merged: AccountStateReport = { ...health }
-    // The limits dimension is omitted while its owner reports nothing for this account, so
-    // an account this build never made eligible is not presented as having a policy. The
-    // notice is the owner's own fresh, normalized DTO — never the adopted document and never
-    // a taint list — and its absence is reported by the status' own presence flag instead.
-    const limits = projectPolicyLimits(
-      claudePolicyLimits?.status(account),
-      claudePolicyLimits?.unsupported(account),
-      claudePolicyLimits?.monitoringNotice(account),
-    )
-    if (limits !== undefined) merged.policyLimits = limits
-    if (view !== undefined) {
-      merged.credential = health?.credential ?? {
-        state: view.credential.status,
-        ...view.credential.status === 'reauth_required' ? { code: 'REAUTH_REQUIRED' as const } : {},
-        ...view.credential.nextCheckAt === undefined ? {} : { nextCheckAt: view.credential.nextCheckAt },
-        ...view.credential.expiresAt === undefined ? {} : { until: view.credential.expiresAt },
-      }
-      merged.profile = {
-        state: view.profile.status,
-        ...view.profile.capturedAt === undefined ? {} : { capturedAt: view.profile.capturedAt },
-        complete: view.profile.complete,
-      }
-      const blocker = view.policy.blockers[0]
-      merged.policy = {
-        state: view.policy.status,
-        ...blocker === undefined ? {} : { code: blocker.code, scope: blocker.scope },
-        ...view.policy.fetchedAt === undefined ? {} : { fetchedAt: view.policy.fetchedAt },
-      }
-      const block = await claudeProtocolBlocks?.state({
-        provider: 'claude',
-        origin: view.origin,
-        fingerprint: view.protocolFingerprint,
-      }).then(
-        state => state,
-        // A store that cannot answer is not an all-clear: the block store's own rule is
-        // that an unverifiable record is treated as a block, so the status reports the
-        // protocol dimension as blocked instead of healthy.
-        (error: unknown) => {
-          onWarn(`claude protocol block state could not be read: ${errorChain(error)}`)
-          return 'unreadable' as const
-        },
-      )
-      if (block !== undefined && block !== 'absent') {
-        const listing = await claudeProtocolBlocks?.list().catch(() => undefined)
-        const record = listing?.blocks.find(
-          entry => entry.origin === view.origin && entry.fingerprint === view.protocolFingerprint,
-        )
-        merged.protocol = {
-          state: 'upgrade_required',
-          code: 'CLIENT_VERSION_UNSUPPORTED',
-          profileId: view.protocolFingerprint,
-          ...record === undefined ? {} : { since: Date.parse(record.firstSeenAt) },
-        }
-      }
-    }
-    return merged
-  }
-  subscriptionsAuth = new SubscriptionsAuthController(
-    // The import path records the source's session shape; the read-only use path is the one
-    // that judges what the source itself declared.
-    flows, deviceFlows, authChanged, resolveAttachments, usageFetchers,
-    () => readClaudeCredentialSource()?.session, poolUsage, config.antigravity,
-    codexResetCredits,
-    // A re-authorization keeps the device the account already presented, read from the
-    // session store. Without this, signing in again would mint a new device id and the
-    // machine values derived from it, silently changing the device the service sees.
-    async session => carryClaudeIdentity(
-      session,
-      await claudeTokens?.peek(accountKeyOf('claude', session)),
-    ) as ClaudeSession,
-    poolStateFor,
-    reconcileIdentities,
-    accountStateFor,
-    refused,
-    // The identity gate every Claude credential mutation runs behind.
-    claudeAuthIdentity,
+  const resetRedemption = new ResetRedemption(
+    async (account, signal) => {
+      if (!usageFetchers.codex) throw new BadRequest('Codex unavailable')
+      return usageFetchers.codex(account, signal)
+    },
+    async (account, creditId, requestId, signal) => {
+      if (!codexTokens) throw new BadRequest('Codex unavailable')
+      return consumeCodexResetCredit(await codexTokens.session(account), creditId, requestId, proxiedFetch, signal)
+    },
+    account => poolUsage?.invalidate('codex', account),
+    (account, at, kinds) => { usageStore.redeem('codex', account, at, kinds) },
   )
-  // Live-session ownership of the account maintenance loops.
-  //
-  // The binding is created by the adapter's pre-request seam for the account a real
-  // request actually routed to, and released by the facts that end a session's
-  // ownership: session disposal (close or unload), a user stop recorded as an
-  // aborted turn, agent disposal, logout or account removal, and plugin disposal.
-  // A stream that simply finishes is none of these: the session can send its next
-  // prompt, so its maintenance keeps running.
-  if (claudeMaintenance !== undefined) {
-    const maintenance = claudeMaintenance
-    // Every committed model request names its provider and its session, so this is where a
-    // session's current owner is read. A request served by another provider retires THIS
-    // session's Claude attribution and releases the account binding it held — a no-op when
-    // it held none — before the stream is delegated; no other session is touched.
-    ctx.on('llm/stream', async function* (options, next) {
-      const sessionId = options.sessionId === undefined ? undefined : String(options.sessionId)
-      attribution.noteRequestOwner(options.provider, sessionId)
-      if (options.provider !== 'claude' && sessionId !== undefined) {
-        await releaseClaudeSession(sessionId)
-      }
-      yield* next()
-    })
-    const released = (sessionId: string): void => { void releaseClaudeSession(sessionId) }
-    ctx.on('session/disposed', (session) => { released(String(session.id)) })
-    ctx.on('agent/disposed', ({ agent }) => { released(String(agent.session.id)) })
-    // The user's stop is the recorded cancellation of a live turn, not an idle
-    // turn: `turn/end`'s own reason is the durable fact, so a normal completion
-    // (or an attempt timeout) never releases the session's maintenance.
-    ctx.on('session/event', (session, event) => {
-      // The request being built states its own startup fact when its header is appended, and the
-      // append calls this listener synchronously: the route therefore reads, while it prepares that
-      // very request, whether the session is new or restored. An absent observation stays
-      // conservative on the route's side and never becomes "new".
-      if (event.type === 'request/header') {
-        claudeContinuation.observeRequestHeader(String(session.id), event.data.reason)
-        return
-      }
-      if (event.type !== 'turn/end') return
-      const reason = event.data.reason
-      if (reason.kind !== 'aborted' || reason.reason.kind !== 'user') return
-      released(String(session.id))
-    }, { global: true })
-    ctx.effect(() => () => (async () => {
-      // Admission closes first: the state refuses every new Claude request from this point, so
-      // nothing registering or starting during disposal can begin another one. Then each owner is
-      // awaited to its own real settlement — the continuation state settles the transition it owns
-      // and its file operations, and the release ledger holds only disposal accounting.
-      await claudeContinuation.close()
-      await claudePolicyLimits?.dispose()
-      await claudeReleases.drain()
-      await maintenance.dispose()
-    })(), 'dsh-plugin-subscriptions: claude account maintenance')
-  }
-  registerAuthRpc(ctx, subscriptionsAuth, speed, {
+  registerAuthRpc(ctx, new SubscriptionsAuthController(
+    flows, deviceFlows, authChanged, resolveAttachments, usageFetchers, undefined, poolUsage, googleCredentials,
+    {
+      ...providers.includes('codex') ? {
+        codex: config.codexClientVersion === undefined
+          ? presentedVersion(codexVersion)
+          : async () => ({ version: config.codexClientVersion!, source: 'config' as const }),
+      } : {},
+      ...providers.includes('claude') ? { claude: presentedVersion(claudeVersion) } : {},
+    },
+    resetRedemption,
+    (provider, account) => poolHealth?.clear(provider, account),
+    googleCooldowns,
+    () => config.glm?.station === 'zai' ? 'zai' : 'bigmodel',
+  ), speed, {
     get: () => proxyGetConfig(),
     set: input => proxySetConfig(input),
     test: payload => proxyTestConnection(payload.url, payload.proxy),
   }, modelDefaults, {
-    async get(provider, force, refresh = false) {
-      await reconcileIdentities()
+    displayName: provider => preferences.get(provider).displayName,
+    visibleModels: provider => preferences.get(provider).visibleModels,
+    googleOAuth,
+    async setGoogleOAuth(input) {
+      if (!adapters.has('google-ai-ultra')) throw new BadRequest('Google AI Ultra is not configured')
+      try { await preferences.setGoogleOAuth(input) } catch (error) {
+        throw new BadRequest(redactGoogleAiUltraOAuthError(error instanceof Error ? error.message : String(error),
+          input.clientSecret, preferences.get('google-ai-ultra').oauthClientSecret))
+      }
+    },
+    async get(provider, force) {
       await loadModelDefaults()
       const adapter = adapters.get(provider)
       if (!adapter) throw new BadRequest(`provider ${provider} is not configured`)
-      if (force || refresh) await refreshCatalog(provider, force)
+      if (force) {
+        if (provider === 'codex') codexVersion.invalidate()
+        if (provider === 'claude') claudeVersion.invalidate()
+        adapter.clearAccountCatalog()
+        poolAdapter?.invalidate()
+      }
       const models = await fullCatalogs.get(provider)!(provider)
       // Enumerate each account once, with the same bounds used by pool discovery.
       const accounts = await accountTokens.get(provider)?.list() ?? []
       const accountCatalogs = await Promise.all(accounts.map(async account => ({
         account: account.key,
-        models: await withTimeout(signal => adapter.listOwnModels(provider, account.key, signal), DISCOVERY_TIMEOUT_MS).catch(() => undefined),
+        models: await withTimeout(signal => adapter.listOwnModels(provider, account.key, signal, !force), DISCOVERY_TIMEOUT_MS).catch(() => undefined),
       })))
       const tierIds = new Set((await poolAdapter?.modelsForProvider(provider).catch(() => []) ?? []).map(model => model.id))
+      const fastModels = new Set(provider === 'codex' ? await codexAdapter?.fastCapableModels() ?? [] : [])
       const rows = await Promise.all(models.map(async model => {
         const contexts: { default: number; max: number }[] = []
-        if (provider === 'codex' || provider === 'cursor') {
-          const listed = accountCatalogs.filter(account => account.models?.some(entry => entry.id === model.id))
-          const targets = listed.length > 0 ? listed.map(account => account.account) : [undefined]
-          for (const account of targets) {
-            const limits = provider === 'codex'
-              ? await codexAdapter?.contextLimits(model.id, account).catch(() => undefined)
-              : await cursorAdapter?.contextLimits(model.id, account).catch(() => undefined)
-            if (limits) contexts.push(limits)
+        if (provider === 'codex' && codexAdapter) {
+          for (const account of accountCatalogs) {
+            if (account.models?.some(entry => entry.id === model.id)) {
+              const limits = await withTimeout(
+                () => codexAdapter.contextLimits(model.id, account.account),
+                DISCOVERY_TIMEOUT_MS,
+              ).catch(() => undefined)
+              if (limits) contexts.push(limits)
+            }
           }
         }
+        const grokContexts: { default: number; max: number; options?: number[] }[] = []
+        if (provider === 'grok' && grokAdapter) {
+          for (const account of accountCatalogs) {
+            if (account.models?.some(entry => entry.id === model.id)) {
+              const limits = await withTimeout(
+                () => grokAdapter.contextLimits(model.id, account.account),
+                DISCOVERY_TIMEOUT_MS,
+              ).catch(() => undefined)
+              if (limits) grokContexts.push(limits)
+            }
+          }
+        }
+        const grokLimits = (() => {
+          if (grokContexts.length === 0) return undefined
+          const defaultWindow = Math.min(...grokContexts.map(entry => entry.default))
+          const maxWindow = Math.min(...grokContexts.map(entry => entry.max))
+          const optionSets = grokContexts.map(entry => new Set(entry.options ?? [entry.default]))
+          const commonOptions = [...optionSets[0]]
+            .filter(option => option <= maxWindow && optionSets.every(set => set.has(option)))
+            .sort((left, right) => left - right)
+          return {
+            default: defaultWindow,
+            max: maxWindow,
+            ...(commonOptions.length > 1 ? { options: commonOptions } : {}),
+          }
+        })()
         // A model with unavailable capabilities can still be hidden or restored.
         const info = await withTimeout(() => adapter.resolveModel(provider, model.id), DISCOVERY_TIMEOUT_MS).catch(() => undefined)
-        // Whether this route advertises the model's fast tier: the same
-        // question the request-side gate asks, so the Settings picker offers
-        // the tier exactly where a chosen fast can reach the wire.
-        const fastTier = await adapter.supportsFastTier?.(model.id) ?? false
-        const storedSpeed = defaultSpeedOf(provider, model.id)
         return {
           id: model.id, name: model.name,
           contextWindow: info?.context?.contextWindow,
           efforts: tierIds.has(model.id) ? [] : info?.reasoning?.efforts.map(({ id, name }) => ({ id, name })) ?? [],
           configured: defaultEffortOf(provider, model.id),
-          ...fastTier ? { fastTier: true } : {},
-          ...storedSpeed === undefined ? {} : { configuredSpeed: storedSpeed },
+          ...(provider === 'codex' ? { fastTier: !tierIds.has(model.id) && fastModels.has(model.id) } : {}),
           ...(contexts.length ? {
             defaultContextWindow: Math.min(...contexts.map(entry => entry.default)),
             maxContextWindow: Math.min(...contexts.map(entry => entry.max)),
           } : {}),
+          ...(grokLimits === undefined ? {} : {
+            defaultContextWindow: grokLimits.default,
+            maxContextWindow: grokLimits.max,
+            ...grokLimits.options === undefined ? {} : { contextWindowOptions: grokLimits.options },
+          }),
         }
       }))
+      // Announce forced refresh only after the replacement catalog is ready.
+      if (force) handles.get(provider)?.replace([provider])
       return {
-        provider, settings: preferences.get(provider), models: rows, tools: PROVIDER_TOOLS[provider],
+        provider, settings: safePreferences(provider), models: rows, tools: PROVIDER_TOOLS[provider],
+        ...(provider === 'google-ai-ultra' ? googleOAuth() : {}),
+        // The config value the "follow config" choice resolves to, for the Settings page to label it.
+        ...(provider === 'claude' ? { promptCacheTtlDefault: claudePromptCacheTtl } : {}),
         accounts: accounts.map(({ key, session }) => {
           const catalog = accountCatalogs.find(entry => entry.account === key)?.models
-          return {
-            key,
-            label: accountOf(provider, session) ?? key,
-            models: (catalog ?? []).map(model => {
-              const disabledReason = modelDisabledReason(model)
-              return {
-                id: model.id,
-                name: model.name,
-                ...disabledReason === undefined ? {} : { disabledReason },
-              }
-            }),
-            ...(catalog === undefined ? { unavailable: true } : {}),
-          }
+          return { key, label: accountOf(provider, session) ?? key, models: (catalog ?? []).map(({ id, name }) => ({ id, name })), ...(catalog === undefined ? { unavailable: true } : {}) }
         }),
       }
     },
@@ -3619,24 +2078,42 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
       poolAdapter?.invalidate()
       for (const [route, handle] of handles) handle.replace([route])
     },
-  }, claudeRecovery)
+  }, createUsageHistoryController(
+    usageService,
+    // The auth store's list (default first), as the card shows it; reading it refreshes no token.
+    async provider => (await listAccounts(provider)).map(({ key, session }) => {
+      const label = accountOf(provider, session)
+      return label === undefined ? { key } : { key, label }
+    }),
+  ), {
+    get: () => poolCooldownEnabled(),
+    set: enabled => applyPoolCooldown(enabled),
+  } satisfies PoolCooldownController)
 
-  // Proactively keep legacy-writeback Claude accounts synced with Claude Code's own store
-  // (Keychain/file) every 5 minutes, so a session left idle between requests does not go stale
-  // from a token rotation that happened outside this plugin (the `claude` CLI refreshing on its
-  // own, or another consumer). This is compatibility behavior, not coordination: the same grant
-  // may still be spent twice, and the status says so. A read-only-import account is excluded —
-  // its use path re-reads the source instead — and an independent-oauth account has no external
-  // source, so neither is touched here.
-  if (claudeTokens !== undefined && syncClaudeCodeCredentials) {
+  // OpenCode-style cadence: a startup check (five-minute cache freshness),
+  // then one hour between completed runs. Picker reads never schedule refreshes.
+  ctx.effect(() => startCatalogRefresh(async signal => {
+    await Promise.all([...adapters].map(async ([provider, adapter]) => {
+      if (signal.aborted || overridden.has(provider) || provider === 'google-ai-ultra') return
+      // Account unions bound each discovery and omit logged-out accounts.
+      await adapter.listOwnModels(provider, undefined, signal)
+    }))
+  }, () => onWarn('background model catalog refresh failed; next automatic attempt is in one hour')),
+  'dsh-plugin-subscriptions: hourly model catalog refresh')
+
+  // Proactively keep keychain-bound Claude accounts synced with Claude Code's
+  // own store (Keychain/file) every 5 minutes, so a session left idle between
+  // requests does not go stale from a token rotation that happened outside
+  // this plugin (the `claude` CLI refreshing on its own, or another
+  // consumer). OAuth-only accounts refresh on demand and are not touched.
+  if (claudeTokens !== undefined) {
     const tokens = claudeTokens
     const syncTimer = setInterval(() => {
       void tokens.list().then((accounts) => {
         for (const { key, session } of accounts) {
-          if (!claudeCredentialWritesBack(resolveClaudeCredentialMode(session))) continue
+          if (session.keychainBound !== true) continue
           tokens.session(key).catch(() => {
-            // Best-effort: the manager reports a refused grant through the account's status and
-            // keeps the credential stored, so a later explicit logout is the only removal.
+            // Best-effort: TokenManager already surfaces failures via onRemoved.
           })
         }
       }, () => undefined)
@@ -3659,11 +2136,8 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
       webCtx.web.registerSearchProvider(new CodexWebSearchProvider({
         tokens,
         enabled: () => preferences.toolEnabled('codex', 'web_search'),
-        hasAccount: () => codexAccountPresent,
         fetchFn: proxiedFetch,
       }))
-      // Seed the flag: registration happens after the accounts are known.
-      refreshCodexPresence()
     })
   }
 
@@ -3678,12 +2152,12 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
         createXSearchTool({ tokens: grokTokens }),
         createVideoGenerateTool({ tokens: grokTokens }),
       ]) {
-        const registered = registerWithAlias(toolsCtx.tools, definition)
-        if (registered !== undefined) registeredNames.set(definition.name, registered)
+        const result = registerWithAlias(toolsCtx.tools, definition)
+        if (result !== undefined) registeredNames.set(definition.name, result.name)
       }
     }
     if (codexTokens !== undefined || grokTokens !== undefined) {
-      const registered = registerWithAlias(toolsCtx.tools, createImageGenerateTool({
+      const result = registerWithAlias(toolsCtx.tools, createImageGenerateTool({
         imagePool,
         ...codexTokens === undefined ? {} : { codexTokens },
         ...grokTokens === undefined ? {} : { grokTokens },
@@ -3691,48 +2165,7 @@ export function apply(ctx: Context, config: Config, internals: SubscriptionInter
         resolveLlm: () => ctx.get('llm'),
         providerEnabled: (provider, createdAt) => preferences.toolEnabled(provider, 'image_generate', createdAt),
       }))
-      if (registered !== undefined) registeredNames.set('image_generate', registered)
-    }
-    // Managed-policy enforcement lives at the execution stage, not in a one-time
-    // visibility scan: a policy adopted long after this agent was created must still stop
-    // the call, and one that stops denying must stop blocking. The guard reads the live
-    // policy for the accounts THIS session routed to, so it never narrows another
-    // session's surface — which is also why it is registered once for every agent rather
-    // than per agent.
-    if (claudeMaintenance !== undefined) {
-      const controller = claudeMaintenance
-      const decide = internals.toolPolicyDecision ?? ((account: string, tool: string): ToolPolicyDecision => {
-        // The Host's own registered definition is the only evidence of what this call does: a
-        // tool whose name merely resembles a capability is not that capability.
-        const operation = claudeToolOperation(toolsCtx.tools.get(tool))
-        // The accepted managed-settings policy first: its taints, its non-empty `defaults`
-        // and its unmapped keys are the general blockers, and this build cannot prove which
-        // capabilities an arbitrary tool exercises, so they are judged over every scope.
-        const policy = controller.assertAllowed({
-          account,
-          capabilities: claudeScopesFor('unknown'),
-          tool,
-        })
-        if (policy.decision === 'deny') return { decision: 'deny', code: policy.code }
-        // Then the independent `policy_limits` verdicts, only for the operations their own
-        // mapping declares. An account this build never made eligible holds no limits state
-        // and contributes nothing here, so a known Pro/Max account is never constrained by a
-        // document that was never read for it.
-        const limits = claudePolicyLimits
-        if (limits === undefined) return { decision: 'allow' }
-        return policyLimitsOperationDenial({
-          status: limits.status(account),
-          operation,
-          keys: limitsKeysFor(account),
-          verdict: key => limits.verdict(account, key),
-          mapping: policyKeyMapping,
-        })
-      })
-      toolsCtx.tools.guard(execution => claudeToolPolicyDenial({
-        execution,
-        accountsFor: sessionId => attribution.accountsFor(sessionId),
-        decide,
-      }))
+      if (result !== undefined) registeredNames.set('image_generate', result.name)
     }
     // Restrictions are scoped to each agent. Keep global definitions registered
     // so already-open sessions retain both their schemas and execution path.

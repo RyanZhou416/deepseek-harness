@@ -1,13 +1,8 @@
 /**
- * The durable model-catalogue store: per-ACCOUNT round-trips over one file,
- * tolerance for missing/corrupt files, strict snapshot validation (a malformed
- * persisted entry must read as absent, never flow into `resolveModel`), and the
- * two properties the multi-account design depends on — one account's write can
- * never clobber another's, and a cache written before accounts were keyed is
- * discarded instead of being attributed to some account.
- *
- * Every fixture below uses synthetic ids; no credential, token or account
- * secret belongs in this file.
+ * The durable model-catalog store: per-provider round-trips over one file,
+ * tolerance for missing/corrupt files, and strict snapshot validation (a
+ * malformed persisted entry must read as absent, never flow into
+ * resolveModel).
  */
 
 import { test } from 'node:test'
@@ -16,31 +11,17 @@ import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
-import { catalogStore, sanitizeSnapshot } from '../src/providers/catalog-store.js'
+import { accountCatalogStore, catalogStore, sanitizeSnapshot } from '../src/providers/catalog-store.js'
 
 async function tempStorePath(): Promise<string> {
   return join(await mkdtemp(join(tmpdir(), 'dsh-models-')), 'models.json')
 }
 
-/** One provider's store factory plus the warnings it emitted. */
-interface StoreFixture {
-  path: string
-  account(key: string): ReturnType<ReturnType<typeof catalogStore>>
-  warnings: string[]
-}
-
-async function storeFixture(provider: 'grok' | 'codex'): Promise<StoreFixture> {
+test('catalog store round-trips per-provider snapshots in one file', async () => {
   const path = await tempStorePath()
-  const warnings: string[] = []
-  const factory = catalogStore(provider, { path, onWarn: message => warnings.push(message) })
-  return { path, account: key => factory(key), warnings }
-}
-
-test('the store round-trips one entry per account of one provider', async () => {
-  const fixture = await storeFixture('grok')
-  const alpha = fixture.account('alpha')
-  const beta = fixture.account('beta')
-  await alpha.save({
+  const grok = catalogStore('grok', path)
+  const codex = catalogStore('codex', path)
+  await grok.save({
     at: 123,
     models: [{
       id: 'grok-4.6',
@@ -52,54 +33,25 @@ test('the store round-trips one entry per account of one provider', async () => 
       },
     }],
   })
-  await beta.save({ at: 456, models: [{ id: 'grok-4-fast', name: 'Grok 4 Fast' }] })
+  await codex.save({ at: 456, models: [{ id: 'gpt-5.2-codex', name: 'GPT-5.2 Codex', maxContextWindow: 872000 }] })
 
-  const loaded = await alpha.load()
-  assert.equal(loaded?.snapshot?.at, 123)
-  assert.equal(loaded?.snapshot?.models[0].reasoning?.defaultEffort, 'high')
-  assert.equal(loaded?.snapshot?.models[0].reasoning?.efforts[0].description, 'extensive')
-  assert.equal((await beta.load())?.snapshot?.models[0].id, 'grok-4-fast')
+  const loaded = await grok.load()
+  assert.equal(loaded?.at, 123)
+  assert.equal(loaded?.models[0].reasoning?.defaultEffort, 'high')
+  assert.equal(loaded?.models[0].reasoning?.efforts[0].description, 'extensive')
+  assert.equal((await codex.load())?.models[0].name, 'GPT-5.2 Codex')
+  assert.equal((await codex.load())?.models[0].maxContextWindow, 872000)
 
-  // Clearing one account keeps its sibling.
-  await alpha.clear()
-  assert.equal(await alpha.load(), undefined)
-  assert.equal((await beta.load())?.snapshot?.at, 456)
+  // Clearing one provider keeps the other.
+  await grok.clear()
+  assert.equal(await grok.load(), undefined)
+  assert.equal((await codex.load())?.at, 456)
   // The file itself stays valid JSON (parse throws otherwise).
-  assert.equal((JSON.parse(await readFile(fixture.path, 'utf8')) as { version?: number }).version, 2)
+  JSON.parse(await readFile(path, 'utf8'))
 })
 
-test('a second provider never loses the first one\'s accounts', async () => {
+test('catalog store round-trips output token limits', async () => {
   const path = await tempStorePath()
-  const grok = catalogStore('grok', { path })('alpha')
-  const codex = catalogStore('codex', { path })('alpha')
-  await grok.save({ at: 1, models: [{ id: 'grok-4', name: 'Grok 4' }] })
-  await codex.save({ at: 2, models: [{ id: 'gpt-5-codex', name: 'GPT-5 Codex' }] })
-  assert.equal((await grok.load())?.snapshot?.models[0].id, 'grok-4')
-  assert.equal((await codex.load())?.snapshot?.models[0].id, 'gpt-5-codex')
-})
-
-test('concurrent writes across rounds never lose a sibling account', async () => {
-  const path = await tempStorePath()
-  const factory = catalogStore('grok', { path })
-  const accounts = ['alpha', 'beta', 'gamma', 'delta', 'epsilon']
-  for (let round = 0; round < 10; round++) {
-    // One settled entry each round that the batch below must preserve.
-    await factory('seed').save({ at: round, models: [{ id: 'grok-seed', name: 'Seed' }] })
-    // Started together, without awaiting in between: an unserialized
-    // read-modify-write would let the last writer drop its siblings, and a
-    // rename Windows refuses while another handle holds the file would fail
-    // the write outright (upstream issue #129).
-    await Promise.all(accounts.map(async account =>
-      await factory(account).save({ at: round, models: [{ id: `grok-${account}`, name: account }] })))
-    for (const account of ['seed', ...accounts]) {
-      const loaded = await factory(account).load()
-      assert.equal(loaded?.snapshot?.at, round, `round ${round}: ${account} lost its entry`)
-    }
-  }
-})
-
-test('the store round-trips output token limits', async () => {
-  const fixture = await storeFixture('grok')
   const snapshot = {
     at: 123,
     models: [
@@ -108,32 +60,18 @@ test('the store round-trips output token limits', async () => {
       { id: 'max', name: 'Maximum', maxOutputTokens: Number.MAX_SAFE_INTEGER },
     ],
   }
-  await fixture.account('alpha').save(snapshot)
-  assert.deepEqual((await fixture.account('alpha').load())?.snapshot, snapshot)
-})
-
-test('an authoritative empty catalogue round-trips as an empty list, not as absent', async () => {
-  const fixture = await storeFixture('grok')
-  const empty = { at: 9, models: [] }
-  await fixture.account('alpha').save(empty)
-  const loaded = await fixture.account('alpha').load()
-  assert.notEqual(loaded, undefined, 'an empty catalogue must stay distinguishable from no catalogue')
-  assert.deepEqual(loaded?.snapshot, empty)
-  // A sibling's entry is unaffected by the empty one.
-  await fixture.account('beta').save({ at: 10, models: [{ id: 'grok-4', name: 'Grok 4' }] })
-  assert.deepEqual((await fixture.account('alpha').load())?.snapshot, empty)
+  await catalogStore('grok', path).save(snapshot)
+  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')).grok, snapshot)
+  assert.deepEqual(await catalogStore('grok', path).load(), snapshot)
 })
 
 test('catalog store accepts old caches without output token limits', async () => {
-  const fixture = await storeFixture('grok')
+  const path = await tempStorePath()
   const snapshot = { at: 123, models: [{ id: 'g', name: 'G', contextWindow: 500_000 }] }
-  await writeFile(fixture.path, JSON.stringify({
-    version: 2,
-    providers: { grok: { accounts: { alpha: snapshot } } },
-  }))
-  const loaded = await fixture.account('alpha').load()
-  assert.deepEqual(loaded?.snapshot, snapshot)
-  assert.equal(Object.hasOwn(loaded!.snapshot!.models[0], 'maxOutputTokens'), false)
+  await writeFile(path, JSON.stringify({ grok: snapshot }))
+  const loaded = await catalogStore('grok', path).load()
+  assert.deepEqual(loaded, snapshot)
+  assert.equal(Object.hasOwn(loaded!.models[0], 'maxOutputTokens'), false)
 })
 
 test('sanitizeSnapshot rejects invalid output token limits', () => {
@@ -151,112 +89,25 @@ test('sanitizeSnapshot rejects invalid output token limits', () => {
   }
 })
 
-test('catalog store tolerates a missing file and reports a corrupt one', async () => {
-  const fixture = await storeFixture('grok')
-  const store = fixture.account('alpha')
+test('catalog store tolerates missing and corrupt files', async () => {
+  const path = await tempStorePath()
+  const store = catalogStore('grok', path)
   // Missing file reads as absent; clear on a missing file is a no-op.
   assert.equal(await store.load(), undefined)
   await store.clear()
-  assert.deepEqual(fixture.warnings, [], 'a missing cache file is not a problem worth reporting')
-  // Corrupt JSON reads as absent, and says so instead of passing for "no data".
-  await writeFile(fixture.path, 'not json')
+  // Corrupt JSON reads as absent instead of throwing.
+  await writeFile(path, 'not json')
   assert.equal(await store.load(), undefined)
-  assert.equal(fixture.warnings.length, 1)
-  assert.match(fixture.warnings[0], /not valid JSON/)
   // A corrupt file is still writable: save rebuilds it from scratch.
   await store.save({ at: 2, models: [{ id: 'g', name: 'G' }] })
-  assert.equal((await store.load())?.snapshot?.at, 2)
+  assert.equal((await store.load())?.at, 2)
 })
 
-test('a cache written before accounts were keyed is discarded, never attributed', async () => {
-  const fixture = await storeFixture('grok')
-  // The shipped pre-account layout: one snapshot per provider, with no account.
-  await writeFile(fixture.path, JSON.stringify({
-    grok: { at: 1, models: [{ id: 'grok-4', name: 'Grok 4' }] },
-  }))
-  assert.equal(await fixture.account('alpha').load(), undefined)
-  assert.equal(await fixture.account('beta').load(), undefined)
-  assert.equal(fixture.warnings.length, 1)
-  assert.match(fixture.warnings[0], /pre-account layout/)
-  // The next save replaces the file with the current layout.
-  await fixture.account('alpha').save({ at: 2, models: [{ id: 'grok-4', name: 'Grok 4' }] })
-  const file = JSON.parse(await readFile(fixture.path, 'utf8')) as { version: number }
-  assert.equal(file.version, 2)
-})
-
-test('one unusable account entry is dropped without discarding its siblings', async () => {
-  const fixture = await storeFixture('grok')
-  await writeFile(fixture.path, JSON.stringify({
-    version: 2,
-    providers: {
-      grok: {
-        accounts: {
-          good: { at: 1, models: [{ id: 'grok-4', name: 'Grok 4' }] },
-          broken: { at: 'soon', models: [{ id: 'grok-4', name: 'Grok 4' }] },
-        },
-      },
-    },
-  }))
-  assert.equal((await fixture.account('good').load())?.snapshot?.at, 1)
-  assert.equal(await fixture.account('broken').load(), undefined)
-  assert.equal(fixture.warnings.length, 1)
-  assert.match(fixture.warnings[0], /grok\/broken/)
-})
-
-test('a failure cooldown round-trips beside a snapshot and alone when the cache is cold', async () => {
-  const fixture = await storeFixture('grok')
-  const alpha = fixture.account('alpha')
-  const snapshot = { at: 7, models: [{ id: 'grok-4', name: 'Grok 4' }] }
-  await alpha.save(snapshot)
-  await alpha.saveFailure?.({ notBefore: 1_000 })
-
-  const kept = await alpha.load()
-  assert.deepEqual(kept?.snapshot, snapshot, 'the last good catalogue stays')
-  assert.deepEqual(kept?.failure, { notBefore: 1_000 })
-
-  // A success supersedes the hint: this request was answered.
-  await alpha.save({ at: 8, models: snapshot.models })
-  assert.equal((await alpha.load())?.failure, undefined)
-
-  // A cold failure is written on its own: nothing invents an `at` or models.
-  await alpha.saveFailure?.({ notBefore: 2_000 })
-  await alpha.clear()
-  await alpha.saveFailure?.({ notBefore: 2_000 })
-  const cold = await alpha.load()
-  assert.equal(cold?.snapshot, undefined)
-  assert.deepEqual(cold?.failure, { notBefore: 2_000 })
-  const file = JSON.parse(await readFile(fixture.path, 'utf8')) as {
-    providers: { grok: { accounts: Record<string, Record<string, unknown>> } }
-  }
-  assert.deepEqual(Object.keys(file.providers.grok.accounts.alpha!), ['failure'])
-})
-
-test('a malformed failure hint is ignored without discarding the snapshot beside it', async () => {
-  const fixture = await storeFixture('grok')
-  await writeFile(fixture.path, JSON.stringify({
-    version: 2,
-    providers: {
-      grok: {
-        accounts: {
-          alpha: { at: 3, models: [{ id: 'grok-4', name: 'Grok 4' }], failure: { notBefore: 'soon' } },
-          beta: { failure: { notBefore: -5 } },
-        },
-      },
-    },
-  }))
-  const alpha = await fixture.account('alpha').load()
-  assert.equal(alpha?.snapshot?.at, 3)
-  assert.equal(alpha?.failure, undefined)
-  // A record holding only an unusable hint is no record at all.
-  assert.equal(await fixture.account('beta').load(), undefined)
-})
-
-test('sanitizeSnapshot drops malformed snapshots wholesale but accepts an empty catalogue', () => {
+test('sanitizeSnapshot drops malformed snapshots wholesale', () => {
   const model = { id: 'g', name: 'G' }
   const efforts = [{ id: 'high', name: 'High' }]
-  // A valid snapshot passes through, including one that lists nothing.
+  // A valid snapshot passes through.
   assert.notEqual(sanitizeSnapshot({ at: 1, models: [model] }), undefined)
-  assert.deepEqual(sanitizeSnapshot({ at: 1, models: [] }), { at: 1, models: [] })
   assert.notEqual(
     sanitizeSnapshot({ at: 1, models: [{ ...model, reasoning: { efforts, defaultEffort: 'high' } }] }),
     undefined,
@@ -290,7 +141,7 @@ test('sanitizeSnapshot drops malformed snapshots wholesale but accepts an empty 
     null,
     'text',
     { at: 'soon', models: [model] },
-    { at: 1, models: 'none' },
+    { at: 1, models: [] },
     { at: 1, models: [{ id: '', name: 'G' }] },
     { at: 1, models: [{ id: 'g', name: '' }] },
     { at: 1, models: [model, model] }, // duplicate ids
@@ -303,5 +154,79 @@ test('sanitizeSnapshot drops malformed snapshots wholesale but accepts an empty 
     { at: 1, models: [{ ...model, reasoning: { efforts: [...efforts, ...efforts] } }] }, // duplicate efforts
   ]) {
     assert.equal(sanitizeSnapshot(malformed), undefined, JSON.stringify(malformed))
+  }
+})
+
+test('account catalog store keeps per-account snapshots apart from the provider entry', async () => {
+  const path = await tempStorePath()
+  const provider = catalogStore('codex', path)
+  const key = '["379d","user","user-m09"]'
+  const account = accountCatalogStore('codex', key, path)
+  const other = accountCatalogStore('codex', 'other', path)
+  await provider.save({ at: 1, models: [{ id: 'gpt-5.1', name: 'GPT-5.1' }] })
+  await account.save({ at: 2, models: [{ id: 'gpt-6-astra', name: 'GPT-6 Astra', priority: 1 }] })
+  await other.save({ at: 3, models: [{ id: 'gpt-5.5', name: 'GPT-5.5' }] })
+
+  assert.deepEqual((await provider.load())?.models.map(model => model.id), ['gpt-5.1'])
+  assert.deepEqual((await account.load())?.models.map(model => model.id), ['gpt-6-astra'])
+  assert.deepEqual((await other.load())?.models.map(model => model.id), ['gpt-5.5'])
+  assert.equal(await accountCatalogStore('grok', key, path).load(), undefined)
+
+  await account.clear()
+  assert.equal(await account.load(), undefined)
+  assert.deepEqual((await other.load())?.models.map(model => model.id), ['gpt-5.5'], 'clearing one account keeps its siblings')
+  assert.deepEqual((await provider.load())?.models.map(model => model.id), ['gpt-5.1'])
+  await provider.clear()
+  assert.deepEqual((await other.load())?.models.map(model => model.id), ['gpt-5.5'], 'clearing the provider entry keeps account snapshots')
+})
+
+test('concurrent provider and account saves on one file never lose a sibling snapshot (issue #129)', async () => {
+  // A cold boot discovers every account's catalog in parallel; with whole-file
+  // read-modify-write the saves used to race (last writer wins, dropping the
+  // `accounts` section). Writes are serialized per path, so every entry lands.
+  const snapshot = { at: 1, models: [{ id: 'gpt-x', name: 'GPT X' }] }
+  const accounts = ['acc1', 'acc2', 'acc3', 'acc4', 'acc5']
+  for (let round = 0; round < 10; round++) {
+    const path = await tempStorePath()
+    await writeFile(path, JSON.stringify({ codex: snapshot, accounts: { codex: { seed: snapshot } } }))
+    await Promise.all([
+      catalogStore('codex', path).save(snapshot),
+      ...accounts.map(account => accountCatalogStore('codex', account, path).save(snapshot)),
+    ])
+    const file = JSON.parse(await readFile(path, 'utf8')) as { codex: unknown; accounts: { codex: Record<string, unknown> } }
+    assert.notEqual(file.codex, undefined)
+    assert.deepEqual(Object.keys(file.accounts.codex).sort(), ['seed', ...accounts].sort(), `round ${round}`)
+  }
+})
+
+test('account catalog store treats a malformed accounts section as absent', async () => {
+  const path = await tempStorePath()
+  await writeFile(path, JSON.stringify({ codex: { at: 1, models: [{ id: 'a', name: 'A' }] }, accounts: [] }))
+  const account = accountCatalogStore('codex', 'x', path)
+  assert.equal(await account.load(), undefined)
+  await account.clear()
+  await account.save({ at: 2, models: [{ id: 'b', name: 'B' }] })
+  const file = JSON.parse(await readFile(path, 'utf8')) as { codex: unknown; accounts: { codex: Record<string, unknown> } }
+  assert.deepEqual(Object.keys(file.accounts.codex), ['x'])
+  assert.notEqual(file.codex, undefined, 'the provider entry survives the rewrite')
+})
+
+test('Grok contextWindowOptions survive disk and reject malformed tier lists', async () => {
+  const path = await tempStorePath()
+  const store = catalogStore('grok', path)
+  const model = {
+    id: 'grok-4.7',
+    name: 'Grok 4.7',
+    contextWindow: 256_000,
+    contextWindowOptions: [256_000, 500_000],
+  }
+  await store.save({ at: 1, models: [model] })
+  assert.deepEqual((await store.load())?.models[0], model)
+  for (const contextWindowOptions of [null, [], [0], [-1], [1.5], ['500000'], [256_000, Number.MAX_SAFE_INTEGER + 1], 500_000]) {
+    assert.equal(
+      sanitizeSnapshot({ at: 1, models: [{ id: 'grok-4.7', name: 'Grok 4.7', contextWindowOptions }] }),
+      undefined,
+      `Invalid contextWindowOptions: ${JSON.stringify(contextWindowOptions)}`,
+    )
   }
 })

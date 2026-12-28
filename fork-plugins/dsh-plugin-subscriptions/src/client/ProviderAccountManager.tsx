@@ -1,38 +1,53 @@
-import { useEffect, useId, useRef, useState } from 'react'
-import type { CSSProperties } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-api-remotes/client'
-import type { AccountPreferences, ProviderPreferences } from '../provider-settings.js'
+import type { AccountPreferences, PromptCacheTtlSetting, ProviderPreferences } from '../provider-settings.js'
 import type { SubscriptionProvider } from './SubscriptionsSection.js'
 import type { SubscriptionsKey } from './locales.js'
 import { callSubscriptionsAuth } from './subscriptions-rpc.js'
-import { accountPoolSelection, mergeAccountChanges, mergeLatestAccounts, showsUsageFloorWaiver, unlistedPoolModels } from './account-preferences.js'
-import type { AccountCatalogRow, ModelPoolAccount } from './account-preferences.js'
+import { accountModelRows, accountPoolSelection, mergeAccountChanges, mergeLatestAccounts } from './account-preferences.js'
+import type { AccountCatalogRow } from './account-preferences.js'
 import { ProviderModelEditor } from './ProviderModelEditor.js'
-import type { ModelPoolEditing, ProviderModelEditorHandle } from './ProviderModelEditor.js'
+import type { ProviderModelEditorHandle } from './ProviderModelEditor.js'
+import { notifyDisplayNameChange } from './display-name-events.js'
+import { dialogLayout, providerSettingsCss } from './provider-settings-styles.js'
+import { SubscriptionTabs } from './SubscriptionTabs.js'
+import { SettingHelp } from './SettingHelp.js'
+import { CODEX_DEFAULT_MAX_TOKENS } from '../codex-budget-defaults.js'
 
-interface Catalog { settings: ProviderPreferences; accounts: AccountCatalogRow[] }
+interface Catalog {
+  settings: ProviderPreferences
+  accounts: AccountCatalogRow[]
+  /** Claude only: what "follow config" currently resolves to. */
+  promptCacheTtlDefault?: PromptCacheTtlSetting
+}
+const PROMPT_CACHE_TTLS: readonly PromptCacheTtlSetting[] = ['5m', '1h']
 interface Props {
   provider: SubscriptionProvider
   name: string
+  /** Changes when the connected account set changes while the dialog is open. */
+  accountsVersion?: string
   rpc: ConnectionHandle['rpc']
   t: (key: SubscriptionsKey, params?: Record<string, unknown>) => string
   onClose: () => void
 }
-const border = '1px solid var(--dsw-alias-border-l2)'
-const control: CSSProperties = {
-  font: 'inherit', color: 'inherit', background: 'var(--dsw-alias-bg-layer-1)',
-  border, borderRadius: 8, padding: '7px 12px', minWidth: 0,
-}
-const button: CSSProperties = { ...control, cursor: 'pointer' }
-const hint: CSSProperties = { margin: 0, fontSize: 12, lineHeight: 1.6, color: 'var(--dsw-alias-label-tertiary)' }
-const stack: CSSProperties = { display: 'grid', gap: 12, minWidth: 0 }
-const actions: CSSProperties = { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }
+const { border, stack, actions } = dialogLayout
 
 /** Native top-layer dialog provides keyboard containment, Escape and focus restoration. */
-export function ProviderAccountManager({ provider, name, rpc, t, onClose }: Props) {
+export function ProviderAccountManager({ provider, name, accountsVersion, rpc, t, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null)
   const title = useId()
   const description = useId()
+  const cacheTtlId = useId()
+  const displayNameId = useId()
+  const tabIdPrefix = useId()
+  const [selectedAccount, setSelectedAccount] = useState<string>()
+  const selectedAccountRef = useRef<string | undefined>(undefined)
+  selectedAccountRef.current = selectedAccount
+  const tabRefs = useRef<Record<string, HTMLButtonElement>>({})
+  const restoreAccountFocus = useRef(false)
+  const initialized = useRef(false)
+  const contextWindowId = useId()
+  const outputReserveId = useId()
   const [catalog, setCatalog] = useState<Catalog>()
   const [changes, setChanges] = useState<Record<string, AccountPreferences>>({})
   const [loading, setLoading] = useState(true)
@@ -41,7 +56,16 @@ export function ProviderAccountManager({ provider, name, rpc, t, onClose }: Prop
   const [saveError, setSaveError] = useState('')
   const [attempt, setAttempt] = useState(0)
   const [modelsDirty, setModelsDirty] = useState(false)
-  const [autoResetCredits, setAutoResetCredits] = useState<boolean>()
+  const [displayName, setDisplayName] = useState('')
+  const [nameDirty, setNameDirty] = useState(false)
+  /** '' follows the plugin config; otherwise an explicit TTL. */
+  const [cacheTtl, setCacheTtl] = useState<PromptCacheTtlSetting | ''>('')
+  const [cacheTtlDirty, setCacheTtlDirty] = useState(false)
+  const [contextWindow, setContextWindow] = useState('')
+  const [outputReserve, setOutputReserve] = useState('')
+  const [contextDirty, setContextDirty] = useState(false)
+  const [reserveDirty, setReserveDirty] = useState(false)
+  const [budgetSubmitted, setBudgetSubmitted] = useState(false)
   const alive = useRef(true)
   const saveLock = useRef(false)
   const editor = useRef<ProviderModelEditorHandle>(null)
@@ -60,84 +84,73 @@ export function ProviderAccountManager({ provider, name, rpc, t, onClose }: Prop
     let current = true
     setLoading(true)
     setError('')
-    // The cached answer is what the dialog shows, immediately; the requested
-    // provider's if-needed revalidation runs behind it and replaces the view
-    // when it lands. A failed revalidation keeps the cached catalog on screen,
-    // because the node half retains the previous values with its metadata.
     void callSubscriptionsAuth<Catalog>(rpc, 'providerSettings', { provider }).then(data => {
-      if (!current) return
-      setCatalog(data)
-      setLoading(false)
-      void callSubscriptionsAuth<Catalog>(rpc, 'providerSettings', { provider, refresh: true }).then(refreshed => {
-        if (current) setCatalog(refreshed)
-      }).catch(() => { /* the cached catalog stays; the node half reports its own state */ })
+      if (current) {
+        // Keep all drafts when another client connects or disconnects an account.
+        if (!initialized.current) {
+          setDisplayName(data.settings.displayName ?? '')
+          setCacheTtl(data.settings.promptCacheTtl ?? '')
+          setContextWindow(data.settings.contextWindow?.toString() ?? '')
+          setOutputReserve(data.settings.defaultMaxTokens?.toString() ?? '')
+          initialized.current = true
+        }
+        const previous = selectedAccountRef.current
+        if (previous !== undefined && !data.accounts.some(account => account.key === previous)) {
+          const focus = document.activeElement
+          const oldTab = tabRefs.current[previous]
+          const oldPanel = oldTab?.getAttribute('aria-controls')
+          restoreAccountFocus.current = focus === oldTab || !!(oldPanel && document.getElementById(oldPanel)?.contains(focus))
+          setSelectedAccount(data.accounts[0]?.key)
+        } else if (previous === undefined) setSelectedAccount(data.accounts[0]?.key)
+        setCatalog(data)
+      }
     }).catch(error => {
-      if (!current) return
-      setError(t('accountsLoadFailed', { message: error instanceof Error ? error.message : String(error) }))
-      setLoading(false)
-    })
+      if (current) setError(t('accountsLoadFailed', { message: error instanceof Error ? error.message : String(error) }))
+    }).finally(() => { if (current) setLoading(false) })
     return () => { current = false }
-  }, [provider, rpc, attempt])
+  }, [provider, rpc, attempt, accountsVersion])
+  useLayoutEffect(() => {
+    if (!restoreAccountFocus.current) return
+    restoreAccountFocus.current = false
+    if (selectedAccount !== undefined && tabRefs.current[selectedAccount]) tabRefs.current[selectedAccount].focus()
+    else dialog.current?.querySelector<HTMLButtonElement>('header button')?.focus()
+  }, [catalog, selectedAccount])
+
+  // Empty means no override. Reject exponents, decimals, signs and unsafe integers.
+  function parseBudget(value: string): number | undefined {
+    if (!/^[0-9]+$/.test(value)) return undefined
+    const parsed = Number(value)
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined
+  }
+  const contextInvalid = contextWindow !== '' && parseBudget(contextWindow) === undefined
+  const reserveInvalid = outputReserve !== '' && parseBudget(outputReserve) === undefined
 
   function edit(key: string, next: AccountPreferences) {
     setChanges(current => ({ ...current, [key]: next }))
   }
-  /** One account's pool preferences: this dialog's draft over the loaded catalog. */
-  function poolPreferences(key: string): AccountPreferences {
-    return changes[key] ?? catalog?.settings.accounts?.[key] ?? {}
-  }
-  /** Accounts the model list offers a pool checkbox for, aliased as the account rows show them. */
-  const poolAccounts: ModelPoolAccount[] = (catalog?.accounts ?? []).map(account => ({
-    key: account.key,
-    label: poolPreferences(account.key).alias ?? account.label,
-    models: account.models,
-  }))
-  /** One account's current pool selection, over the models its own catalog reports. */
-  function poolSelection(key: string): ReadonlySet<string> {
-    const account = catalog?.accounts.find(entry => entry.key === key)
-    return accountPoolSelection(poolPreferences(key), account?.models ?? [])
-  }
-  /** Record one model's pool membership for one account. */
-  function togglePoolModel(key: string, model: string): void {
-    const selected = new Set(poolSelection(key))
-    if (selected.has(model)) selected.delete(model)
-    else selected.add(model)
-    edit(key, { ...poolPreferences(key), poolModels: [...selected] })
-  }
-  /**
-   * The pool membership the model list carries. The list is the only place a model is
-   * listed, so each account's membership is edited on that model's own row.
-   */
-  const pool: ModelPoolEditing | undefined = catalog === undefined ? undefined : {
-    accounts: poolAccounts,
-    selectionOf: poolSelection,
-    toggle: togglePoolModel,
-    unlisted: unlistedPoolModels(poolAccounts, poolSelection),
-  }
   /**
    * One submit for both drafts: the model editor's (visibility, effort,
-   * speed, context, tools) and this dialog's account edits. A failure keeps the
+   * context, tools) and this dialog's account edits. A failure keeps the
    * dialog open with every edit intact.
    */
   async function save() {
     if (saveLock.current) return
+    if (provider === 'codex' && (contextInvalid || reserveInvalid)) {
+      setBudgetSubmitted(true)
+      return
+    }
     // An invalid model draft (e.g. a malformed context window) blocks the
     // whole submit; the editor shows the reason next to the field.
-    const models = editor.current === null ? { efforts: [], speeds: [] } : editor.current.collect()
+    const models = editor.current === null ? { efforts: [] } : editor.current.collect()
     if (models === undefined) return
     saveLock.current = true
     setSaving(true)
     setSaveError('')
-    let savedModels = 0
+    let savedEfforts = 0
     try {
       for (const { model, effort } of models.efforts) {
         await callSubscriptionsAuth(rpc, 'setModelDefault', { provider, model, ...(effort ? { effort } : {}) })
-        savedModels++
-        if (!alive.current) return
-      }
-      for (const { model, tier } of models.speeds) {
-        await callSubscriptionsAuth(rpc, 'setSpeed', { provider, model, tier })
-        savedModels++
+        savedEfforts++
         if (!alive.current) return
       }
       // Re-read before writing: another client may have saved since this
@@ -145,52 +158,92 @@ export function ProviderAccountManager({ provider, name, rpc, t, onClose }: Prop
       const latest = await callSubscriptionsAuth<Catalog>(rpc, 'providerSettings', { provider })
       if (!alive.current) return
       const base = models.settings === undefined ? latest.settings : mergeLatestAccounts(models.settings, latest.settings)
-      const settings = mergeAccountChanges(base, changes)
-      if (autoResetCredits !== undefined) settings.autoResetCredits = autoResetCredits
+      const { displayName: _staleName, promptCacheTtl: _staleTtl, contextWindow: _staleContext, defaultMaxTokens: _staleReserve, ...rest } = mergeAccountChanges(base, changes)
+      const savedName = nameDirty ? displayName.trim() : latest.settings.displayName
+      const savedTtl = cacheTtlDirty ? cacheTtl : latest.settings.promptCacheTtl
+      const savedContext = contextDirty ? parseBudget(contextWindow) : latest.settings.contextWindow
+      const savedReserve = reserveDirty ? parseBudget(outputReserve) : latest.settings.defaultMaxTokens
+      const settings = {
+        ...rest,
+        ...(savedName ? { displayName: savedName } : {}),
+        ...(savedTtl ? { promptCacheTtl: savedTtl } : {}),
+        ...(savedContext === undefined ? {} : { contextWindow: savedContext }),
+        ...(savedReserve === undefined ? {} : { defaultMaxTokens: savedReserve }),
+      }
       await callSubscriptionsAuth(rpc, 'setProviderSettings', { provider, settings })
+      notifyDisplayNameChange(provider, settings.displayName)
       if (alive.current) onClose()
     } catch (error) {
       if (alive.current) {
         const message = error instanceof Error ? error.message : String(error)
-        setSaveError((savedModels ? t('modelsPartialSave') + ' ' : '') + t('accountsSaveFailed', { message }))
+        setSaveError((savedEfforts ? t('modelsPartialSave') + ' ' : '') + t('accountsSaveFailed', { message }))
       }
     } finally {
       saveLock.current = false
       if (alive.current) setSaving(false)
     }
   }
-  return <dialog ref={dialog} aria-labelledby={title} aria-describedby={description}
+  const activeAccount = catalog?.accounts.some(account => account.key === selectedAccount)
+    ? selectedAccount : catalog?.accounts[0]?.key
+  // Encode UTF-16 units rather than using raw account identifiers in DOM ids.
+  const accountId = (key: string) => Array.from({ length: key.length }, (_, index) => key.charCodeAt(index).toString(16).padStart(4, '0')).join('') || 'empty'
+  return <dialog className="dsh-subscription-manager" ref={dialog} aria-labelledby={title} aria-describedby={description}
     onCancel={event => { if (saveLock.current) event.preventDefault() }} onClose={onClose}
-    style={{ width: 620, maxWidth: 'calc(100vw - 32px)', maxHeight: 'calc(100dvh - 32px)', boxSizing: 'border-box',
-      padding: 0, border, borderRadius: 16, color: 'var(--dsw-alias-label-primary)',
-      background: 'var(--dsw-alias-bg-layer-1)', boxShadow: '0 20px 70px #0004', overflow: 'auto' }}>
+    style={{ width: 900, maxWidth: 'calc(100vw - 32px)', maxHeight: 'calc(100dvh - 32px)', overflow: 'auto' }}>
+    <style>{providerSettingsCss}</style>
     <div style={{ ...stack, padding: 20 }}>
       <header style={{ ...actions, justifyContent: 'space-between' }}>
-        <h2 id={title} style={{ margin: 0, fontSize: 18 }}>{t('accountsTitle', { provider: name })}</h2>
-        <button type="button" autoFocus style={button} disabled={saving} onClick={onClose}>{t('accountsClose')}</button>
+        <h2 id={title} style={{ margin: 0 }}>{t('accountsTitle', { provider: name })}</h2>
+        <button type="button" autoFocus disabled={saving} onClick={onClose}>{t('imageClose')}</button>
       </header>
-      <p id={description} style={hint}>{t('accountsHint')}</p>
-      {error && <p role="alert" style={{ ...hint, color: 'var(--dsw-alias-state-error-primary)' }}>{error}</p>}
-      {loading && <p role="status" style={hint}>{t('accountsLoading')}</p>}
-      {!loading && !catalog && <button type="button" style={button} onClick={() => setAttempt(value => value + 1)}>{t('accountsRetry')}</button>}
-      {catalog && <fieldset disabled={saving || loading} style={{ ...stack, border: 0, margin: 0, padding: 0 }}>
-        {provider === 'codex' && <div style={{ ...stack, gap: 6, border, borderRadius: 12, padding: 14 }}>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 500 }}>
-            <input type="checkbox" checked={autoResetCredits ?? catalog.settings.autoResetCredits ?? false}
-              onChange={event => setAutoResetCredits(event.target.checked)} />
-            {t('accountsAutoResetCredits')}
-          </label>
-          <p style={hint}>{t('accountsAutoResetCreditsHint')}</p>
-        </div>}
-        {catalog.accounts.length === 0 && <p style={hint}>{t('accountsEmpty')}</p>}
+      <p id={description} className="dsh-subscription-hint">{t('accountsHint')}</p>
+      {error && <p role="alert">{error}</p>}
+      {loading && <p role="status" className="dsh-subscription-hint">{t('accountsLoading')}</p>}
+      {!loading && (!catalog || !!error) && <button type="button" onClick={() => setAttempt(value => value + 1)}>{t('modelDefaultsRetry')}</button>}
+      {catalog && <fieldset disabled={saving} style={{ ...stack, border: 0, margin: 0, padding: 0 }}>
+        <section style={{ ...stack, gap: 6, paddingBottom: 8 }}>
+          <div style={{ ...actions, gap: 4 }}>
+            <label htmlFor={displayNameId}><strong>{t('subscriptionDisplayName')}</strong></label>
+            <SettingHelp title={t('subscriptionDisplayName')} hint={t('subscriptionDisplayNameHint')} t={t} portal={false} />
+          </div>
+          <div style={actions}>
+            <input id={displayNameId} maxLength={80} value={displayName} placeholder={name} style={{ flex: '1 1 200px' }}
+              onChange={event => { setDisplayName(event.target.value); setNameDirty(true) }} />
+            <button type="button" disabled={!displayName}
+              onClick={() => { setDisplayName(''); setNameDirty(true) }}>{t('displayNameReset')}</button>
+          </div>
+        </section>
+        {provider === 'claude' && <section style={{ ...stack, gap: 6, paddingBottom: 8 }}>
+          {/* Not a wrapping label: a select's accessible name would otherwise repeat its selected option. */}
+          <label htmlFor={cacheTtlId}><strong>{t('claudePromptCacheTtl')}</strong></label>
+          <select id={cacheTtlId} value={cacheTtl} style={{ justifySelf: 'start' }}
+            onChange={event => { setCacheTtl(event.target.value as PromptCacheTtlSetting | ''); setCacheTtlDirty(true) }}>
+            <option value="">{t('claudePromptCacheTtlDefault', { ttl: catalog.promptCacheTtlDefault ?? '5m' })}</option>
+            {PROMPT_CACHE_TTLS.map(ttl => <option key={ttl} value={ttl}>{t(`claudePromptCacheTtl${ttl}`)}</option>)}
+          </select>
+          <small className="dsh-subscription-hint">{t('claudePromptCacheTtlHint')}</small>
+        </section>}
+        {catalog.accounts.length === 0 && <p className="dsh-subscription-hint">{t('accountsEmpty')}</p>}
+        {catalog.accounts.length > 0 && <SubscriptionTabs prefix={tabIdPrefix} label={t('accountsTabs')}
+          scrollLeftLabel={t('scrollAccountsLeft')} scrollRightLabel={t('scrollAccountsRight')}
+          active={activeAccount} onSelect={setSelectedAccount} tabRefs={tabRefs} tabs={catalog.accounts.map(account => {
+            const alias = (changes[account.key] ?? catalog.settings.accounts?.[account.key])?.alias?.trim()
+            return { key: account.key, id: accountId(account.key), label: alias || account.label,
+              ariaLabel: alias ? alias + ' — ' + account.label : account.label }
+          })} />}
         {catalog.accounts.map(account => {
           const preferences = changes[account.key] ?? catalog.settings.accounts?.[account.key] ?? {}
-          return <fieldset key={account.key} style={{ ...stack, border, borderRadius: 12, padding: 14, margin: 0 }}>
-            <legend style={{ padding: '0 6px', fontWeight: 600, fontSize: 14, overflowWrap: 'anywhere', maxWidth: '100%' }}>{account.label}</legend>
-            {account.unavailable && <p style={hint}>{t('accountsCatalogUnavailable')}</p>}
+          const selected = accountPoolSelection(preferences, account.models)
+          const models = accountModelRows(account, preferences).sort((a, b) =>
+            b.name.localeCompare(a.name, undefined, { sensitivity: 'base', numeric: true }) || b.id.localeCompare(a.id))
+          return <div key={account.key} role="tabpanel" id={`${tabIdPrefix}-panel-${accountId(account.key)}`}
+            aria-labelledby={`${tabIdPrefix}-tab-${accountId(account.key)}`} hidden={activeAccount !== account.key} tabIndex={0}>
+          <fieldset style={{ ...stack, border, borderRadius: 'var(--dsw-radius-lg, 12px)', padding: 14, margin: 0 }}>
+            <legend style={{ padding: '0 6px', overflowWrap: 'anywhere', maxWidth: '100%' }}>{account.label}</legend>
+            {account.unavailable && <p className="dsh-subscription-hint">{t('accountsCatalogUnavailable')}</p>}
             <label style={{ ...stack, gap: 6 }}>
-              <span style={{ fontSize: 12 }}>{t('accountsAlias')}</span>
-              <input style={control} value={preferences.alias ?? ''} placeholder={account.label}
+              <span className="dsh-subscription-label">{t('accountsAlias')}</span>
+              <input value={preferences.alias ?? ''} placeholder={account.label}
                 onChange={event => {
                   const next = { ...preferences }
                   if (event.target.value.trim()) next.alias = event.target.value
@@ -200,36 +253,74 @@ export function ProviderAccountManager({ provider, name, rpc, t, onClose }: Prop
             </label>
             <label><input type="checkbox" checked={preferences.poolEnabled !== false}
               onChange={event => edit(account.key, { ...preferences, poolEnabled: event.target.checked })} /> {t('accountsPoolEnabled')}</label>
-            {showsUsageFloorWaiver(provider) && <>
-              <label><input type="checkbox" checked={preferences.ignoreUsageFloor === true}
-                onChange={event => edit(account.key, { ...preferences, ignoreUsageFloor: event.target.checked })} /> {t('accountsIgnoreUsageFloor')}</label>
-              <p style={hint}>{t('accountsIgnoreUsageFloorHint')}</p>
-            </>}
             <label><input type="checkbox" checked={preferences.independentEntry === true}
               onChange={event => edit(account.key, { ...preferences, independentEntry: event.target.checked })} /> {t('accountsIndependent')}</label>
-            <p style={hint}>{t('accountsIndependentHint')}</p>
-            <span style={{ fontSize: 13, fontWeight: 600 }}>{t('accountsModels')}</span>
-            <label><input type="checkbox" checked={preferences.poolModels === undefined} onChange={event => {
-              const next = { ...preferences }
-              if (event.target.checked) delete next.poolModels
-              else next.poolModels = account.models.map(model => model.id)
-              edit(account.key, next)
-            }} /> {t('accountsModelsAutomatic')}</label>
-            <p style={hint}>{t('accountsModelsHint')}</p>
-            <div style={actions}>
-              <button type="button" style={button} onClick={() => edit(account.key, { ...preferences, poolModels: account.models.map(model => model.id) })}>{t('modelsSelectAll')}</button>
-              <button type="button" style={button} onClick={() => edit(account.key, { ...preferences, poolModels: [] })}>{t('modelsSelectNone')}</button>
-            </div>
+            <p className="dsh-subscription-hint">{t('accountsIndependentHint')}</p>
+            <details>
+              <summary style={{ cursor: 'pointer', fontSize: 13 }}>{t('accountsModels')} · {preferences.poolModels === undefined
+                ? t('accountsModelsAll') : t('accountsModelsCount', { count: selected.size })}</summary>
+              <div style={{ ...stack, marginTop: 12 }}>
+                <p className="dsh-subscription-hint">{t('accountsModelsHint')}</p>
+                <label><input type="checkbox" checked={preferences.poolModels === undefined} onChange={event => {
+                  const next = { ...preferences }
+                  if (event.target.checked) delete next.poolModels
+                  else next.poolModels = account.models.map(model => model.id)
+                  edit(account.key, next)
+                }} /> {t('accountsModelsAutomatic')}</label>
+                <div style={actions}>
+                  <button type="button" onClick={() => edit(account.key, { ...preferences, poolModels: models.map(model => model.id) })}>{t('modelsSelectAll')}</button>
+                  <button type="button" onClick={() => edit(account.key, { ...preferences, poolModels: [] })}>{t('modelsSelectNone')}</button>
+                </div>
+                <div style={{ ...stack, gap: 8, maxHeight: 240, overflowY: 'auto' }}>
+                  {models.map(model => <label key={model.id} style={{ overflowWrap: 'anywhere' }}>
+                    <input type="checkbox" checked={selected.has(model.id)} onChange={event => {
+                      const next = new Set(selected)
+                      if (event.target.checked) next.add(model.id); else next.delete(model.id)
+                      edit(account.key, { ...preferences, poolModels: [...next] })
+                    }} /> {model.name}{model.unavailable && ` (${t('modelsUnavailable')})`}
+                  </label>)}
+                  {models.length === 0 && <p className="dsh-subscription-hint">{t('accountsNoModels')}</p>}
+                </div>
+              </div>
+            </details>
           </fieldset>
+          </div>
         })}
+        {provider === 'codex' && <section style={{ ...stack, gap: 10, paddingBottom: 8 }}>
+          <h3 style={{ margin: 0 }}>{t('codexModelDefaults')}</h3>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 240px), 1fr))', gap: 12, alignItems: 'start' }}>
+            <div style={{ ...stack, gap: 6 }}>
+              <div style={{ ...actions, gap: 4 }}>
+                <label htmlFor={contextWindowId}>{t('codexGlobalContext')}</label>
+                <SettingHelp title={t('codexGlobalContext')} hint={t('codexGlobalContextHint')} t={t} portal={false} />
+              </div>
+              <input id={contextWindowId} type="text" inputMode="numeric" value={contextWindow} placeholder={t('codexContextDefault')}
+                aria-describedby={budgetSubmitted && contextInvalid ? contextWindowId + '-error' : undefined}
+                aria-invalid={budgetSubmitted && contextInvalid || undefined}
+                onChange={event => { setContextWindow(event.target.value); setContextDirty(true) }} />
+              {budgetSubmitted && contextInvalid && <small id={contextWindowId + '-error'} role="alert">{t('codexBudgetInvalid')}</small>}
+            </div>
+            <div style={{ ...stack, gap: 6 }}>
+              <div style={{ ...actions, gap: 4 }}>
+                <label htmlFor={outputReserveId}>{t('codexOutputReserve')}</label>
+                <SettingHelp title={t('codexOutputReserve')} hint={t('codexOutputReserveHint')} t={t} portal={false} />
+              </div>
+              <input id={outputReserveId} type="text" inputMode="numeric" value={outputReserve} placeholder={t('codexBudgetDefault', { value: CODEX_DEFAULT_MAX_TOKENS.toLocaleString() })}
+                aria-describedby={budgetSubmitted && reserveInvalid ? outputReserveId + '-error' : undefined}
+                aria-invalid={budgetSubmitted && reserveInvalid || undefined}
+                onChange={event => { setOutputReserve(event.target.value); setReserveDirty(true) }} />
+              {budgetSubmitted && reserveInvalid && <small id={outputReserveId + '-error'} role="alert">{t('codexBudgetInvalid')}</small>}
+            </div>
+          </div>
+        </section>}
       </fieldset>}
-      <ProviderModelEditor ref={editor} provider={provider} rpc={rpc} t={t} disabled={saving} onDirtyChange={setModelsDirty} pool={pool} />
-      <footer style={{ ...stack, gap: 8, borderTop: border, padding: '14px 0 0',
-        position: 'sticky', bottom: 0, background: 'var(--dsw-alias-bg-layer-1)' }}>
-        {saveError && <p role="alert" style={{ ...hint, color: 'var(--dsw-alias-state-error-primary)' }}>{saveError}</p>}
+      <ProviderModelEditor ref={editor} provider={provider} rpc={rpc} t={t} disabled={saving} globalContextWindow={parseBudget(contextWindow)} onDirtyChange={setModelsDirty} />
+      <footer style={{ ...stack, gap: 8, borderTop: border, padding: '14px 0 8px',
+        position: 'sticky', bottom: 0, background: 'var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1))' }}>
+        {saveError && <p role="alert">{saveError}</p>}
         <div style={{ ...actions, justifyContent: 'flex-end' }}>
-          <button type="button" style={button} disabled={saving} onClick={onClose}>{t('cancel')}</button>
-          <button type="button" style={{ ...button, fontWeight: 600 }} disabled={loading || saving || (!Object.keys(changes).length && !modelsDirty && autoResetCredits === undefined)}
+          <button type="button" disabled={saving} onClick={onClose}>{t('cancel')}</button>
+          <button type="button" className="dsh-subscription-primary" disabled={loading || saving || (!Object.keys(changes).length && !modelsDirty && !nameDirty && !cacheTtlDirty && !contextDirty && !reserveDirty)}
             onClick={() => { void save() }}>{saving ? t('modelDefaultsSaving') : t('modelsSave')}</button>
         </div>
       </footer>

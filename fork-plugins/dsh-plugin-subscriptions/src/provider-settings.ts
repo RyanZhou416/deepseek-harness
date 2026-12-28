@@ -3,39 +3,51 @@ import { mkdir, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import { PROVIDER_IDS, type ProviderId } from './auth/store.js'
+import { parseJsonText } from './json-text.js'
 
 export const PROVIDER_TOOLS = {
   codex: ['image_generate', 'web_search'],
   claude: [],
   grok: ['image_generate', 'video_generate', 'x_search'],
   copilot: [],
-  antigravity: [],
-  cursor: [],
+  'google-ai-ultra': [],
+  kimi: [],
+  glm: [],
+  qwen: [],
 } as const
 export type SubscriptionTool = 'image_generate' | 'video_generate' | 'x_search' | 'web_search'
+/** Mirrors `PromptCacheTtl` in translate/anthropic.ts; kept here so the client bundle needs no translate import. */
+export const PROMPT_CACHE_TTLS = ['5m', '1h'] as const
+export type PromptCacheTtlSetting = typeof PROMPT_CACHE_TTLS[number]
+export type SubagentSpeedTier = 'standard' | 'fast'
 export interface AccountPreferences {
   alias?: string
   /** Absent means included. */
   poolEnabled?: boolean
   /** Absent means no separate picker entries. */
   independentEntry?: boolean
-  /**
-   * Claude only. Absent keeps the route's usage floors (50% session, 89% weekly)
-   * in force; true leaves the account selectable past them until a window is
-   * actually full. It waives only those reserves, not the 100% full band.
-   */
-  ignoreUsageFloor?: boolean
   /** Absent allows every model; [] allows none. */
   poolModels?: string[]
 }
 export interface ProviderPreferences {
-  /** ChatGPT only; absent disables automatic spending of the globally earliest-expiring credit. */
-  autoResetCredits?: boolean
+  /** Presentation only; never used as a provider or model routing key. */
+  displayName?: string
+  modelDisplayNames?: Record<string, string>
   accounts?: Record<string, AccountPreferences>
   /** Absent follows discovery; an explicit selection hides newly discovered models. */
   visibleModels?: string[]
   contextWindows?: Record<string, number>
+  /** Codex-only provider-wide local context budget and output reservation. */
+  contextWindow?: number
+  defaultMaxTokens?: number
+  /** Codex only: per-model defaults for subagents, independent of main-session speed. */
+  subagentSpeeds?: Record<string, SubagentSpeedTier>
   tools?: Partial<Record<SubscriptionTool, boolean>>
+  /** Claude only: overrides the plugin config's `claudePromptCacheTtl`; absent follows config. */
+  promptCacheTtl?: PromptCacheTtlSetting
+  /** Google AI Ultra Desktop OAuth credentials. Server-side only. */
+  oauthClientId?: string
+  oauthClientSecret?: string
 }
 interface ToolRevision {
   at: number
@@ -51,11 +63,27 @@ export function validatePreferences(provider: ProviderId, input: unknown): Provi
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('settings must be an object')
   const raw = input as Record<string, unknown>
   const result: ProviderPreferences = {}
-  if (raw.autoResetCredits !== undefined) {
-    if (provider !== 'codex' || typeof raw.autoResetCredits !== 'boolean') {
-      throw new Error('autoResetCredits must be a boolean and is supported only for ChatGPT')
+  const nameOf = (value: unknown): string => {
+    if (typeof value !== 'string' || value.trim().length > 80 || /[\u0000-\u001f\u007f]/.test(value)) {
+      throw new Error('display name must be a single line of at most 80 characters')
     }
-    result.autoResetCredits = raw.autoResetCredits
+    return value.trim()
+  }
+  if (raw.displayName !== undefined) {
+    const name = nameOf(raw.displayName)
+    if (name) result.displayName = name
+  }
+  if (raw.modelDisplayNames !== undefined) {
+    if (!raw.modelDisplayNames || typeof raw.modelDisplayNames !== 'object' || Array.isArray(raw.modelDisplayNames)) {
+      throw new Error('modelDisplayNames must be a model-to-name map')
+    }
+    const names: Record<string, string> = Object.create(null) as Record<string, string>
+    for (const [id, value] of Object.entries(raw.modelDisplayNames)) {
+      if (!id.trim()) throw new Error('model display name requires a model id')
+      const name = nameOf(value)
+      if (name) names[id] = name
+    }
+    if (Object.keys(names).length) result.modelDisplayNames = names
   }
   if (raw.accounts !== undefined) {
     if (!raw.accounts || typeof raw.accounts !== 'object' || Array.isArray(raw.accounts)) throw new Error('accounts must be an account-to-preferences map')
@@ -74,12 +102,6 @@ export function validatePreferences(provider: ProviderId, input: unknown): Provi
           parsed[field] = account[field]
         }
       }
-      if (account.ignoreUsageFloor !== undefined) {
-        if (provider !== 'claude' || typeof account.ignoreUsageFloor !== 'boolean') {
-          throw new Error('ignoreUsageFloor must be a boolean and is supported only for Claude')
-        }
-        parsed.ignoreUsageFloor = account.ignoreUsageFloor
-      }
       if (account.poolModels !== undefined) {
         if (!Array.isArray(account.poolModels) || account.poolModels.some(id => typeof id !== 'string' || !id.trim())) throw new Error('poolModels must be an array of model ids')
         parsed.poolModels = [...new Set(account.poolModels as string[])]
@@ -93,10 +115,17 @@ export function validatePreferences(provider: ProviderId, input: unknown): Provi
     }
     result.visibleModels = [...new Set(raw.visibleModels as string[])]
   }
-  if (raw.contextWindows !== undefined) {
-    if (provider !== 'codex' && provider !== 'cursor') {
-      throw new Error('context window overrides are currently supported only for ChatGPT and Cursor')
+  for (const field of ['contextWindow', 'defaultMaxTokens'] as const) {
+    const value = raw[field]
+    if (value === undefined) continue
+    if (provider !== 'codex') throw new Error(`${field} is currently supported only for Codex`)
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+      throw new Error(`${field} must be a positive safe integer`)
     }
+    result[field] = value
+  }
+  if (raw.contextWindows !== undefined) {
+    if (provider !== 'codex' && provider !== 'grok') throw new Error('context window overrides are currently supported only for Codex and Grok')
     if (!raw.contextWindows || typeof raw.contextWindows !== 'object' || Array.isArray(raw.contextWindows)) {
       throw new Error('contextWindows must be a model-to-token map')
     }
@@ -106,6 +135,32 @@ export function validatePreferences(provider: ProviderId, input: unknown): Provi
         throw new Error('context windows must be positive safe integers')
       }
       result.contextWindows[model] = value
+    }
+  }
+  if (raw.promptCacheTtl !== undefined) {
+    if (provider !== 'claude') throw new Error('promptCacheTtl is currently supported only for Claude')
+    if (!(PROMPT_CACHE_TTLS as readonly unknown[]).includes(raw.promptCacheTtl)) {
+      throw new Error(`promptCacheTtl must be one of ${PROMPT_CACHE_TTLS.join(', ')}`)
+    }
+    result.promptCacheTtl = raw.promptCacheTtl as PromptCacheTtlSetting
+  }
+  for (const key of ['oauthClientId', 'oauthClientSecret'] as const) {
+    const value = raw[key]
+    if (value === undefined) continue
+    if (provider !== 'google-ai-ultra' || typeof value !== 'string') throw new Error('Invalid Google AI Ultra OAuth settings')
+    if (value.trim()) result[key] = value.trim()
+  }
+  if (raw.subagentSpeeds !== undefined) {
+    if (provider !== 'codex') throw new Error('subagent speeds are currently supported only for Codex')
+    if (!raw.subagentSpeeds || typeof raw.subagentSpeeds !== 'object' || Array.isArray(raw.subagentSpeeds)) {
+      throw new Error('subagent speeds must be a model-to-speed map')
+    }
+    result.subagentSpeeds = Object.create(null) as Record<string, SubagentSpeedTier>
+    for (const [model, tier] of Object.entries(raw.subagentSpeeds)) {
+      if (!model.trim() || (tier !== 'standard' && tier !== 'fast')) {
+        throw new Error('subagent speeds require a model id and either "standard" or "fast"')
+      }
+      result.subagentSpeeds[model] = tier
     }
   }
   if (raw.tools !== undefined) {
@@ -125,24 +180,17 @@ export function validatePreferences(provider: ProviderId, input: unknown): Provi
 export class ProviderSettingsStore {
   private current: Document = { providers: {}, toolHistory: [] }
   private writes: Promise<void> = Promise.resolve()
-  /**
-   * Retired account key -> canonical key, per provider, for a rename whose
-   * durable move may not have landed. It projects the SAME stored policy onto
-   * the canonical key for every reader, so a failed migration write cannot
-   * silently restore the permissive defaults the user turned off.
-   */
-  private readonly renames = new Map<ProviderId, Map<string, string>>()
   readonly path: string
 
   constructor(path = dshHomePath('plugins', 'subscriptions', 'provider-settings.json')) {
     this.path = path
     try {
-      const raw = JSON.parse(readFileSync(path, 'utf8')) as Document
+      const raw = parseJsonText(readFileSync(path, 'utf8')) as Document
       if (!raw.providers || !Array.isArray(raw.toolHistory)) throw new Error('invalid settings document')
       for (const provider of PROVIDER_IDS) {
         if (Object.hasOwn(raw.providers, provider)) this.current.providers[provider] = validatePreferences(provider, raw.providers[provider])
       }
-      this.current.toolHistory = raw.toolHistory.map(revision => {
+      this.current.toolHistory = raw.toolHistory.filter(revision => String(revision?.provider) !== 'antigravity').map(revision => {
         if (!PROVIDER_IDS.includes(revision.provider) || !Number.isSafeInteger(revision.at) || revision.at < 0) throw new Error('invalid tool history')
         const tools = validatePreferences(revision.provider, { tools: revision.tools }).tools ?? {}
         return { at: revision.at, provider: revision.provider, tools }
@@ -152,38 +200,34 @@ export class ProviderSettingsStore {
     }
   }
 
-  /**
-   * The provider's stored preferences, with any pending account rename projected
-   * onto the canonical key; callers must treat the result as read-only.
-   * @param provider - provider whose preferences are read.
-   * @returns the stored preferences, or an empty object when the provider has none.
-   */
   get(provider: ProviderId): ProviderPreferences {
-    const preferences = this.current.providers[provider] ?? {}
-    const aliases = this.renames.get(provider)
-    if (aliases === undefined || aliases.size === 0) return preferences
-    const accounts = preferences.accounts
-    if (accounts === undefined) return preferences
-    let projected: Record<string, AccountPreferences> | undefined
-    for (const [from, to] of aliases) {
-      if (!Object.hasOwn(accounts, from)) continue
-      const moved = accounts[from]
-      if (moved === undefined) continue
-      projected ??= { ...accounts }
-      const held = projected[to] ?? accounts[to]
-      delete projected[from]
-      projected[to] = held === undefined ? moved : { ...moved, ...held }
-    }
-    return projected === undefined ? preferences : { ...preferences, accounts: projected }
+    return structuredClone(this.current.providers[provider] ?? {})
   }
 
   visible(provider: ProviderId, model: string): boolean {
-    return this.current.providers[provider]?.visibleModels?.includes(model) ?? true
+    const selected = this.current.providers[provider]?.visibleModels
+    return selected === undefined || selected.includes(model)
+  }
+
+  modelName(provider: ProviderId, model: string, fallback: string): string {
+    const names = this.current.providers[provider]?.modelDisplayNames
+    return names && Object.hasOwn(names, model) ? names[model] : fallback
   }
 
   contextWindow(provider: ProviderId, model: string): number | undefined {
     const windows = this.current.providers[provider]?.contextWindows
     return windows && Object.hasOwn(windows, model) ? windows[model] : undefined
+  }
+
+  /** Read on every request so saved changes apply to the next subagent request. */
+  subagentSpeed(model: string): SubagentSpeedTier {
+    const speeds = this.current.providers.codex?.subagentSpeeds
+    return speeds && Object.hasOwn(speeds, model) ? speeds[model] : 'standard'
+  }
+
+  /** The Settings-page Claude cache TTL; undefined follows the plugin config. Read per request, so no clone. */
+  promptCacheTtl(): PromptCacheTtlSetting | undefined {
+    return this.current.providers.claude?.promptCacheTtl
   }
 
   /** Creation-time policy survives restarts and never changes an existing session. */
@@ -196,69 +240,7 @@ export class ProviderSettingsStore {
     return enabled
   }
 
-  set(provider: ProviderId, input: unknown): Promise<void> {
-    const preferences = validatePreferences(provider, input)
-    return this.enqueue(provider, preferences)
-  }
-
-  /** Apply one validated preference set on the write queue, in call order. */
-  private enqueue(provider: ProviderId, preferences: ProviderPreferences): Promise<void> {
-    const run = this.writes.then(async () => { await this.write(provider, preferences) })
-    this.writes = run.catch(() => undefined)
-    return run
-  }
-
-  /**
-   * Move one account's stored preferences onto the canonical key the token store
-   * renamed it to.
-   *
-   * This is user policy, not a cache: the account's pool membership, its model
-   * allowlist, its independent-picker flag and its alias decide whether the
-   * account may serve at all. Losing them at a rename would silently restore the
-   * permissive defaults the user turned off, so the entry moves whole. When the
-   * canonical key already carries an entry — the user edited it after the rename
-   * — that entry's own fields win and the moved entry fills the rest, so neither
-   * edit is discarded.
-   *
-   * The rename is projected in memory FIRST and independently of the write, so
-   * every reader of the canonical key sees the same policy even if this write
-   * fails; the durable move only makes that projection unnecessary. The edit
-   * itself runs on the write queue after any save already queued, so it cannot
-   * overwrite that save with a snapshot taken before it landed.
-   * @param provider - the provider route.
-   * @param from - the key the account's preferences were stored under.
-   * @param to - the canonical key the account now resolves to.
-   * @returns nothing once the moved preferences are durable.
-   */
-  async renameAccount(provider: ProviderId, from: string, to: string): Promise<void> {
-    if (from === to) return
-    const aliases = this.renames.get(provider) ?? new Map<string, string>()
-    aliases.set(from, to)
-    this.renames.set(provider, aliases)
-    const run = this.writes.then(async () => {
-      const preferences = this.current.providers[provider]
-      const accounts = preferences?.accounts
-      if (preferences === undefined || accounts === undefined || !Object.hasOwn(accounts, from)) return
-      const moved = accounts[from]
-      if (moved === undefined) return
-      const held = accounts[to]
-      const next: Record<string, AccountPreferences> = { ...accounts }
-      delete next[from]
-      next[to] = held === undefined ? moved : { ...moved, ...held }
-      await this.write(provider, validatePreferences(provider, { ...preferences, accounts: next }))
-    })
-    this.writes = run.catch(() => undefined)
-    return run
-  }
-
-  /** One validated provider preference set, written to disk and adopted. */
-  private async write(provider: ProviderId, preferences: ProviderPreferences): Promise<void> {
-    const next = structuredClone(this.current)
-    const before = next.providers[provider]?.tools ?? {}
-    next.providers[provider] = preferences
-    if (PROVIDER_TOOLS[provider].some(tool => (before[tool] !== false) !== (preferences.tools?.[tool] !== false))) {
-      next.toolHistory.push({ at: Date.now(), provider, tools: preferences.tools ?? {} })
-    }
+  private async persist(next: Document): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true })
     const temporary = `${this.path}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`
     try {
@@ -269,22 +251,51 @@ export class ProviderSettingsStore {
     }
     this.current = next
   }
-}
 
-/**
- * Whether one account's stored policy waives its route's usage floors.
- *
- * Read through {@link ProviderSettingsStore.get}, so a pending account rename
- * projects onto the canonical key exactly as every other policy read does.
- * @param store - the durable preference store.
- * @param provider - the provider route.
- * @param account - the resolved account key.
- * @returns true when the account's owner turned the waiver on.
- */
-export function waivesUsageFloor(
-  store: ProviderSettingsStore,
-  provider: ProviderId,
-  account: string,
-): boolean {
-  return store.get(provider).accounts?.[account]?.ignoreUsageFloor === true
+  setGoogleOAuth(input: { clientId?: string; clientSecret?: string; clear?: boolean }): Promise<void> {
+    const run = this.writes.then(async () => {
+      const next = structuredClone(this.current)
+      const current = next.providers['google-ai-ultra'] ?? {}
+      const clientId = input.clientId?.trim()
+      const clientSecret = input.clientSecret?.trim()
+      if (input.clear || (clientId === '' && !clientSecret)) {
+        delete current.oauthClientId
+        delete current.oauthClientSecret
+      } else {
+        const secret = clientSecret
+          || (clientId === current.oauthClientId ? current.oauthClientSecret : undefined)
+        if (!clientId) throw new Error('Google AI Ultra OAuth settings are missing OAuth Client ID')
+        if (!secret) throw new Error('Google AI Ultra OAuth settings are missing OAuth Client Secret')
+        current.oauthClientId = clientId
+        current.oauthClientSecret = secret
+      }
+      next.providers['google-ai-ultra'] = current
+      await this.persist(next)
+    })
+    this.writes = run.catch(() => undefined)
+    return run
+  }
+
+  set(provider: ProviderId, input: unknown): Promise<void> {
+    const preferences = validatePreferences(provider, input)
+    const run = this.writes.then(async () => {
+      const next = structuredClone(this.current)
+      const before = next.providers[provider]?.tools ?? {}
+      if (provider === 'google-ai-ultra') {
+        // Only the dedicated write-only operation can change credentials.
+        const { oauthClientId, oauthClientSecret } = next.providers[provider] ?? {}
+        delete preferences.oauthClientId
+        delete preferences.oauthClientSecret
+        if (oauthClientId !== undefined) preferences.oauthClientId = oauthClientId
+        if (oauthClientSecret !== undefined) preferences.oauthClientSecret = oauthClientSecret
+      }
+      next.providers[provider] = preferences
+      if (PROVIDER_TOOLS[provider].some(tool => (before[tool] !== false) !== (preferences.tools?.[tool] !== false))) {
+        next.toolHistory.push({ at: Date.now(), provider, tools: preferences.tools ?? {} })
+      }
+      await this.persist(next)
+    })
+    this.writes = run.catch(() => undefined)
+    return run
+  }
 }

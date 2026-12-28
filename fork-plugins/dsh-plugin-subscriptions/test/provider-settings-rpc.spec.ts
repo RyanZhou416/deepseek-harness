@@ -3,8 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
-import type { LlmModelInfo } from '@deepseek-ai/dsh-llm'
+import { LlmRuntime, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { Context } from '@deepseek-ai/cordis'
 import type { AccountAwareAdapter } from '../src/providers/accounts.js'
 import { CodexAdapter } from '../src/providers/codex.js'
@@ -19,12 +18,12 @@ test('provider settings RPC edits picker visibility without losing the editor ca
   const ctx = new Context()
   const adapters = new Map<string, AccountAwareAdapter>()
   const tools = new Set<string>()
-  ctx.provide('llm', {
-    registerAdapter: (routes: string[], adapter: AccountAwareAdapter) => {
-      adapters.set(routes[0], adapter)
-      return Object.assign(() => {}, { replace: () => {} })
-    },
-  })
+  const llm = new LlmRuntime(ctx)
+  const registerAdapter = llm.registerAdapter.bind(llm)
+  llm.registerAdapter = (routes: string[], adapter: AccountAwareAdapter) => {
+    adapters.set(routes[0], adapter)
+    return registerAdapter(routes, adapter)
+  }
   const connection = createFakeConnection()
   ctx.provide('connection', connection.connection)
   ctx.provide('tools', { register: (definition: { name: string }) => { tools.add(definition.name); return () => {} } })
@@ -39,15 +38,15 @@ test('provider settings RPC edits picker visibility without losing the editor ca
     await new Promise(resolve => setTimeout(resolve, 50))
     if (!connection.registered()) await runtime
     assert.ok(connection.registered())
+    assert.deepEqual(llm.listProviders(), [{ id: 'codex', name: 'ChatGPT (Codex)' }, { id: 'grok', name: 'Grok (Subscription)' }])
     await saveAccountSession('codex', 'account', { accessToken: 'token', refreshToken: 'refresh', expiresAt: Date.now() + 3600_000, accountId: 'account', idToken: '' })
     const call = (endpoint: string, payload: unknown) => connection.handler(endpoint, payload, new AbortController().signal)
-    assert.equal((await call('setProviderSettings', { provider: 'codex', settings: { autoResetCredits: true, visibleModels: ['m1'], tools: { image_generate: false, web_search: false } } })).ok, true)
+    assert.equal((await call('setProviderSettings', { provider: 'codex', settings: { visibleModels: ['m1'], tools: { image_generate: false, web_search: false } } })).ok, true)
     assert.deepEqual((await adapters.get('codex')!.listModels('codex')).map(model => model.id), ['m1'])
     assert.equal((await adapters.get('codex')!.resolveModel('codex', 'm2')).id, 'm2')
     unavailable = true
     const catalog = await call('providerSettings', { provider: 'codex', force: true })
     assert.ok(catalog.ok)
-    assert.equal((catalog.value as { settings: { autoResetCredits: boolean } }).settings.autoResetCredits, true)
     assert.deepEqual((catalog.value as { models: { id: string }[] }).models.map(model => model.id), ['m1', 'm2'])
     const rows = (catalog.value as { models: { id: string; efforts: { id: string }[]; configured?: string }[] }).models
     assert.deepEqual(rows[0].efforts.map(effort => effort.id), ['high'])
@@ -59,6 +58,24 @@ test('provider settings RPC edits picker visibility without losing the editor ca
     assert.equal((await call('providerSettings', { provider: 'codex', force: 'yes' })).ok, false)
     assert.equal((await call('setProviderSettings', { provider: 'codex', settings: { contextWindows: { m1: 0 } } })).ok, false)
     assert.equal((await call('setProviderSettings', { provider: 'claude', settings: {} })).ok, false)
+
+    const names = { displayName: '我的 Codex', modelDisplayNames: { m1: '主力模型' },
+      visibleModels: ['m1'], tools: { image_generate: false, web_search: false } }
+    assert.equal((await call('setProviderSettings', { provider: 'codex', settings: names })).ok, true)
+    const status = await call('status', {})
+    assert.ok(status.ok)
+    assert.equal((status.value as { providers: { codex: { displayName?: string } } }).providers.codex.displayName, '我的 Codex')
+    assert.equal(llm.listProviders().find(provider => provider.id === 'codex')?.name, '我的 Codex')
+    assert.equal((await adapters.get('codex')!.listModels('codex'))[0].name, '主力模型')
+    const fresh = await call('providerSettings', { provider: 'codex', force: true })
+    assert.ok(fresh.ok)
+    assert.equal((fresh.value as { settings: { displayName: string } }).settings.displayName, '我的 Codex')
+    assert.equal((fresh.value as { models: { name: string }[] }).models[0].name, 'Model 1')
+    assert.equal(llm.listProviders().find(provider => provider.id === 'codex')?.name, '我的 Codex')
+    const renamed = await adapters.get('codex')!.resolveModel('codex', 'm1')
+    assert.equal(renamed.id, 'm1')
+    assert.equal(renamed.name, '主力模型')
+    assert.deepEqual(renamed.reasoning?.efforts.map(e => e.id), ['high'])
 
     const create = (at: number) => {
       const denied: string[] = []
@@ -72,11 +89,13 @@ test('provider settings RPC edits picker visibility without losing the editor ca
     // disabled Codex web_search withdraws this plugin's search provider rather
     // than denying the host's own web_search tool to every other provider.
     assert.deepEqual(create(Date.now() + 1000), [])
-    assert.equal((await call('setProviderSettings', { provider: 'grok', settings: { tools: { image_generate: false, video_generate: false } } })).ok, true)
+    assert.equal((await call('setProviderSettings', { provider: 'grok', settings: { displayName: 'MiniMax', tools: { image_generate: false, video_generate: false } } })).ok, true)
+    assert.equal(llm.listProviders().find(provider => provider.id === 'grok')?.name, 'MiniMax')
     assert.deepEqual(old, [])
     assert.deepEqual(create(Date.now() + 1000).sort(), ['image_generate', 'video_generate'])
     assert.deepEqual([...tools].sort(), ['image_generate', 'video_generate', 'x_search'])
     assert.equal((await call('setProviderSettings', { provider: 'codex', settings: {} })).ok, true)
+    assert.equal(llm.listProviders().find(provider => provider.id === 'codex')?.name, 'ChatGPT (Codex)')
     assert.equal((await adapters.get('codex')!.listModels('codex')).length, 2)
   } finally {
     await runtime.dispose()
@@ -86,146 +105,97 @@ test('provider settings RPC edits picker visibility without losing the editor ca
   }
 })
 
-test('providerSettings reports the provider\'s disabled reason on the account row', async () => {
-  // The account model allowlist offers these rows as ordinary choices; a model the
-  // provider refuses for that account has to arrive with the marker, or the row
-  // reads as selectable and silently never serves.
-  const home = await mkdtemp(join(tmpdir(), 'settings-disabled-'))
+test('Codex RPC saves live global budgets and rejects invalid values', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'codex-budget-rpc-'))
   const previous = process.env.DSH_HOME
   process.env.DSH_HOME = home
   const ctx = new Context()
+  const llm = new LlmRuntime(ctx)
   const adapters = new Map<string, AccountAwareAdapter>()
-  ctx.provide('llm', {
-    registerAdapter: (routes: string[], adapter: AccountAwareAdapter) => {
-      adapters.set(routes[0], adapter)
-      return Object.assign(() => {}, { replace: () => {} })
-    },
-  })
+  const register = llm.registerAdapter.bind(llm)
+  llm.registerAdapter = (routes: string[], adapter: AccountAwareAdapter) => { adapters.set(routes[0], adapter); return register(routes, adapter) }
   const connection = createFakeConnection()
   ctx.provide('connection', connection.connection)
   ctx.provide('tools', { register: () => () => {} })
-  const originalListOwnModels = CodexAdapter.prototype.listOwnModels
-  CodexAdapter.prototype.listOwnModels = async function (provider: string) {
-    const rows: (LlmModelInfo & { disabledReason?: string })[] = [
-      { provider, id: 'm1', name: 'Model 1' },
-      { provider, id: 'm2', name: 'Model 2', disabledReason: 'no longer offered' },
-    ]
-    return rows
-  }
-  const runtime = ctx.plugin(plugin, {
-    providers: ['codex'], pool: { enabled: false },
-    models: { codex: [{ id: 'm1', name: 'Model 1', inputModalities: ['text'] }] },
-  })
+  const runtime = ctx.plugin(plugin, { providers: ['codex'], pool: { enabled: false }, models: { codex: [{ id: 'm', name: 'Model', inputModalities: ['text'] }] } })
   try {
+    await saveAccountSession('codex', 'account', { accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600000, accountId: 'account' })
     await new Promise(resolve => setTimeout(resolve, 50))
-    if (!connection.registered()) await runtime
-    await saveAccountSession('codex', 'account', { accessToken: 'token', refreshToken: 'refresh', expiresAt: Date.now() + 3600_000, accountId: 'account', idToken: '' })
-    const catalog = await connection.handler('providerSettings', { provider: 'codex', force: true }, new AbortController().signal)
+    const call = (endpoint: string, payload: unknown) => connection.handler(endpoint, payload, new AbortController().signal)
+    const adapter = adapters.get('codex')!
+    assert.equal((await adapter.resolveModel('codex', 'm')).defaultMaxTokens, 8_192)
+    assert.ok((await call('setProviderSettings', { provider: 'codex', settings: { contextWindow: 200000, defaultMaxTokens: 32768 } })).ok)
+    const resolved = await adapter.resolveModel('codex', 'm')
+    assert.equal(resolved.context?.contextWindow, 200000)
+    assert.equal(resolved.defaultMaxTokens, 32768)
+    const catalog = await call('providerSettings', { provider: 'codex' })
     assert.ok(catalog.ok)
-    assert.deepEqual((catalog.value as { accounts: { models: unknown[] }[] }).accounts[0]?.models, [
-      { id: 'm1', name: 'Model 1' },
-      { id: 'm2', name: 'Model 2', disabledReason: 'no longer offered' },
-    ])
+    assert.deepEqual((catalog.value as { settings: unknown }).settings, { contextWindow: 200000, defaultMaxTokens: 32768 })
+    assert.equal((await call('setProviderSettings', { provider: 'codex', settings: { defaultMaxTokens: 0 } })).ok, false)
+    assert.equal((await adapter.resolveModel('codex', 'm')).defaultMaxTokens, 32768)
+    assert.ok((await call('setProviderSettings', { provider: 'codex', settings: {} })).ok)
+    assert.equal((await adapter.resolveModel('codex', 'm')).defaultMaxTokens, 8_192)
   } finally {
     await runtime.dispose()
-    CodexAdapter.prototype.listOwnModels = originalListOwnModels
     if (previous === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previous
     await rm(home, { recursive: true, force: true })
   }
 })
 
-test('Antigravity registers the real multi-account adapter with provider settings', async () => {
-  const { saveAccountSession, authFilePath, accountKeyOf, listAccounts } = await import('../src/auth/store.js')
-  const home = await mkdtemp(join(tmpdir(), 'antigravity-rpc-'))
+test('Grok RPC exposes catalog context tiers and applies saved contextWindows overrides', async () => {
+  const { catalogStore } = await import('../src/providers/catalog-store.js')
+  const home = await mkdtemp(join(tmpdir(), 'grok-context-rpc-'))
   const previous = process.env.DSH_HOME
   process.env.DSH_HOME = home
   const ctx = new Context()
+  const llm = new LlmRuntime(ctx)
   const adapters = new Map<string, AccountAwareAdapter>()
-  ctx.provide('llm', {
-    registerAdapter: (routes: string[], adapter: AccountAwareAdapter) => {
-      adapters.set(routes[0], adapter)
-      return Object.assign(() => {}, { replace: () => {} })
-    },
-  })
+  const register = llm.registerAdapter.bind(llm)
+  llm.registerAdapter = (routes: string[], adapter: AccountAwareAdapter) => { adapters.set(routes[0], adapter); return register(routes, adapter) }
   const connection = createFakeConnection()
   ctx.provide('connection', connection.connection)
-  const runtime = ctx.plugin(plugin, {
-    providers: ['antigravity'], pool: { enabled: false },
-    models: { antigravity: [{ id: 'm1', inputModalities: ['text', 'image'] }, { id: 'm2', inputModalities: ['text'] }] },
-    antigravity: { clientId: 'configured-client.example.invalid', onboard: false },
-  })
+  ctx.provide('tools', { register: () => () => {} })
+  let runtime: ReturnType<typeof ctx.plugin> | undefined
   try {
-    assert.ok(authFilePath().startsWith(home))
-    for (const account of ['alice', 'bob']) {
-      const session = { accessToken: account, refreshToken: account, expiresAt: Date.now() + 3600_000, projectId: `project-${account}`, account }
-      await saveAccountSession('antigravity', accountKeyOf('antigravity', session), session)
-    }
-    await new Promise(resolve => setTimeout(resolve, 50))
-    assert.ok(connection.registered(), 'the subscriptions-auth Fetch routes were registered')
-    assert.deepEqual((await listAccounts('antigravity')).map(entry => entry.key), ['alice', 'bob'])
-    const adapter = adapters.get('antigravity')!
-    assert.deepEqual((await adapter.listModels('antigravity')).map(model => model.id), ['m1', 'm2'])
-    const call = (endpoint: string, payload: unknown) => connection.handler(endpoint, payload, new AbortController().signal)
-    const catalog = await call('providerSettings', { provider: 'antigravity', force: true })
-    assert.ok(catalog.ok)
-    assert.deepEqual((catalog.value as { models: { id: string }[] }).models.map(model => model.id), ['m1', 'm2'])
-    assert.deepEqual((catalog.value as { tools: string[] }).tools, [])
-    assert.deepEqual((catalog.value as { accounts: unknown[] }).accounts, ['alice', 'bob'].map(key => ({ key, label: key, models: [{ id: 'm1', name: 'm1' }, { id: 'm2', name: 'm2' }] })))
-    assert.equal((await call('setProviderSettings', { provider: 'antigravity', settings: { visibleModels: ['m2'] } })).ok, true)
-    assert.deepEqual((await adapter.listModels('antigravity')).map(model => model.id), ['m2'])
-    assert.equal((await call('setProviderSettings', { provider: 'antigravity', settings: { tools: { image_generate: true } } })).ok, false)
-  } finally {
-    await runtime.dispose()
-    if (previous === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previous
-    await rm(home, { recursive: true, force: true })
-  }
-})
-
-test('the editor catalog carries each model\'s fast capability and its stored speed tier', async () => {
-  // The Settings dialog offers the Speed picker per model, so the row has to
-  // state both whether this route advertises the tier and which tier is stored
-  // for that exact model.
-  const home = await mkdtemp(join(tmpdir(), 'settings-speed-'))
-  const previous = process.env.DSH_HOME
-  const { resetModelDefaultsForTests } = await import('../src/model-defaults.js')
-  await resetModelDefaultsForTests()
-  process.env.DSH_HOME = home
-  const ctx = new Context()
-  ctx.provide('llm', { registerAdapter: () => Object.assign(() => {}, { replace: () => {} }) })
-  const connection = createFakeConnection()
-  ctx.provide('connection', connection.connection)
-  const originalFast = CodexAdapter.prototype.supportsFastTier
-  CodexAdapter.prototype.supportsFastTier = async (model: string) => model === 'm1'
-  const runtime = ctx.plugin(plugin, {
-    providers: ['codex'],
-    pool: { enabled: false },
-    models: { codex: [{ id: 'm1', inputModalities: ['text'] }, { id: 'm2', inputModalities: ['text'] }] },
-  })
-  try {
-    await new Promise(resolve => setTimeout(resolve, 50))
-    if (!connection.registered()) await runtime
-    // The editor catalog lists what the logged-in accounts can serve.
-    await saveAccountSession('codex', 'account', {
-      accessToken: 'token', refreshToken: 'refresh', expiresAt: Date.now() + 3600_000, accountId: 'account', idToken: '',
+    await saveAccountSession('grok', 'grok-user', {
+      accessToken: 'tok',
+      refreshToken: 'ref',
+      expiresAt: Date.now() + 3600_000,
+      tokenEndpoint: 'https://auth.x.ai/oauth2/token',
+      account: 'grok-user@example.com',
     })
+    await catalogStore('grok').save({
+      at: Date.now(),
+      models: [
+        { id: 'grok-4.7', name: 'Grok 4.7', contextWindow: 256_000, contextWindowOptions: [256_000, 500_000] },
+        { id: 'grok-4.3', name: 'Grok 4.3', contextWindow: 256_000 },
+      ],
+    })
+    runtime = ctx.plugin(plugin, { providers: ['grok'], pool: { enabled: false } })
+    await new Promise(resolve => setTimeout(resolve, 50))
     const call = (endpoint: string, payload: unknown) => connection.handler(endpoint, payload, new AbortController().signal)
-    const before = await call('providerSettings', { provider: 'codex' })
-    assert.ok(before.ok)
-    const rows = (before.value as { models: { id: string; fastTier?: boolean; configuredSpeed?: string }[] }).models
-    assert.deepEqual(rows.map(row => [row.id, row.fastTier, row.configuredSpeed]), [
-      ['m1', true, undefined],
-      ['m2', undefined, undefined],
-    ])
-    assert.equal((await call('setSpeed', { provider: 'codex', model: 'm1', tier: 'fast' })).ok, true)
-    const after = await call('providerSettings', { provider: 'codex' })
-    assert.ok(after.ok)
-    const stored = (after.value as { models: { id: string; configuredSpeed?: string }[] }).models
-    assert.equal(stored[0]?.configuredSpeed, 'fast')
-    assert.equal(stored[1]?.configuredSpeed, undefined, 'a sibling model keeps standard routing')
+    const adapter = adapters.get('grok')!
+
+    const initial = await call('providerSettings', { provider: 'grok' })
+    assert.ok(initial.ok)
+    const rows = (initial.value as { models: { id: string; defaultContextWindow?: number; maxContextWindow?: number; contextWindowOptions?: number[] }[] }).models
+    const g47 = rows.find(row => row.id === 'grok-4.7')
+    const g43 = rows.find(row => row.id === 'grok-4.3')
+    assert.deepEqual(g47 && { default: g47.defaultContextWindow, max: g47.maxContextWindow, options: g47.contextWindowOptions }, {
+      default: 256_000, max: 500_000, options: [256_000, 500_000],
+    })
+    assert.deepEqual(g43 && { default: g43.defaultContextWindow, max: g43.maxContextWindow, options: g43.contextWindowOptions }, {
+      default: 256_000, max: 256_000, options: undefined,
+    })
+    assert.equal((await adapter.resolveModel('grok', 'grok-4.7')).context?.contextWindow, 256_000)
+
+    assert.equal((await call('setProviderSettings', { provider: 'grok', settings: { contextWindows: { 'grok-4.7': 500_000 } } })).ok, true)
+    assert.equal((await adapter.resolveModel('grok', 'grok-4.7')).context?.contextWindow, 500_000)
+    assert.equal((await call('setProviderSettings', { provider: 'grok', settings: { contextWindows: { 'grok-4.7': 0 } } })).ok, false)
+    assert.equal((await call('setProviderSettings', { provider: 'grok', settings: {} })).ok, true)
+    assert.equal((await adapter.resolveModel('grok', 'grok-4.7')).context?.contextWindow, 256_000)
   } finally {
-    await runtime.dispose()
-    CodexAdapter.prototype.supportsFastTier = originalFast
-    await resetModelDefaultsForTests()
+    await runtime?.dispose()
     if (previous === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previous
     await rm(home, { recursive: true, force: true })
   }

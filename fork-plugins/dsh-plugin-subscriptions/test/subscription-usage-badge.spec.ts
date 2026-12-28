@@ -2,53 +2,120 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { registerHooks } from 'node:module'
-// The host primitives ship CSS modules; Node needs only their empty class map
-// for these pure-logic / server-render tests, not a browser stylesheet loader.
-const css = registerHooks({ load(url, context, nextLoad) {
-  return url.endsWith('.css')
-    ? { format: 'module', source: 'export default {}', shortCircuit: true }
-    : nextLoad(url, context)
-} })
-const { AccountWindows, compactSegment, previewWindows,
-  collapsedDisplays, expandedDisplays, windowLabel } = await import('../src/client/SubscriptionUsageBadge.js')
-const { usageCacheNote } = await import('../src/client/SubscriptionsSection.js')
-const { modelSelectionSource } = await import('../src/client/SpeedSelect.js')
-css.deregister()
+import './host-ui-hook.js'
+import { PartialArguments } from '@deepseek-ai/dsh-util-values'
+const { AccountUsageDetails, AccountWindows, CodexExhaustionNotice, compactSegment, createCurrentModelReader, enabledBadgeRoster, previewWindows,
+  collapsedDisplays, expandedDisplays, retainSubscriptionSelection, SubscriptionUsageBadge, usageBadgeIcon, compactQuotaRows, budgetTargetRemaining, budgetTargetTone, compactQuotaColor } = await import('../src/client/SubscriptionUsageBadge.js')
+const { ImageGenerateToolview } = await import('../src/client/ImageGenerateToolview.js')
+const { VideoGenerateToolview } = await import('../src/client/VideoGenerateToolview.js')
+const { latestSubagentSubscriptionModel, SubagentSubscriptionUsageBadge } =
+  await import('../src/client/SubagentSubscriptionUsageBadge.js')
 import type { ProviderUsageDisplay } from '../src/client/SubscriptionUsageBadge.js'
 import type { UsageWindow } from '../src/client/SubscriptionsSection.js'
-import { formatDateTime } from '../src/client/format.js'
-import { errorLine, withActionError, withPollError } from '../src/client/provider-errors.js'
 import { en, zh } from '../src/client/locales.js'
 
-/** Dictionary-bound translator with `{name}` substitution, as the locale seat supplies it. */
-function translateFrom(dictionary: Record<keyof typeof en, string>) {
-  return (key: keyof typeof en, params?: Record<string, unknown>): string =>
-    dictionary[key].replace(/\{(\w+)\}/g, (_, name: string) => String(params?.[name] ?? ''))
-}
+test('media tool views render the preparing phase before arguments are available', () => {
+  for (const [Component, name] of [[ImageGenerateToolview, 'image_generate'], [VideoGenerateToolview, 'video_generate']] as const) {
+    // `args` is required on every tool-call head since DSH 0.2.1-rc.2; EMPTY is
+    // the honest view for a call whose arguments have not arrived yet.
+    const block = {
+      phase: 'preparing' as const, callId: 'media-call', name, turn: 0, step: 0, time: 0,
+      subCalls: [], args: PartialArguments.EMPTY,
+    }
+    const html = renderToStaticMarkup(createElement(Component, { block }))
+    assert.ok(html.includes(name))
+  }
+})
+
+test('media views observe streaming prompt updates and settled arguments', () => {
+  for (const [Component, name] of [[ImageGenerateToolview, 'image_generate'], [VideoGenerateToolview, 'video_generate']] as const) {
+    const args = new PartialArguments()
+    const block = { phase: 'preparing' as const, callId: 'media-call', name, turn: 0, step: 0, time: 0, subCalls: [], args }
+    const render = () => renderToStaticMarkup(createElement(Component, { block }))
+    assert.match(render(), new RegExp(name))
+    args.append('{"prompt":"Hello')
+    assert.equal(args.refresh(), true)
+    assert.match(render(), /Hello/)
+    args.append(' world","referenceImages":[{},{}]}')
+    assert.equal(args.refresh(), true)
+    assert.match(render(), /Hello world/)
+    if (name === 'image_generate') assert.match(render(), /\(2 ref\)/)
+    const settled = { kind: 'tool-result' as const, seq: 1, time: 0, callId: 'media-call', name,
+      args: PartialArguments.fromObject({ prompt: 'Finished', referenceImages: [{}, {}] }),
+      call: null, callTime: null, content: [], subCalls: [], isError: false }
+    assert.match(renderToStaticMarkup(createElement(Component, { block: settled })), /Finished/)
+  }
+})
+
+test('media views support legacy calls without argument views', () => {
+  for (const [Component, name] of [[ImageGenerateToolview, 'image_generate'], [VideoGenerateToolview, 'video_generate']] as const) {
+    const raw = JSON.stringify({ prompt: 'Legacy prompt', referenceImages: [{}, {}] })
+    const start = { phase: 'start', callId: 'legacy', name, turn: 0, step: 0, time: 0, subCalls: [], argsRaw: raw }
+    const result = { kind: 'tool-result', seq: 1, time: 0, callId: 'legacy', name,
+      call: { name, argsRaw: raw }, callTime: 0, content: [], subCalls: [], isError: false }
+    for (const legacy of [start, result]) {
+      const block = legacy as unknown as NonNullable<Parameters<typeof ImageGenerateToolview>[0]['block']>
+      const html = renderToStaticMarkup(createElement(Component, { block }))
+      assert.match(html, /Legacy prompt/)
+      if (name === 'image_generate') assert.match(html, /\(2 ref\)/)
+    }
+    const malformed = { ...start, argsRaw: 'invalid raw\nsecond line' } as unknown as NonNullable<Parameters<typeof ImageGenerateToolview>[0]['block']>
+    assert.match(renderToStaticMarkup(createElement(Component, { block: malformed })), /invalid raw/)
+  }
+})
 
 const windows: UsageWindow[] = Array.from({ length: 60 }, (_, i) => ({
   kind: 'other', scope: `gemini-model-${i}`, usedPercent: i,
 }))
-function display(provider: ProviderUsageDisplay['provider'] = 'antigravity', values = windows): ProviderUsageDisplay {
-  return { provider, name: provider === 'antigravity' ? 'Antigravity' : 'Codex', accounts: [
+function display(provider: ProviderUsageDisplay['provider'] = 'grok', values = windows): ProviderUsageDisplay {
+  return { provider, name: provider === 'grok' ? 'Grok' : 'Codex', accounts: [
     { key: 'default', isDefault: true, windows: values },
   ] }
 }
 
-test('Antigravity compact readout selects exact current model, not the entire catalog', () => {
-  const d = display('antigravity', [...windows, { kind: 'weekly', scope: 'gemini-model-59', usedPercent: 81 }])
-  assert.equal(compactSegment(d, 'gemini-model-59'), 'Antigravity Window 59% · Weekly 81%')
-  assert.equal(compactSegment(d), 'Antigravity 60 model quotas')
-  assert.equal(compactSegment(d, 'missing'), 'Antigravity Current model quota unavailable')
-  assert.ok(compactSegment(d, 'gemini-model-1').length < 60)
+test('Codex exhaustion notice renders localized credits and reset guidance only for all displayed exhausted accounts', () => {
+  const d = display('codex', [{ kind: 'weekly', usedPercent: 100 }])
+  d.accounts.push({ key: 'second', isDefault: false, windows: [{ kind: 'session', usedPercent: 105 }] })
+  for (const dictionary of [en, zh]) {
+    const translate = (key: keyof typeof en) => dictionary[key]
+    const render = () => renderToStaticMarkup(createElement(CodexExhaustionNotice, { display: d, translate }))
+    assert.match(render(), /role="status"/)
+    assert.ok(render().includes(dictionary.usageBadgeAllCodexExhausted))
+    d.accounts[0]!.usage = { supported: true, credits: { hasCredits: true, unlimited: false, balance: '12.5' } }
+    assert.ok(render().includes(dictionary.usageBadgeCodexCreditsFallback))
+    assert.ok(!render().includes(dictionary.usageBadgeAllCodexExhausted))
+    d.accounts[0]!.usage = { supported: true, credits: { hasCredits: true, unlimited: false, balance: '0' } }
+    assert.ok(render().includes(dictionary.usageBadgeAllCodexExhausted))
+    delete d.accounts[0]!.usage
+    d.accounts[1]!.windows[0]!.usedPercent = 99.99
+    assert.equal(render(), '', 'do not treat rounded 100% as exhaustion')
+    d.accounts[1]!.windows[0]!.usedPercent = Infinity
+    assert.equal(render(), '', 'non-finite telemetry is unknown, not exhaustion')
+    d.accounts[1]!.windows = []
+    assert.equal(render(), '', 'unknown usage is not known exhaustion')
+    d.accounts[1]!.windows = [{ kind: 'session', usedPercent: 105 }]
+  }
+  assert.equal(renderToStaticMarkup(createElement(CodexExhaustionNotice, {
+    display: display('claude', [{ kind: 'weekly', usedPercent: 100 }]), translate: key => en[key],
+  })), '')
 })
 
-test('compact summary uses default account and preserves bounded non-Antigravity windows', () => {
+test('the compact readout drops window labels, freshness, overflow and credits', () => {
+  const d = display('codex', [{ kind: 'session', usedPercent: 13 }, { kind: 'weekly', usedPercent: 25 }])
+  d.accounts[0]!.usage = { supported: true, stale: true, fetchedAt: 1, credits: { hasCredits: true, unlimited: false, balance: '12.5' } }
+  const label = compactSegment(d)
+  assert.equal(label, 'Codex · 13% used / 25% used')
+  assert.doesNotMatch(label, /Default account|Listed account|stale|credits|\+/)
+  assert.ok(compactSegment(display('codex')).length < 40, 'a long catalogue never widens the pill')
+})
+
+test('compact summary counts signed-in accounts without aggregating their percentages', () => {
   const d = display('codex', [{ kind: 'session', usedPercent: 13 }, { kind: 'weekly', usedPercent: 25 }])
   d.accounts.unshift({ key: 'other', isDefault: false, windows: [{ kind: 'session', usedPercent: 99 }] })
-  assert.equal(compactSegment(d), 'Codex 5h 13% · Wk 25%')
-  assert.ok(compactSegment(display('codex')).endsWith('+58'))
+  assert.equal(compactSegment(d), 'Codex · 2 signed-in accounts')
+  assert.equal(compactSegment(display('codex', [
+    { kind: 'session', usedPercent: 13 }, { kind: 'weekly', usedPercent: 25 }, { kind: 'weekly', usedPercent: 40 },
+  ])), 'Codex · 13% used / 25% used', 'extra windows are counted in the dialog, never on the pill')
 })
 
 test('preview promotes current-model windows without losing, merging, or mutating data', () => {
@@ -65,7 +132,8 @@ test('preview promotes current-model windows without losing, merging, or mutatin
 
 test('rendered account keeps other windows in a closed native disclosure with localized labels', () => {
   for (const dictionary of [en, zh]) {
-    const translate = translateFrom(dictionary)
+    const translate = (key: keyof typeof en, params?: Record<string, unknown>) =>
+      dictionary[key].replace(/\{(\w+)\}/g, (_, name: string) => String(params?.[name] ?? ''))
     const html = renderToStaticMarkup(createElement(AccountWindows, { windows, model: 'gemini-model-59', translate }))
     assert.ok(html.includes('<details'))
     assert.ok(!html.includes('open=""'))
@@ -76,93 +144,240 @@ test('rendered account keeps other windows in a closed native disclosure with lo
   }
 })
 
-test('window labels and remaining time come from the dictionary in both languages', () => {
-  // A 30-second buffer keeps the minute and hour buckets stable while the test runs.
-  const resetIn = (offsetMs: number): UsageWindow => ({ kind: 'other', usedPercent: 0, resetsAt: Date.now() + offsetMs })
-  for (const [dictionary, expected] of [
-    [en, { session: '5h', weekly: 'Wk', other: 'W', days: '6d18h', hours: '1h30m', minutes: '1m' }],
-    [zh, { session: '5小时', weekly: '每周', other: '窗口', days: '6天18小时', hours: '1小时30分钟', minutes: '1分钟' }],
-  ] as const) {
-    const t = translateFrom(dictionary)
-    assert.equal(windowLabel({ kind: 'session', usedPercent: 0 }, t), expected.session)
-    assert.equal(windowLabel({ kind: 'weekly', usedPercent: 0 }, t), expected.weekly)
-    assert.equal(windowLabel({ kind: 'other', usedPercent: 0 }, t), expected.other)
-    assert.equal(windowLabel({ kind: 'other', scope: 'Opus', usedPercent: 0 }, t), 'Opus')
-    assert.equal(windowLabel(resetIn((6 * 24 * 3600 + 18 * 3600) * 1000 + 30_000), t), expected.days)
-    assert.equal(windowLabel(resetIn(90 * 60_000 + 30_000), t), expected.hours)
-    assert.equal(windowLabel(resetIn(30_000), t), expected.minutes)
+test('expanded badge renders Kimi and Qwen balances, monthly labels and the Qwen link prompt', () => {
+  for (const dictionary of [en, zh]) {
+    const translate = (key: keyof typeof en, params?: Record<string, unknown>) =>
+      dictionary[key].replace(/\{(\w+)\}/g, (_, name: string) => String(params?.[name] ?? ''))
+    const monthly = { kind: 'other', usedPercent: 25, durationMs: 30 * 24 * 60 * 60_000 } as const
+    const html = renderToStaticMarkup(createElement(AccountWindows, {
+      windows: [monthly, { ...monthly, label: 'Code' }], model: 'k3', translate,
+    }))
+    assert.ok(html.includes(`>${dictionary.usageMonthly}</dt>`))
+    assert.ok(html.includes(`>${dictionary.usageMonthly} · Code</dt>`))
+    const kimi = renderToStaticMarkup(createElement(AccountUsageDetails, {
+      provider: 'kimi', failed: false, translate,
+      usage: { supported: true, credits: { hasCredits: true, unlimited: false, balance: '0.01', unit: 'currency', currency: 'CNY' } },
+    }))
+    assert.ok(kimi.includes(translate('balanceCurrency', { balance: '0.01', currency: 'CNY' })))
+    const qwen = renderToStaticMarkup(createElement(AccountUsageDetails, {
+      provider: 'qwen', failed: false, translate,
+      usage: { supported: true, credits: { hasCredits: true, unlimited: false, balance: '800' } },
+    }))
+    assert.ok(qwen.includes(translate('creditsBalance', { balance: '800' })))
+    const unlinked = renderToStaticMarkup(createElement(AccountUsageDetails, {
+      provider: 'qwen', failed: false, translate, usage: { supported: false },
+    }))
+    assert.ok(unlinked.includes(dictionary.qwenQuotaShort))
   }
 })
 
 test('provider ordering stays independent from model-window filtering', () => {
   const all = [display('codex'), display()]
-  assert.deepEqual(collapsedDisplays(all, 'antigravity'), [all[1]])
-  assert.deepEqual(expandedDisplays(all, 'antigravity'), [all[1], all[0]])
-  assert.deepEqual(collapsedDisplays(all, undefined), all)
+  assert.deepEqual(collapsedDisplays(all, 'grok'), [all[1]])
+  assert.deepEqual(expandedDisplays(all, 'grok'), [all[1], all[0]])
+  assert.deepEqual(collapsedDisplays(all, undefined), [])
+  assert.deepEqual(collapsedDisplays(all, 'deepseek'), [])
+  assert.deepEqual(collapsedDisplays(all, 'google-ai-ultra'), [])
 })
 
-test('an action failure stays readable after the status refresh that follows it', () => {
-  // A failed action refreshes the page immediately, and a successful refresh
-  // clears what a failed poll left; the action's own message must survive that
-  // refresh or the user never sees it. These are the transitions the section
-  // applies, in the order it applies them.
-  let state = withActionError({}, 'claude', 'logout failed')
-  state = withPollError(state, 'claude', undefined)
-  assert.equal(errorLine(state, 'claude'), 'logout failed')
-  // A failed poll for another provider leaves it alone too.
-  state = withPollError(state, 'codex', 'status unavailable')
-  assert.equal(errorLine(state, 'claude'), 'logout failed')
-  assert.equal(errorLine(state, 'codex'), 'status unavailable')
-  // The action's line outranks the poll's, and the next action clears it.
-  state = withPollError(state, 'claude', 'status unavailable')
-  assert.equal(errorLine(state, 'claude'), 'logout failed')
-  state = withActionError(state, 'claude', undefined)
-  assert.equal(errorLine(state, 'claude'), 'status unavailable')
-  state = withPollError(state, 'claude', undefined)
-  assert.equal(errorLine(state, 'claude'), undefined)
-  assert.equal(errorLine(state, 'codex'), 'status unavailable')
+test('a non-subscription model clears the badge instead of keeping the last subscription', () => {
+  const codex = { provider: 'codex', model: 'gpt-test' }
+  const grok = { provider: 'grok', model: 'gemini-model-59' }
+  const api = { provider: 'deepseek', model: 'deepseek-chat' }
+  assert.equal(retainSubscriptionSelection(undefined, api), undefined)
+  assert.equal(retainSubscriptionSelection(undefined, undefined), undefined)
+  assert.equal(retainSubscriptionSelection(undefined, codex), codex)
+  assert.equal(retainSubscriptionSelection(codex, api), undefined, 'an API model drops the pill')
+  assert.equal(retainSubscriptionSelection(codex, grok), grok)
+  assert.equal(retainSubscriptionSelection(grok, api), undefined, 'switching away from a subscription drops the pill')
+  assert.equal(retainSubscriptionSelection(grok, undefined), grok, 'an unreadable model keeps the pill instead of flickering')
+  assert.deepEqual(collapsedDisplays([display('codex'), display()], retainSubscriptionSelection(grok, api)?.provider).map(d => d.provider), [])
+  assert.deepEqual(collapsedDisplays([display('codex')], grok.provider), [])
+  assert.deepEqual(collapsedDisplays([display('codex'), display('grok')], retainSubscriptionSelection(grok, undefined)?.provider).map(d => d.provider), ['grok'])
 })
 
-test('the badge reads the session model from the shared directory source, not by asking', () => {
-  // The source is a projection over ui-model-selection's own directory store: no
-  // RPC, and the snapshot reference only moves when the selection does.
-  const one = { provider: 'antigravity', model: 'one' }
-  let current: { provider: string; model: string } | null = one
-  const source = modelSelectionSource({
-    store: { getSnapshot: () => ({ current }), subscribe: () => () => {} },
-    load: async () => ({ current }),
-  })
-  assert.equal(source.getSnapshot(), one)
-  const two = { provider: 'antigravity', model: 'two' }
-  current = two
-  assert.equal(source.getSnapshot(), two)
-  current = null
-  assert.equal(source.getSnapshot(), null)
+test('data icon supports both DSH export names without requiring either named import', () => {
+  const modern = () => createElement('svg', { 'data-version': 'modern' })
+  const legacy = () => createElement('svg', { 'data-version': 'legacy' })
+  assert.equal(usageBadgeIcon({ IconDataOutlineRegular: modern, IconDataOutline16: legacy }), modern)
+  assert.equal(usageBadgeIcon({ IconDataOutlineRegular: modern }), modern)
+  assert.equal(usageBadgeIcon({ IconDataOutline16: legacy }), legacy)
+  assert.match(renderToStaticMarkup(createElement(usageBadgeIcon({ IconDataOutlineRegular: modern }))), /data-version="modern"/)
+  assert.equal(renderToStaticMarkup(createElement(usageBadgeIcon({}))), '')
 })
 
-test('cached usage missing is stated as missing, never as zero percent', () => {
-  for (const dictionary of [en, zh]) {
-    const t = translateFrom(dictionary)
-    const missing = usageCacheNote({
-      usage: { supported: true, windows: [], cache: { state: 'missing' } },
-    }, t)
-    assert.ok(missing?.includes(t('usageCacheMissing')))
-    // A stale or failed revalidation keeps the last known windows on the line.
-    const stale = usageCacheNote({
-      usage: { supported: true, windows, cache: { state: 'stale', observedAt: 1_700_000_000_000 } },
-    }, t)
-    assert.ok(stale?.includes(t('usageCacheUpdated', { date: formatDateTime(t, 1_700_000_000_000) })))
-    assert.ok(stale?.includes(t('usageCacheStale')))
-    assert.ok(usageCacheNote({ usage: { supported: true, windows, cache: { state: 'error', error: 'quota/read-failed', retryAt: Date.now() + 60_000 } } }, t)
-      ?.includes(t('usageCacheFailed', { message: 'quota/read-failed' })))
-    const detailed = usageCacheNote({
-      usage: {
-        supported: true,
-        windows,
-        cache: { state: 'error', error: 'unauthorized', status: 401, code: 'invalid_grant' },
-      },
-    }, t)
-    assert.ok(detailed?.includes('HTTP 401 invalid_grant'))
-    assert.equal(usageCacheNote(undefined, t), undefined)
+test('model reader observes switches within the same provider and handles missing directories', async () => {
+  let model = 'one'
+  const read = createCurrentModelReader(() => ({ directoryFor: sessionId => {
+    assert.equal(sessionId, 'session')
+    return { load: async () => ({ current: { provider: 'grok', model } }) }
+  } }), 'session')
+  assert.deepEqual(await read(), { provider: 'grok', model: 'one' })
+  model = 'two'
+  assert.deepEqual(await read(), { provider: 'grok', model: 'two' })
+  assert.equal(await createCurrentModelReader(() => undefined, 'session')(), undefined)
+  assert.equal(await createCurrentModelReader(() => ({ directoryFor: () => ({ load: async () => ({ current: null }) }) }), 'session')(), undefined)
+})
+
+test('the compact readout keeps the percentage mode and unknown values, and leaves source detail to the dialog', () => {
+  const d = display('claude', [{ kind: 'weekly', scope: 'Opus', usedPercent: 28 }])
+  d.name = 'Claude'
+  d.accounts[0]!.isDefault = false
+  d.accounts[0]!.usage = { supported: true, stale: true, fetchedAt: 1 }
+  assert.equal(compactSegment(d, undefined, 'remaining'), 'Claude · 72% remaining')
+  d.accounts[0]!.windows[0]!.usedPercent = NaN
+  assert.equal(compactSegment(d, undefined, 'remaining'), 'Claude · Unknown quota')
+  assert.doesNotMatch(compactSegment(d, undefined, 'remaining'), /100%/)
+  d.accounts.push({ key: 'unknown', isDefault: false, windows: [] })
+  assert.match(compactSegment(d), /2 signed-in accounts/)
+  assert.doesNotMatch(compactSegment(d), /%/)
+})
+
+function turnTail(anchorSeq: number, routes: { provider: string; model: string }[] | undefined) {
+  return { kind: 'turn-tail', anchorSeq, data: { tokenUsage: { routes } } }
+}
+
+const previousRoute = { provider: 'claude', model: 'claude-opus-5-5' }
+const latestRoute = { provider: 'dsh-opencode-go', model: 'deepseek-v4.1-flash' }
+
+test('subagent badge uses the last route of the highest-sequence turn-tail regardless of node order', () => {
+  const nodes = [
+    turnTail(200, [previousRoute, latestRoute]),
+    { ...turnTail(300, [previousRoute]), kind: 'message' },
+    turnTail(100, [previousRoute]),
+  ]
+  assert.deepEqual(latestSubagentSubscriptionModel({ nodes: { values: () => nodes } }), latestRoute)
+})
+
+test('missing or empty route fields never fall back to an earlier route or turn', () => {
+  assert.equal(latestSubagentSubscriptionModel(null), undefined)
+  for (const routes of [undefined, [], [previousRoute, { ...latestRoute, provider: '' }],
+    [previousRoute, { ...latestRoute, model: '' }]]) {
+    const nodes = [turnTail(1, [previousRoute]), turnTail(2, routes)]
+    assert.equal(latestSubagentSubscriptionModel({ nodes: { values: () => nodes } }), undefined)
   }
+})
+
+function renderHeader(subagent: object | null | undefined, origin: string) {
+  const selections: unknown[] = []
+  const props = {
+    sessionId: 'session',
+    useSession: (select: (snapshot: unknown) => unknown) => select({ subagent }),
+    useSessions: (select: (state: unknown) => unknown) => select({ byId: { session: { origin } } }),
+    useConversation: (select: (state: unknown) => unknown) => {
+      const chat = { nodes: { values: () => [turnTail(1, [previousRoute])] } }
+      const key = select({ views: new Map([['chat', chat]]) })
+      selections.push(key)
+      return key
+    },
+  } as unknown as Parameters<typeof SubagentSubscriptionUsageBadge>[0]
+  const html = renderToStaticMarkup(createElement(SubagentSubscriptionUsageBadge, props))
+  return { html, selections }
+}
+
+test('root headers skip the conversation hook on current and older hosts', () => {
+  for (const subagent of [null, undefined]) {
+    assert.deepEqual(renderHeader(subagent, 'root'), { html: '', selections: [] })
+  }
+})
+
+test('addressed and listed subagents mount the inner badge with a primitive route selector', () => {
+  for (const { selections } of [renderHeader({}, 'root'), renderHeader(undefined, 'subagent')]) {
+    assert.equal(selections.length, 1)
+    assert.equal(typeof selections[0], 'string')
+  }
+})
+
+test('an invisible badge reserves a seat only in the composer dock', () => {
+  assert.equal(renderToStaticMarkup(createElement(SubscriptionUsageBadge, { headerPlacement: true })), '')
+  assert.match(renderToStaticMarkup(createElement(SubscriptionUsageBadge, {})), /<span[^>]*aria-hidden/)
+})
+
+test('Compact rows show only the default account shared windows as remaining quotas', () => {
+  const d = display('claude', [
+    { kind: 'weekly', usedPercent: 57, resetsAt: 1_900_000_000_000 },
+    { kind: 'session', usedPercent: 25, resetsAt: 1_800_000_000_000 },
+    { kind: 'weekly', scope: 'Fable', usedPercent: 9 },
+  ])
+  d.accounts.unshift({ key: 'other', isDefault: false,
+    windows: [{ kind: 'session', usedPercent: 99 }, { kind: 'weekly', usedPercent: 100 }] })
+  assert.deepEqual(compactQuotaRows(d), [
+    { kind: 'session', shortLabel: '5h', usedPercent: 25, remainingPercent: 75, resetsAt: 1_800_000_000_000 },
+    { kind: 'weekly', shortLabel: '7d', usedPercent: 57, remainingPercent: 43, resetsAt: 1_900_000_000_000 },
+  ])
+  assert.deepEqual(compactQuotaRows(display('google-ai-ultra', [{ kind: 'weekly', scope: 'Gemini', usedPercent: 20 }])), [])
+  assert.deepEqual(compactQuotaRows(display('codex', [{ kind: 'session', usedPercent: 110 }, { kind: 'weekly', usedPercent: -4 }])), [
+    { kind: 'session', shortLabel: '5h', usedPercent: 100, remainingPercent: 0 },
+    { kind: 'weekly', shortLabel: '7d', usedPercent: 0, remainingPercent: 100 },
+  ])
+})
+
+test('compact bars exclude nonstandard durations before picking a shared window', () => {
+  const hour = 3600_000
+  const d = display('kimi', [
+    { kind: 'session', durationMs: 2 * hour, usedPercent: 12 },
+    { kind: 'weekly', durationMs: 14 * 24 * hour, usedPercent: 34 },
+    { kind: 'session', durationMs: 0, usedPercent: 11 },
+    { kind: 'weekly', durationMs: NaN, usedPercent: 22 },
+  ])
+  assert.deepEqual(compactQuotaRows(d), [])
+  d.accounts[0]!.windows.push(
+    { kind: 'session', durationMs: 5 * hour - 1_000, usedPercent: 56 },
+    { kind: 'weekly', durationMs: 7 * 24 * hour, usedPercent: 78 },
+  )
+  assert.deepEqual(compactQuotaRows(d).map(row => [row.shortLabel, row.usedPercent]), [['5h', 56], ['7d', 78]])
+  d.accounts[0]!.isDefault = false
+  assert.deepEqual(compactQuotaRows(d), [], 'never describe a listed account as the default')
+})
+
+test('compact bars retain usage without a budget target after expiry or refresh failure', () => {
+  const now = 2_000_000_000_000
+  const d = display('codex', [{ kind: 'session', usedPercent: 65, resetsAt: now + 2 * 3600_000 }])
+  const account = d.accounts[0]!
+  account.usage = { supported: true, staleAt: now + 300_000 }
+  assert.equal(compactQuotaRows(d, now)[0]?.target, 40)
+  assert.equal(compactQuotaRows(d)[0]?.target, undefined, 'disabled')
+  assert.equal(compactQuotaRows(d, now + 300_000)[0]?.target, undefined, 'expired before the next poll')
+  for (const flags of [{ stale: true }, { refreshFailed: true }]) {
+    account.usage = { supported: true, ...flags }
+    const row = compactQuotaRows(d, now + 3600_000)[0]!
+    assert.equal(row.remainingPercent, 35)
+    assert.equal(row.target, undefined)
+  }
+  account.usage = { supported: true }
+  account.loadFailed = true
+  assert.equal(compactQuotaRows(d, now)[0]?.target, undefined)
+  account.loadFailed = false
+  assert.equal(compactQuotaRows(d, now + 3600_000)[0]?.target, 20, 'recovered')
+})
+
+test('budget line tracks elapsed time within the reset duration, hiding invalid resets', () => {
+  const hour = 3600_000
+  const now = 2_000_000_000_000
+  assert.equal(budgetTargetRemaining({ kind: 'session', resetsAt: now + 2.5 * hour }, now), 50)
+  assert.equal(budgetTargetRemaining({ kind: 'weekly', resetsAt: now + 3.5 * 24 * hour }, now), 50)
+  assert.equal(budgetTargetRemaining({ kind: 'session', resetsAt: now + hour, durationMs: 2 * hour }, now), 50)
+  assert.equal(budgetTargetRemaining({ kind: 'session', resetsAt: now + 5 * hour }, now), 100)
+  assert.equal(budgetTargetRemaining({ kind: 'session', resetsAt: now }, now), 0)
+  assert.equal(budgetTargetRemaining({ kind: 'session' }, now), undefined)
+  assert.equal(budgetTargetRemaining({ kind: 'session', resetsAt: now - 1 }, now), undefined)
+  assert.equal(budgetTargetRemaining({ kind: 'session', resetsAt: now + 6 * hour }, now), undefined)
+  assert.equal(budgetTargetRemaining({ kind: 'session', resetsAt: now + hour, durationMs: 0 }, now), undefined)
+})
+
+test('budget marker tone is white when safe, orange when near, red when over', () => {
+  assert.equal(budgetTargetTone(75, 60), 'safe')
+  assert.equal(budgetTargetTone(70.01, 60), 'safe')
+  assert.equal(budgetTargetTone(70, 60), 'near')
+  assert.equal(budgetTargetTone(60, 60), 'near')
+  assert.equal(budgetTargetTone(59.999, 60), 'over')
+  assert.equal(budgetTargetTone(40, 50), 'over')
+})
+
+test('compact quota fill uses no green and bright warning colors', () => {
+  assert.equal(compactQuotaColor(100), '#cbd5e1')
+  assert.equal(compactQuotaColor(60), '#cbd5e1')
+  assert.equal(compactQuotaColor(40), '#ffda24')
+  assert.equal(compactQuotaColor(20), '#ffaa00')
+  assert.equal(compactQuotaColor(0), '#ff244c')
 })

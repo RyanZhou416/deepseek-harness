@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { WebRuntime } from '@deepseek-ai/dsh-web'
+import type { WebRuntimeConfig } from '@deepseek-ai/dsh-web'
 import { Context } from '@deepseek-ai/cordis'
 import {
   CODEX_SEARCH_MODEL,
@@ -8,19 +9,25 @@ import {
   CodexWebSearchProvider,
   normalizeCodexSearchResponse,
 } from '../src/providers/codex-search.js'
-import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { CodexSession } from '../src/auth/store.js'
 
 const session: CodexSession = {
   accessToken: 'secret', refreshToken: 'refresh', expiresAt: Date.now() + 60_000, accountId: 'acct-1',
 }
 
+/**
+ * DSH 0.2.1-rc.2 takes the runtime's provider overrides as `Volatile` refs.
+ * Both answering `undefined` pins no provider, so selection falls to the seam's
+ * auto-select rule (one usable provider wins, several are ambiguous), which is
+ * the behaviour these cases exercise.
+ */
+function autoSelectConfig(): WebRuntimeConfig {
+  return { searchProvider: { get: () => undefined }, fetchProvider: { get: () => undefined } }
+}
+
 function provider(fetchFn: typeof fetch, sessionFn = async () => session) {
   return new CodexWebSearchProvider({
     tokens: { session: sessionFn }, fetchFn, requestId: () => 'request-1', retryBaseMs: 0,
-    // DSH's probe is synchronous and the plugin answers it from a cached account flag;
-    // these tests exercise the provider, so a resolvable account is the precondition.
-    hasAccount: () => true,
   })
 }
 
@@ -59,7 +66,7 @@ test('Codex Web Search sends the standalone contract and normalizes citations', 
 
 test('DSH WebRuntime caps Codex sources for the native web_search tool', async () => {
   const ctx = new Context()
-  const web = new WebRuntime(ctx, { searchProvider: { get: () => undefined }, fetchProvider: { get: () => undefined } })
+  const web = new WebRuntime(ctx, autoSelectConfig())
   web.registerSearchProvider(provider(async () => new Response(JSON.stringify({ output: 'ok', results: [
     { url: 'https://example.com/1' }, { url: 'https://example.com/2' },
   ] }))))
@@ -86,24 +93,11 @@ test('Codex Web Search retries transient failures but not rate limits', async ()
   assert.equal(attempts, 1)
 })
 
-test('Codex Web Search reports a login problem only for credential failures', async () => {
+test('Codex Web Search fails before dispatch without authentication', async () => {
   let fetched = false
-  const loggedOut = provider(
-    async () => { fetched = true; return new Response() },
-    async () => { throw new LlmError('not logged in', 'MISSING_CREDENTIAL') },
-  )
-  await assert.rejects(loggedOut.search({ query: 'q' }),
+  const search = provider(async () => { fetched = true; return new Response() }, async () => { throw new Error('logged out') })
+  await assert.rejects(search.search({ query: 'q' }),
     (error: unknown) => (error as { code?: string }).code === 'CODEX_AUTH_REQUIRED')
-  assert.equal(fetched, false, 'nothing is dispatched without a credential')
-
-  // A transient failure must surface as itself: telling the user to log in again would be
-  // wrong, and would hide the real cause.
-  const blip = provider(
-    async () => { fetched = true; return new Response() },
-    async () => { throw new LlmError('refresh blip', 'AUTH') },
-  )
-  await assert.rejects(blip.search({ query: 'q' }),
-    (error: unknown) => (error as { code?: string }).code === 'AUTH')
   assert.equal(fetched, false)
 })
 
@@ -121,7 +115,7 @@ test('the Codex web_search switch drives provider availability, not the host too
 
   let enabled = true
   const gated = new CodexWebSearchProvider({
-    tokens: { session: async () => session }, fetchFn, enabled: () => enabled, hasAccount: () => true,
+    tokens: { session: async () => session }, fetchFn, enabled: () => enabled,
   })
   assert.equal(gated.available(), true)
   enabled = false
@@ -131,13 +125,12 @@ test('the Codex web_search switch drives provider availability, not the host too
 
 test('a disabled Codex provider releases the seam instead of holding it', async () => {
   const ctx = new Context()
-  const web = new WebRuntime(ctx, { searchProvider: { get: () => undefined }, fetchProvider: { get: () => undefined } })
+  const web = new WebRuntime(ctx, autoSelectConfig())
   let enabled = false
   web.registerSearchProvider(new CodexWebSearchProvider({
     tokens: { session: async () => session },
     fetchFn: async () => new Response(JSON.stringify({ output: 'codex', results: [] })),
     enabled: () => enabled,
-    hasAccount: () => true,
   }))
   // Sole provider, switched off: the seam reports its own unavailable error
   // rather than running Codex or losing the host's tool.

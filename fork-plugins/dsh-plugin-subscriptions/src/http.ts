@@ -13,11 +13,13 @@
  * The OAuth authorize step opens in the user's browser, which uses the
  * browser/system proxy and is outside this module's reach.
  */
-import { Agent, Dispatcher, ProxyAgent, fetch as undiciFetch, getGlobalDispatcher } from 'undici'
+import { ProxyAgent, fetch as undiciFetch } from 'undici'
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { getDefaultAutoSelectFamilyAttemptTimeout, setDefaultAutoSelectFamilyAttemptTimeout } from 'node:net'
 import { dirname } from 'node:path'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
-import { hostClaudeRoute, hostProxyForScheme, isClaudeEgressDestination, describeHostClaudeRoute } from './transport/host-egress.js'
+import { parseJsonText } from './json-text.js'
+import { detectSystemProxy, mergeBypass, type SystemProxyAuth, type SystemProxyInfo } from './system-proxy.js'
 
 /**
  * undici's own fetch, typed to the DOM fetch signature: its bundled types are
@@ -28,8 +30,15 @@ import { hostClaudeRoute, hostProxyForScheme, isClaudeEgressDestination, describ
 const dispatchFetch = undiciFetch as unknown as typeof fetch
 
 /** Stored proxy configuration (the proxy.json shape). */
-interface ProxyConfig {
-  /** Whether outbound subscription requests route through {@link url}. */
+export interface ProxyConfig {
+  /**
+   * How the proxy is chosen:
+   * - `manual`: use {@link url} exactly as configured.
+   * - `auto`: ask the operating system on every apply; {@link url} is ignored.
+   * - `off`: no plugin proxy; requests use the host's own routing.
+   */
+  mode: ProxyMode
+  /** Whether outbound subscription requests route through a proxy (kept in sync with {@link mode}). */
   enabled: boolean
   /** Proxy origin: `http://host:port` or `https://host:port`. */
   url: string
@@ -41,21 +50,34 @@ interface ProxyConfig {
   bypass: string[]
 }
 
+/** The three ways the plugin can reach the network. */
+export type ProxyMode = 'off' | 'manual' | 'auto'
+
 /** The proxy config as served to the client: secrets replaced by a flag. */
 export interface ProxyConfigView {
+  /** The configured mode; `auto` resolves through the OS on each apply. */
+  mode: ProxyMode
   enabled: boolean
   url: string
   username?: string
   /** Whether a password is stored (the password itself never leaves the host). */
   passwordSet: boolean
   bypass: string[]
+  /** The agent actually in use after resolving {@link mode}. */
+  effectiveUrl?: string
+  /**
+   * The system proxy as last detected, when {@link mode} is `auto`. Credentials
+   * are stripped: the client never receives one.
+   */
+  system?: Omit<SystemProxyInfo, 'auth'>
   /** Last load/apply failure, when the stored config is unusable. */
   error?: string
 }
 
 /** One `proxySet` payload. */
 export interface ProxyInput {
-  enabled: boolean
+  mode?: ProxyMode
+  enabled?: boolean
   url: string
   username?: string
   /** `undefined` keeps the stored password, `null`/`''` clears it. */
@@ -85,49 +107,9 @@ export interface ProxyDraft {
 }
 
 /** Destination the `proxyTest` endpoint probes when none is given. */
-const DEFAULT_PROXY_TEST_URL = 'https://api.x.ai/v1/models'
+export const DEFAULT_PROXY_TEST_URL = 'https://api.x.ai/v1/models'
 /** Probe deadline; a hung proxy must not pin the Settings dialog forever. */
-const DEFAULT_PROXY_TEST_TIMEOUT_MS = 15_000
-
-/**
- * Destinations the `proxyTest` probe accepts: the API hosts this plugin's own traffic
- * uses. The probe answers whether the operator's proxy carries that traffic, and its
- * target arrives from the web client, so a target outside this set would make the
- * endpoint a request proxy for whatever this host can reach. Matching covers the exact
- * host and its subdomains, and ignores case and a terminal DNS root dot.
- */
-const PROBE_DESTINATIONS: readonly string[] = [
-  'api.x.ai', // Grok chat, models, images, videos
-  'auth.x.ai', // Grok OIDC discovery
-  'cli-chat-proxy.grok.com', // Grok CLI catalog and billing
-  'api.anthropic.com', // Claude Messages, usage, profile, files, bootstrap
-  'platform.claude.com', // Claude OAuth token and manual callback
-  'claude.com', // Claude OAuth authorize
-  'chatgpt.com', // Codex responses, models, usage, search
-  'auth.openai.com', // Codex OAuth
-  'api.github.com', // Copilot token exchange and user lookup
-  'github.com', // Copilot device flow
-  'api.githubcopilot.com', // Copilot chat, models, responses
-  'cloudcode-pa.googleapis.com', // Antigravity production API
-  'daily-cloudcode-pa.googleapis.com', // Antigravity default API
-  'oauth2.googleapis.com', // Antigravity token endpoint
-  'www.googleapis.com', // Antigravity userinfo
-  'accounts.google.com', // Antigravity authorize page
-  'api2.cursor.sh', // Cursor chat
-  'cursor.com', // Cursor session and usage
-  'registry.npmjs.org', // Codex client-version lookup
-  'update.code.visualstudio.com', // Copilot VS Code version lookup
-]
-
-/**
- * Whether the proxy probe may reach a destination.
- * @param hostname - The probe target's hostname.
- * @returns true when the hostname is one of {@link PROBE_DESTINATIONS}.
- */
-function isProbeDestination(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/\.+$/u, '')
-  return PROBE_DESTINATIONS.some(entry => host === entry || host.endsWith(`.${entry}`))
-}
+export const DEFAULT_PROXY_TEST_TIMEOUT_MS = 15_000
 
 /**
  * Minimum per-address connect attempt budget for Node's Happy Eyeballs
@@ -138,25 +120,80 @@ function isProbeDestination(hostname: string): boolean {
  */
 export const MIN_CONNECT_ATTEMPT_TIMEOUT_MS = 1500
 
+/**
+ * Raise the process-wide Happy Eyeballs attempt timeout to at least `minMs`.
+ * Never lowers a host-configured value. The setting is per process (there is
+ * no per-dispatcher knob that survives the host's global dispatcher), so the
+ * plugin restores the previous value on dispose.
+ * @param minMs - the floor to enforce.
+ * @returns the value in effect before the call.
+ */
+export function ensureConnectAttemptTimeout(minMs = MIN_CONNECT_ATTEMPT_TIMEOUT_MS): number {
+  const previous = getDefaultAutoSelectFamilyAttemptTimeout()
+  if (previous < minMs) setDefaultAutoSelectFamilyAttemptTimeout(minMs)
+  return previous
+}
+
+/** Restore a value captured by {@link ensureConnectAttemptTimeout}. */
+export function restoreConnectAttemptTimeout(previous: number): void {
+  setDefaultAutoSelectFamilyAttemptTimeout(previous)
+}
 
 /** Disabled configuration: the module state before the first load. */
-const DISABLED: ProxyConfig = { enabled: false, url: '', bypass: [] }
+const DISABLED: ProxyConfig = { mode: 'off', enabled: false, url: '', bypass: [] }
+
+/**
+ * How long an `auto` route stays valid. Re-probing the OS on every request
+ * would spawn a subprocess per fetch; a minute is short enough that starting
+ * or stopping the VPN takes effect without a restart.
+ */
+const AUTO_DETECT_TTL_MS = 60_000
+
+/** The route a config currently resolves to. */
+interface ResolvedRoute {
+  /** Proxy origin in force, absent when requests use host routing. */
+  url?: string | undefined
+  /** Credentials for {@link url}; never serialized to the client. */
+  auth?: SystemProxyAuth
+  /** Bypass entries in force (the config's plus any the OS reports). */
+  bypass: string[]
+  /** The system proxy as detected, for `auto` mode. */
+  system?: SystemProxyInfo
+}
 
 /** Current config; updated by every load/apply/save. */
 let current: ProxyConfig = DISABLED
 /** The live dispatcher, or undefined when proxies are off/errored. */
-let agent: Dispatcher | undefined
+let agent: ProxyAgent | undefined
+/** What {@link current} resolved to; {@link routeAt} is when it was resolved. */
+let route: ResolvedRoute = { bypass: [] }
+let routeAt = 0
+/** Single-flight re-detection of an `auto` route. */
+let routeRefresh: Promise<void> | undefined
+/**
+ * Monotonic epoch bumped whenever the user/disk config changes. In-flight
+ * `auto` refreshes capture the epoch before they probe and discard their
+ * result when it no longer matches, so a save to `off`/`manual` cannot be
+ * overwritten by a stale OS probe.
+ */
+let configGeneration = 0
 /** Last load/apply failure, surfaced by the config view. */
 let configError: string | undefined
 /** One lazy load of the on-disk config (module-import cheap; file read once). */
 let ready: Promise<ProxyConfig> | undefined
+/**
+ * System-proxy probe used by `auto` mode. Tests replace this to inject a
+ * delayed or fixed answer without spawning platform tools.
+ */
+let systemProxyDetect: () => Promise<SystemProxyInfo> = detectSystemProxy
 
 /** Absolute path of the proxy config file. */
-function proxyFilePath(): string {
+export function proxyFilePath(): string {
   return dshHomePath('plugins', 'subscriptions', 'proxy.json')
 }
 
-function errorMessage(error: unknown): string {
+/** The message of a thrown value, for warnings and error results. */
+export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
@@ -168,7 +205,7 @@ function errorMessage(error: unknown): string {
  * 127.0.0.1) fails as an `AggregateError` with an empty message, so its
  * per-address `errors` entries are folded in too.
  */
-function describeFetchError(error: unknown): string {
+export function describeFetchError(error: unknown): string {
   const parts: string[] = []
   let node: unknown = error
   for (let depth = 0; depth < 4 && node !== undefined && node !== null; depth += 1) {
@@ -203,7 +240,7 @@ function withError(error: unknown): void {
  * @param raw - the URL the user configured.
  * @returns the parsed URL (credentials attached by the caller).
  */
-function parseProxyUrl(raw: string): URL {
+export function parseProxyUrl(raw: string): URL {
   let url: URL
   try {
     url = new URL(raw)
@@ -223,7 +260,7 @@ function parseProxyUrl(raw: string): URL {
  * @param entries - configured bypass entries: exact host, plain suffix
  *   (`example.com` also matches `api.example.com`), or `*.example.com`.
  */
-function matchesBypass(hostname: string, entries: readonly string[]): boolean {
+export function matchesBypass(hostname: string, entries: readonly string[]): boolean {
   const host = hostname.toLowerCase()
   for (const raw of entries) {
     let entry = raw.trim().toLowerCase()
@@ -246,10 +283,25 @@ function matchesBypass(hostname: string, entries: readonly string[]): boolean {
   return false
 }
 
+/** Whether a value is one of the three modes. */
+export function isProxyMode(value: unknown): value is ProxyMode {
+  return value === 'off' || value === 'manual' || value === 'auto'
+}
+
+/**
+ * The mode a payload asks for. `mode` wins; a legacy payload that only sends
+ * `enabled` (an older client, or a hand-written proxy.json) still works.
+ */
+function modeOf(input: ProxyInput): ProxyMode {
+  if (isProxyMode(input.mode)) return input.mode
+  return input.enabled === true ? 'manual' : 'off'
+}
+
 /** Validate and normalize one config (throws with a user-facing message). */
 function normalizeConfig(input: ProxyInput): ProxyConfig {
+  const mode = modeOf(input)
   const url = input.url.trim()
-  if (input.enabled && url === '') {
+  if (mode === 'manual' && url === '') {
     throw new Error('a proxy URL is required when the proxy is enabled')
   }
   if (url !== '') parseProxyUrl(url)
@@ -257,7 +309,8 @@ function normalizeConfig(input: ProxyInput): ProxyConfig {
     .map(entry => entry.trim())
     .filter(entry => entry !== '')))
   return {
-    enabled: input.enabled,
+    mode,
+    enabled: mode !== 'off',
     url,
     ...input.username !== undefined && input.username !== '' ? { username: input.username.trim() } : {},
     ...input.password !== undefined && input.password !== '' && input.password !== null ? { password: input.password } : {},
@@ -265,52 +318,124 @@ function normalizeConfig(input: ProxyInput): ProxyConfig {
   }
 }
 
-/** Build the undici agent for a config (throws on an unusable URL). */
-/**
- * The connect options every request through this module carries.
- *
- * They live on the plugin's own agents rather than on the process: raising a
- * Node default changes dialing for the host and for every other provider, and no
- * per-caller restoration stays correct while another holder can be live.
- */
-const CONNECT_OPTIONS = { autoSelectFamilyAttemptTimeout: MIN_CONNECT_ATTEMPT_TIMEOUT_MS } as const
+/** Build the undici agent for a resolved route (throws on an unusable URL). */
+function buildAgent(route: ResolvedRoute): ProxyAgent | undefined {
+  if (route.url === undefined || route.url === '') return undefined
+  const url = parseProxyUrl(route.url)
+  if (route.auth !== undefined) {
+    url.username = route.auth.username
+    url.password = route.auth.password
+  }
+  return new ProxyAgent(url.toString())
+}
 
 /**
- * The dispatcher the process had before this module ran.
- *
- * A host that installs its own dispatcher is routing or gating egress, and it must keep
- * winning: the plugin passes its own only while nothing else has claimed the process.
+ * Map a manual proxy config's `username`/`password` onto the `auth` field
+ * {@link buildAgent} reads. Draft "Test connection" probes must go through
+ * this same path; passing a {@link ProxyConfig} straight to {@link buildAgent}
+ * silently drops credentials.
  */
-const INITIAL_DISPATCHER = getGlobalDispatcher()
+function manualResolvedRoute(cfg: Pick<ProxyConfig, 'url' | 'username' | 'password' | 'bypass'>): ResolvedRoute {
+  const auth = cfg.username === undefined && cfg.password === undefined
+    ? undefined
+    : { username: cfg.username ?? '', password: cfg.password ?? '' }
+  return auth === undefined
+    ? { url: cfg.url, bypass: cfg.bypass }
+    : { url: cfg.url, auth, bypass: cfg.bypass }
+}
 
-/** The agent for direct requests: no proxy, but this module's connect budget. */
-const DIRECT_AGENT = new Agent({ connect: CONNECT_OPTIONS })
+/** Normalize an unsaved manual draft into a {@link ProxyConfig}. */
+function draftManualConfig(draft: ProxyDraft): ProxyConfig {
+  return normalizeConfig({
+    mode: 'manual',
+    enabled: true,
+    url: draft.url,
+    ...draft.username === undefined || draft.username === '' ? {} : { username: draft.username },
+    ...draft.password === undefined || draft.password === '' ? {} : { password: draft.password },
+    bypass: [],
+  })
+}
 
-function buildAgent(cfg: ProxyConfig): Dispatcher {
-  if (!cfg.enabled || cfg.url === '') return DIRECT_AGENT
-  const url = parseProxyUrl(cfg.url)
-  if (cfg.username !== undefined) url.username = cfg.username
-  if (cfg.password !== undefined) url.password = cfg.password
-  return new ProxyAgent({ uri: url.toString(), connect: CONNECT_OPTIONS })
+/**
+ * Resolve a draft manual proxy the same way {@link proxyTestConnection} does
+ * before building its probe agent.
+ * @internal Exported for tests only; not part of the plugin's public surface.
+ */
+export function resolveManualProxyDraft(draft: ProxyDraft): {
+  url: string
+  auth: SystemProxyAuth | undefined
+  bypass: string[]
+} {
+  const route = manualResolvedRoute(draftManualConfig(draft))
+  return {
+    url: route.url ?? '',
+    auth: route.auth,
+    bypass: route.bypass,
+  }
+}
+
+/**
+ * Resolve what a config routes to right now. `manual` answers from the config;
+ * `auto` asks the operating system (and falls back to host routing when the
+ * system has no usable HTTP proxy).
+ */
+async function resolveRoute(cfg: ProxyConfig): Promise<ResolvedRoute> {
+  if (cfg.mode === 'manual') {
+    // Manual credentials belong to the manual proxy only; an `auto` route
+    // carries whatever the OS reports instead.
+    return manualResolvedRoute(cfg)
+  }
+  if (cfg.mode === 'auto') {
+    const system = await systemProxyDetect()
+    if (!system.found || system.url === undefined) {
+      return { bypass: mergeBypass(cfg.bypass, system.bypass), system }
+    }
+    const bypass = mergeBypass(cfg.bypass, system.bypass)
+    return system.auth === undefined
+      ? { url: system.url, bypass, system }
+      : { url: system.url, auth: system.auth, bypass, system }
+  }
+  return { bypass: cfg.bypass }
 }
 
 /** Swap in a config and its agent; a failed agent falls back to host routing. */
 async function applyConfig(cfg: ProxyConfig | undefined): Promise<void> {
-  let next: Dispatcher = DIRECT_AGENT
+  const generation = configGeneration
+  let next: ProxyAgent | undefined
+  let nextRoute: ResolvedRoute = { bypass: [] }
   if (cfg !== undefined) {
+    // Publish the desired config before any await so a concurrent auto refresh
+    // observes the new mode instead of probing against a stale `current`.
+    current = cfg
     configError = undefined
     try {
-      next = buildAgent(cfg)
+      nextRoute = await resolveRoute(cfg)
+    } catch (error) {
+      // A probe that fails must never fail the caller's request: degrade to
+      // host routing and keep the reason on the config view.
+      if (generation !== configGeneration) return
+      withError(error)
+      nextRoute = { bypass: cfg.bypass }
+    }
+    if (generation !== configGeneration) return
+    try {
+      next = buildAgent(nextRoute)
     } catch (error) {
       withError(error)
-      next = DIRECT_AGENT
+      next = undefined
+      nextRoute = { ...nextRoute, url: undefined }
     }
-    current = cfg
+    if (next === undefined && nextRoute.url !== undefined) nextRoute = { ...nextRoute, url: undefined }
+  }
+  if (generation !== configGeneration) {
+    if (next !== undefined) void next.close().catch(() => undefined)
+    return
   }
   const previous = agent
   agent = next
-  // The direct agent is shared and outlives every config swap it serves.
-  if (previous !== undefined && previous !== DIRECT_AGENT) void previous.close().catch(() => undefined)
+  route = nextRoute
+  routeAt = Date.now()
+  if (previous !== undefined) void previous.close().catch(() => undefined)
 }
 
 /** Read the on-disk config. A missing file is the disabled default. */
@@ -324,7 +449,7 @@ async function loadConfigFile(path: string): Promise<ProxyConfig> {
   }
   let parsed: unknown
   try {
-    parsed = JSON.parse(text)
+    parsed = parseJsonText(text)
   } catch {
     throw new Error(`subscriptions proxy config at ${path} is not valid JSON; fix or delete the file`)
   }
@@ -333,6 +458,7 @@ async function loadConfigFile(path: string): Promise<ProxyConfig> {
   }
   const record = parsed as Record<string, unknown>
   const enabled = record.enabled === true
+  const mode: ProxyMode = isProxyMode(record.mode) ? record.mode : enabled ? 'manual' : 'off'
   const url = typeof record.url === 'string' ? record.url : ''
   const username = typeof record.username === 'string' ? record.username : undefined
   const password = typeof record.password === 'string' ? record.password : undefined
@@ -340,7 +466,8 @@ async function loadConfigFile(path: string): Promise<ProxyConfig> {
     ? record.bypass.filter((entry): entry is string => typeof entry === 'string')
     : []
   return normalizeConfig({
-    enabled,
+    mode,
+    enabled: mode !== 'off',
     url,
     ...username === undefined ? {} : { username },
     ...password === undefined ? {} : { password },
@@ -384,9 +511,79 @@ export async function resetProxyForTests(): Promise<void> {
   const previous = agent
   agent = undefined
   current = { ...DISABLED, bypass: [] }
+  route = { bypass: [] }
+  routeAt = 0
+  routeRefresh = undefined
+  configGeneration += 1
   ready = undefined
   configError = undefined
   if (previous !== undefined) await previous.close().catch(() => undefined)
+}
+
+/**
+ * Replace the OS proxy probe used by `auto` mode.
+ * @internal Exported for tests only; not part of the plugin's public surface.
+ */
+export function setSystemProxyDetectForTests(detect: (() => Promise<SystemProxyInfo>) | undefined): void {
+  systemProxyDetect = detect ?? detectSystemProxy
+}
+
+/**
+ * Force the next `auto` caller to re-probe instead of using the cached route.
+ * @internal Exported for tests only; not part of the plugin's public surface.
+ */
+export function expireAutoRouteCacheForTests(): void {
+  routeAt = 0
+}
+
+/**
+ * Re-resolve an `auto` route when its answer has aged out, so starting or
+ * stopping the system proxy takes effect without a host restart. Concurrent
+ * callers share one probe. A save that bumps {@link configGeneration} (or
+ * leaves `auto`) while the probe is in flight discards the stale result.
+ */
+async function refreshAutoRoute(): Promise<void> {
+  if (current.mode !== 'auto') return
+  if (Date.now() - routeAt < AUTO_DETECT_TTL_MS) return
+  const generation = configGeneration
+  const cfg = current
+  routeRefresh ??= (async () => {
+    if (generation !== configGeneration || current.mode !== 'auto') return
+    let nextRoute: ResolvedRoute
+    try {
+      nextRoute = await resolveRoute(cfg)
+    } catch (error) {
+      if (generation !== configGeneration || current.mode !== 'auto') return
+      withError(error)
+      nextRoute = { bypass: cfg.bypass }
+    }
+    if (generation !== configGeneration || current.mode !== 'auto') return
+    let next: ProxyAgent | undefined
+    try {
+      next = buildAgent(nextRoute)
+    } catch (error) {
+      withError(error)
+      next = undefined
+      nextRoute = { ...nextRoute, url: undefined }
+    }
+    if (generation !== configGeneration || current.mode !== 'auto') {
+      if (next !== undefined) void next.close().catch(() => undefined)
+      return
+    }
+    if (next === undefined && nextRoute.url !== undefined) nextRoute = { ...nextRoute, url: undefined }
+    const previous = agent
+    agent = next
+    route = nextRoute
+    routeAt = Date.now()
+    if (previous !== undefined) void previous.close().catch(() => undefined)
+  })().finally(() => { routeRefresh = undefined })
+  await routeRefresh
+}
+
+/** The system-proxy report without its credentials, for the client view. */
+function viewSystemProxy(info: SystemProxyInfo): Omit<SystemProxyInfo, 'auth'> {
+  const { auth: _auth, ...rest } = info
+  return rest
 }
 
 /**
@@ -396,12 +593,18 @@ export async function resetProxyForTests(): Promise<void> {
  */
 export async function proxyGetConfig(): Promise<ProxyConfigView> {
   await ensureReady()
+  await refreshAutoRoute()
   return {
+    mode: current.mode,
     enabled: current.enabled,
     url: current.url,
     ...current.username === undefined ? {} : { username: current.username },
     passwordSet: current.password !== undefined && current.password !== '',
     bypass: [...current.bypass],
+    ...route.url === undefined ? {} : { effectiveUrl: route.url },
+    // Strip credentials before the view leaves the host: `system` is rendered
+    // in the settings page, and an authenticated OS proxy would print them.
+    ...route.system === undefined ? {} : { system: viewSystemProxy(route.system) },
     ...configError === undefined ? {} : { error: configError },
   }
 }
@@ -414,18 +617,22 @@ export async function proxyGetConfig(): Promise<ProxyConfigView> {
  */
 export async function proxySetConfig(input: ProxyInput): Promise<ProxyConfigView> {
   await ensureReady()
+  const mode = modeOf(input)
   const password = input.password === undefined
     ? current.password
     : input.password === null || input.password === ''
       ? undefined
       : input.password
   const next = normalizeConfig({
-    enabled: input.enabled,
+    mode,
+    enabled: mode !== 'off',
     url: input.url,
     ...input.username === undefined ? {} : { username: input.username },
     ...password === undefined ? {} : { password },
     bypass: input.bypass ?? current.bypass,
   })
+  // Invalidate in-flight auto refreshes before the new config is applied.
+  configGeneration += 1
   await persistConfig(next, proxyFilePath())
   await applyConfig(next)
   return proxyGetConfig()
@@ -436,15 +643,6 @@ export async function proxySetConfig(input: ProxyInput): Promise<ProxyConfigView
  * proxy unless the host bypasses it. Identity-passthrough otherwise: the host
  * may itself route global fetch through an environment-configured proxy.
  *
- * A host-mandated Claude route outranks both: for a Claude destination the
- * plugin attaches no dispatcher at all, leaving the process dispatcher the host
- * installed to apply its own route to this request and every other Claude call —
- * Messages, token refresh, usage and profile alike.
- *
- * A published host route for the request's scheme is the same rule for every other
- * destination: this module's own direct agent would send the request around the
- * proxy the host routes that scheme through, so the installed dispatcher decides.
- *
  * Proxied requests run on undici's own fetch (not the global one) so the
  * ProxyAgent dispatcher always comes from the same undici build the request
  * is issued with — a mismatched dispatcher can be silently ignored by the
@@ -452,70 +650,27 @@ export async function proxySetConfig(input: ProxyInput): Promise<ProxyConfigView
  */
 export async function proxiedFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
   await ensureReady()
-  const destination = requestUrl(input)
-  if (hostClaudeRoute() !== undefined
-    && destination !== undefined
-    && isClaudeEgressDestination(destination.hostname)) {
-    return fetch(input, init)
+  await refreshAutoRoute()
+  let dispatcher: ProxyAgent | undefined
+  if (current.enabled && agent !== undefined) {
+    let hostname = ''
+    try {
+      const url = typeof input === 'string' ? new URL(input) : input instanceof URL ? input : new URL(input.url)
+      hostname = url.hostname
+    } catch {
+      hostname = ''
+    }
+    if (!matchesBypass(hostname, route.bypass)) dispatcher = agent
   }
-  // A host-installed dispatcher is how the process routes or gates egress, so the plugin
-  // defers to it rather than replacing it with its own agent.
-  const hostOwns = getGlobalDispatcher() !== INITIAL_DISPATCHER
-  const hostRoutesScheme = hostProxyForScheme(destination) !== undefined
-  let dispatcher: Dispatcher | undefined
-  if (current.enabled) {
-    const hostname = destination?.hostname ?? ''
-    // A bypassed host goes direct, still through this module's own agent when it owns the
-    // process; the host's dispatcher already means direct.
-    if (agent !== undefined && !matchesBypass(hostname, current.bypass)) dispatcher = agent
-  }
-  if (dispatcher === undefined && !hostOwns && !hostRoutesScheme) dispatcher = DIRECT_AGENT
   if (dispatcher === undefined) return fetch(input, init)
-  const configured = { ...init, dispatcher } as RequestInit
-  // A proxied call must go through undici's own fetch to honour the ProxyAgent. A direct
-  // call stays on the global fetch, which is what a host or a test may replace to observe
-  // or gate egress; the agent still carries this module's connect budget.
-  return dispatcher === DIRECT_AGENT ? fetch(input, configured) : dispatchFetch(input, configured)
-}
-
-/**
- * The request's parsed URL, for the routing decisions above.
- *
- * @param input - The fetch input.
- * @returns The URL, or undefined for a form this module cannot parse.
- */
-function requestUrl(input: RequestInfo | URL): URL | undefined {
-  try {
-    return typeof input === 'string' ? new URL(input) : input instanceof URL ? input : new URL(input.url)
-  } catch {
-    // A caller that reached fetch with an unparseable target still gets the call attempted.
-    return undefined
-  }
-}
-
-/**
- * Reports whether the configured proxy applies to a host.
- *
- * A transport that issues its own requests outside this module cannot apply the
- * `ProxyAgent`, so it must ask first and refuse rather than send the request
- * around a proxy the operator configured deliberately.
- *
- * @param hostname - Destination host.
- * @returns true when a request to that host would go through the proxy.
- */
-export async function proxyAppliesTo(hostname: string): Promise<boolean> {
-  await ensureReady()
-  if (!current.enabled || agent === undefined) return false
-  return !matchesBypass(hostname, current.bypass)
+  const proxied = { ...init, dispatcher } as RequestInit
+  return dispatchFetch(input, proxied)
 }
 
 /**
  * Probe a destination through a proxy, answering with the HTTP status or a
  * flattened transport error. The probe uses `draft` when given (the dialog's
  * current inputs, without saving) and the stored config otherwise.
- *
- * Only a destination this plugin's providers use is accepted, and a target a
- * host-published route covers is refused rather than fetched around that route.
  * @param target - `http(s)` URL to fetch; defaults to {@link DEFAULT_PROXY_TEST_URL}.
  * @param draft - unsaved proxy inputs to test; absent means the stored config.
  * @returns the result; any HTTP status counts as a successful connection,
@@ -532,55 +687,24 @@ export async function proxyTestConnection(target = DEFAULT_PROXY_TEST_URL, draft
     return { ok: false, viaProxy: false, error: errorMessage(error) }
   }
   await ensureReady()
+  await refreshAutoRoute()
   let probeAgent: ProxyAgent | undefined
   let viaProxy: boolean
   let closeProbe = false
   if (draft !== undefined) {
     // Test the typed values: a throw here is a config problem, not a route one.
+    // Credentials must land on `route.auth` — {@link buildAgent} does not read
+    // `username`/`password` off a raw {@link ProxyConfig}.
     try {
-      probeAgent = buildAgent(normalizeConfig({
-        enabled: true,
-        url: draft.url,
-        ...draft.username === undefined || draft.username === '' ? {} : { username: draft.username },
-        ...draft.password === undefined || draft.password === '' ? {} : { password: draft.password },
-        bypass: [],
-      }))
+      probeAgent = buildAgent(manualResolvedRoute(draftManualConfig(draft)))
       viaProxy = probeAgent !== undefined
       closeProbe = true
     } catch (error) {
       return { ok: false, viaProxy: false, error: errorMessage(error) }
     }
   } else {
-    viaProxy = current.enabled && agent !== undefined && !matchesBypass(parsed.hostname, current.bypass)
+    viaProxy = current.enabled && agent !== undefined && !matchesBypass(parsed.hostname, route.bypass)
     probeAgent = viaProxy ? agent : undefined
-  }
-  if (!isProbeDestination(parsed.hostname)) {
-    return {
-      ok: false,
-      viaProxy: false,
-      error: `test destination ${parsed.hostname} is not a destination this plugin's providers use`,
-    }
-  }
-  // A host-published route is what every other request in this module defers to. A probe
-  // carrying its own dispatcher would leave that route, so it refuses instead of testing a
-  // transport the host never authorized.
-  if (probeAgent !== undefined) {
-    const hostRoute = hostClaudeRoute()
-    if (hostRoute !== undefined && isClaudeEgressDestination(parsed.hostname)) {
-      return {
-        ok: false,
-        viaProxy: false,
-        error: `the host requires Claude traffic to use ${describeHostClaudeRoute(hostRoute)}, and this probe cannot carry that route`,
-      }
-    }
-    if (hostProxyForScheme(parsed) !== undefined) {
-      const variable = parsed.protocol === 'https:' ? 'HTTPS_PROXY' : 'HTTP_PROXY'
-      return {
-        ok: false,
-        viaProxy: false,
-        error: `the host published ${variable} for ${parsed.protocol} destinations, and this probe cannot carry that route`,
-      }
-    }
   }
   const started = Date.now()
   try {
