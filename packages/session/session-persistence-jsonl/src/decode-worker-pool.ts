@@ -13,8 +13,44 @@ import { readJsonlTailWindow, type JsonlTailWindow } from './window.ts'
 
 /** Logs at or above this physical size offload decoding to the worker pool. */
 export const MIN_OFFLOAD_DECODE_BYTES = 256 * 1024
+/**
+ * Maximum physical size for full-log zstd worker offload. Larger compressed logs
+ * expand to hundreds of thousands of events whose structured-clone transfer back
+ * across `MessagePort` stalls the main thread and spikes native ArrayBuffer RAM
+ * worse than cooperative 16 ms in-process decoding.
+ */
+export const MAX_OFFLOAD_FULL_ZSTD_BYTES = 2 * 1024 * 1024
+/** Maximum physical size for full-log plain JSONL worker offload. */
+export const MAX_OFFLOAD_FULL_PLAIN_BYTES = 8 * 1024 * 1024
+/**
+ * Maximum physical size for tail-window worker offload. Tail windows return a
+ * bounded event slice, so the upper bound only caps the synchronous input copy.
+ */
+export const MAX_OFFLOAD_TAIL_BYTES = 32 * 1024 * 1024
 /** Default maximum decode worker threads per JSONL persistence instance. */
 const DEFAULT_POOL_SIZE = 2
+
+/**
+ * Decide whether a full-log decode should run in the worker pool instead of the
+ * cooperative main-thread decoder.
+ * @param byteLength - physical log byte length.
+ * @param compression - physical encoding of the log.
+ * @returns true when the log sits inside the worker offload window.
+ */
+export function shouldOffloadFullDecode(byteLength: number, compression: JsonlCompression): boolean {
+  const maxBytes = compression === 'zstd' ? MAX_OFFLOAD_FULL_ZSTD_BYTES : MAX_OFFLOAD_FULL_PLAIN_BYTES
+  return byteLength >= MIN_OFFLOAD_DECODE_BYTES && byteLength <= maxBytes
+}
+
+/**
+ * Decide whether a tail-window scan should run in the worker pool instead of
+ * in-process.
+ * @param byteLength - physical log byte length.
+ * @returns true when the log sits inside the tail-window offload window.
+ */
+export function shouldOffloadTailWindow(byteLength: number): boolean {
+  return byteLength >= MIN_OFFLOAD_DECODE_BYTES && byteLength <= MAX_OFFLOAD_TAIL_BYTES
+}
 
 interface WorkerReply {
   readonly id: number
@@ -116,7 +152,7 @@ export class JsonlDecodeWorkerPool {
     signal?: AbortSignal,
   ): Promise<DecodedStoredLogPayload> {
     signal?.throwIfAborted()
-    if (this.disposed || this.unavailable) {
+    if (this.disposed || this.unavailable || !shouldOffloadFullDecode(buffer.byteLength, compression)) {
       return decodeStoredLogPayload(buffer, compression, signal, true)
     }
     let slot: WorkerSlot
@@ -160,7 +196,7 @@ export class JsonlDecodeWorkerPool {
     signal?: AbortSignal,
   ): Promise<JsonlTailWindow | undefined> {
     signal?.throwIfAborted()
-    if (this.disposed || this.unavailable) {
+    if (this.disposed || this.unavailable || !shouldOffloadTailWindow(buffer.byteLength)) {
       return readJsonlTailWindow(buffer, compression, headerValue, headerLine, maxEvents, signal)
     }
     let slot: WorkerSlot

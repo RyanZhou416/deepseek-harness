@@ -2915,4 +2915,22 @@ describe('Workspace tree grouping', () => {
     expect(screen.queryByText('session-3')).toBeNull()
     expect(b.store.getSnapshot().groupExpansion).toEqual({ alpha: true })
   })
+
+  it('guards the collapsed search input against browser password-manager autofill until expanded', () => {
+    mount({
+      useSessions: hook(sessionState([summary('alpha', 1, { displayTitle: 'Alpha session' })])),
+      useWorkspaces: hook(workspaceState([workspace('proj', ['alpha'])])),
+    })
+    const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话名称')
+    expect(input.readOnly).toBe(true)
+    expect(input.autocomplete).toBe('off')
+    expect(input.name).toBe('dsh-session-search')
+
+    fireEvent.click(screen.getByRole('button', { name: '搜索会话' }))
+    expect(input.readOnly).toBe(false)
+    expect(document.activeElement).toBe(input)
+
+    fireEvent.click(screen.getByRole('button', { name: '清除搜索' }))
+    expect(input.readOnly).toBe(true)
+  })
 })

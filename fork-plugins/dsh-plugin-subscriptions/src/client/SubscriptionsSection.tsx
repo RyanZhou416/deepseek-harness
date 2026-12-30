@@ -1234,10 +1234,19 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
             </div>
             {!busy && id === 'qwen' && (
               <>
-                <div style={styles.manualRow}>
+                <form
+                  style={styles.manualRow}
+                  autoComplete="off"
+                  onSubmit={(event) => {
+                    event.preventDefault()
+                    if (qwenKeyDraft.trim() !== '') void saveQwenKey()
+                  }}
+                >
                   <input
                     type="password"
-                    autoComplete="off"
+                    name="dsh-qwen-api-key"
+                    autoComplete="new-password"
+                    spellCheck={false}
                     style={styles.manualInput}
                     value={qwenKeyDraft}
                     placeholder={t('qwenKeyPlaceholder')}
@@ -1246,7 +1255,7 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
                   <button type="button" disabled={qwenKeyDraft.trim() === ''} onClick={() => { void saveQwenKey() }}>
                     {accounts.length > 0 ? t('qwenKeyChange') : t('qwenKeySave')}
                   </button>
-                </div>
+                </form>
                 <p style={styles.statusLine}>
                   {status?.quotaLinked === true ? t('qwenQuotaLinked') : t('qwenKeyHint')}
                 </p>
@@ -1541,7 +1550,12 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
       </dialog>
       {proxyOpen && (
         <div style={styles.modalOverlay} onClick={() => setProxyOpen(false)}>
-          <div style={styles.modal} onClick={event => event.stopPropagation()}>
+          <form
+            style={styles.modal}
+            autoComplete="off"
+            onClick={event => event.stopPropagation()}
+            onSubmit={event => { event.preventDefault() }}
+          >
             <div style={styles.modalHeader}>
               <span style={styles.modalTitle}>{t('proxyDialogTitle')}</span>
               <button type="button" style={{ marginLeft: 'auto' }} onClick={() => setProxyOpen(false)}>
@@ -1587,6 +1601,9 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
             <label style={styles.proxyField}>
               <span style={styles.proxyLabel}>{t('proxyUsername')}</span>
               <input
+                name="dsh-proxy-username"
+                autoComplete="off"
+                spellCheck={false}
                 style={styles.proxyInput}
                 value={proxyUsername}
                 placeholder={t('proxyUsernamePlaceholder')}
@@ -1597,6 +1614,8 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
               <span style={styles.proxyLabel}>{t('proxyPassword')}</span>
               <input
                 type="password"
+                name="dsh-proxy-password"
+                autoComplete="new-password"
                 style={styles.proxyInput}
                 value={proxyPassword}
                 placeholder={t('proxyPasswordPlaceholder')}
@@ -1659,7 +1678,7 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
                 {t('proxyCancel')}
               </button>
             </div>
-          </div>
+          </form>
         </div>
       )}
     </div>

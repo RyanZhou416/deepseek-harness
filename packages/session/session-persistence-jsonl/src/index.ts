@@ -36,7 +36,11 @@ import {
 import { JsonlBackendTracker, JsonlSessionHandle, type PendingSession, type StorageHandleState } from './storage.ts'
 import { SessionCatalog, type SessionCatalogEntry } from './catalog.ts'
 import { assertZstdHeaderFrame, decodeStoredLogPayload } from './decode-log.ts'
-import { JsonlDecodeWorkerPool, MIN_OFFLOAD_DECODE_BYTES } from './decode-worker-pool.ts'
+import {
+  JsonlDecodeWorkerPool,
+  shouldOffloadFullDecode,
+  shouldOffloadTailWindow,
+} from './decode-worker-pool.ts'
 import { SessionWriteLease } from './lease.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { SESSION_FORMAT_VERSION, SessionLogOffset } from '@deepseek-ai/dsh-session'
@@ -679,7 +683,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
         let maxEvents = endHint - fromSeq
         let window: Awaited<ReturnType<typeof readJsonlTailWindow>>
         for (let attempt = 0; ; attempt++) {
-          window = source.bytes.byteLength >= MIN_OFFLOAD_DECODE_BYTES
+          window = shouldOffloadTailWindow(source.bytes.byteLength)
             ? await this.decodePool.readTailWindow(source.bytes, this.compression, headerValue, headerLine, maxEvents, signal)
             : await readJsonlTailWindow(source.bytes, this.compression, headerValue, headerLine, maxEvents, signal)
           const first = window?.events[0]?.seq
@@ -1067,7 +1071,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
     signal?.throwIfAborted()
     let window: Awaited<ReturnType<typeof readJsonlTailWindow>>
     try {
-      window = source.bytes.byteLength >= MIN_OFFLOAD_DECODE_BYTES
+      window = shouldOffloadTailWindow(source.bytes.byteLength)
         ? await this.decodePool.readTailWindow(source.bytes, this.compression, headerValue, headerLine, maxEvents, signal)
         : await readJsonlTailWindow(source.bytes, this.compression, headerValue, headerLine, maxEvents, signal)
     } catch {
@@ -1395,7 +1399,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
       frameRows?: { readonly frames: readonly ZstdFrameRange[]; readonly rows: readonly number[] }
     }
     try {
-      parsed = buffer.byteLength >= MIN_OFFLOAD_DECODE_BYTES
+      parsed = shouldOffloadFullDecode(buffer.byteLength, this.compression)
         ? await this.decodePool.decodeStoredLog(buffer, this.compression, signal)
         : await decodeStoredLogPayload(buffer, this.compression, signal, true)
     } catch (error: unknown) {

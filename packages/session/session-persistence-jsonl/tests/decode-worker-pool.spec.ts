@@ -8,7 +8,15 @@ import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { SessionId, SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '../src/index.ts'
 import { decodeStoredLogPayload } from '../src/decode-log.ts'
-import { JsonlDecodeWorkerPool, MIN_OFFLOAD_DECODE_BYTES } from '../src/decode-worker-pool.ts'
+import {
+  JsonlDecodeWorkerPool,
+  MAX_OFFLOAD_FULL_PLAIN_BYTES,
+  MAX_OFFLOAD_FULL_ZSTD_BYTES,
+  MAX_OFFLOAD_TAIL_BYTES,
+  MIN_OFFLOAD_DECODE_BYTES,
+  shouldOffloadFullDecode,
+  shouldOffloadTailWindow,
+} from '../src/decode-worker-pool.ts'
 import { logPath, toHeaderLine } from '../src/format.ts'
 import { readJsonlTailWindow } from '../src/window.ts'
 import { meta } from '../../session-persistence/tests/contract.ts'
@@ -111,5 +119,21 @@ describe('JsonlDecodeWorkerPool', () => {
     const tail = await persistence.readWindow?.(SessionId('decode-worker-session'), { maxEvents: 20 })
     expect(tail?.events).toHaveLength(20)
     expect(tail?.hasMore).toBe(true)
+  })
+
+  it('bounds worker offloading so giant logs stay on the cooperative in-process decoder', () => {
+    expect(shouldOffloadFullDecode(MIN_OFFLOAD_DECODE_BYTES - 1, 'zstd')).toBe(false)
+    expect(shouldOffloadFullDecode(MIN_OFFLOAD_DECODE_BYTES, 'zstd')).toBe(true)
+    expect(shouldOffloadFullDecode(MAX_OFFLOAD_FULL_ZSTD_BYTES, 'zstd')).toBe(true)
+    expect(shouldOffloadFullDecode(MAX_OFFLOAD_FULL_ZSTD_BYTES + 1, 'zstd')).toBe(false)
+
+    expect(shouldOffloadFullDecode(MAX_OFFLOAD_FULL_ZSTD_BYTES + 1, 'none')).toBe(true)
+    expect(shouldOffloadFullDecode(MAX_OFFLOAD_FULL_PLAIN_BYTES, 'none')).toBe(true)
+    expect(shouldOffloadFullDecode(MAX_OFFLOAD_FULL_PLAIN_BYTES + 1, 'none')).toBe(false)
+
+    expect(shouldOffloadTailWindow(MIN_OFFLOAD_DECODE_BYTES - 1)).toBe(false)
+    expect(shouldOffloadTailWindow(MIN_OFFLOAD_DECODE_BYTES)).toBe(true)
+    expect(shouldOffloadTailWindow(MAX_OFFLOAD_TAIL_BYTES)).toBe(true)
+    expect(shouldOffloadTailWindow(MAX_OFFLOAD_TAIL_BYTES + 1)).toBe(false)
   })
 })
