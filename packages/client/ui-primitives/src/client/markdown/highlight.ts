@@ -393,6 +393,12 @@ function highlighter(): HighlighterCore {
 
 /** Grammar ids whose lazy import is in flight or done, so it is requested once. */
 const requested = new Set<string>()
+/** Serialized grammar registrations cached for transfer to the off-thread highlight worker. */
+const grammarDefinitions = new Map<string, LangModule['default']>([
+  ['typescript', langTs],
+  ['shellscript', langBash],
+  ['json', langJson],
+])
 /** Subscribers re-rendered after a lazy grammar registers (React callers). */
 const listeners = new Set<() => void>()
 /** Bumped on each lazy-grammar load; the `useSyncExternalStore` snapshot. */
@@ -439,12 +445,29 @@ function ensureGrammar(resolved: string): boolean {
   if (!requested.has(resolved)) {
     requested.add(resolved)
     void load().then((mod) => {
+      grammarDefinitions.set(resolved, mod.default)
       highlighter().loadLanguageSync(mod.default)
       loadCount += 1
       for (const listener of listeners) listener()
     })
   }
   return false
+}
+
+/**
+ * Ensure a grammar is ready and return its raw registration object for off-thread
+ * worker highlighting. Triggers lazy loading and returns `undefined` if not yet loaded.
+ * @param lang - language hint.
+ * @returns resolved grammar id and registration array, or undefined while loading/unsupported.
+ */
+export function readyGrammarDefinition(
+  lang: string | undefined,
+): { readonly resolved: string; readonly grammar: LangModule['default'] } | undefined {
+  const resolved = grammarForHint(lang)
+  if (resolved === undefined) return undefined
+  if (!ensureGrammar(resolved)) return undefined
+  const grammar = grammarDefinitions.get(resolved)
+  return grammar === undefined ? undefined : { resolved, grammar }
 }
 
 // Engine + grammar construction costs a long task (~70-175ms); building it
@@ -731,4 +754,45 @@ export function highlightLines(code: string, lang: string | undefined): Highligh
   const result = lines.map(line => line.map(token => ({ text: token.content, style: { color: token.color } })))
   if (cacheable) writeLru(linesCache, key, result)
   return result
+}
+/**
+ * Read a cached highlighted HTML entry without computing on miss.
+ * @param code - source text.
+ * @param resolved - canonical shiki grammar id.
+ * @returns cached HTML string, or undefined on miss.
+ */
+export function peekHighlightHtml(code: string, resolved: string): string | undefined {
+  if (code.length > HIGHLIGHT_CACHE_MAX_CHARS) return undefined
+  return readLru(htmlCache, `${resolved}\0${code}`)
+}
+
+/**
+ * Store an externally computed (worker) highlighted HTML entry in the shared LRU cache.
+ * @param code - source text.
+ * @param resolved - canonical shiki grammar id.
+ * @param html - rendered shiki HTML string.
+ */
+export function cacheHighlightHtml(code: string, resolved: string, html: string): void {
+  if (code.length <= HIGHLIGHT_CACHE_MAX_CHARS) writeLru(htmlCache, `${resolved}\0${code}`, html)
+}
+
+/**
+ * Read a cached highlighted line-spans entry without computing on miss.
+ * @param code - source text.
+ * @param resolved - canonical shiki grammar id.
+ * @returns cached per-line highlight spans, or undefined on miss.
+ */
+export function peekHighlightLines(code: string, resolved: string): HighlightSpan[][] | undefined {
+  if (code.length > HIGHLIGHT_CACHE_MAX_CHARS) return undefined
+  return readLru(linesCache, `${resolved}\0${code}`)
+}
+
+/**
+ * Store an externally computed (worker) highlighted line-spans entry in the shared LRU cache.
+ * @param code - source text.
+ * @param resolved - canonical shiki grammar id.
+ * @param lines - per-line highlight spans.
+ */
+export function cacheHighlightLines(code: string, resolved: string, lines: HighlightSpan[][]): void {
+  if (code.length <= HIGHLIGHT_CACHE_MAX_CHARS) writeLru(linesCache, `${resolved}\0${code}`, lines)
 }

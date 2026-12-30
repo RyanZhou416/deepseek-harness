@@ -95,5 +95,20 @@ describe('ImagePreviewWorkerPool & LocalAttachmentStore fast binary reads', () =
     expect(thumb?.mediaType).toBe('image/webp')
     const meta = await sharp(thumb!.data).metadata()
     expect(meta.width).toBe(512)
+
+    // Large image saveImage (>= 64 KiB) and readImageRequest run through the worker pool
+    // while preserving exact AttachmentError codes on invalid inputs.
+    const requestImg = await store.readImageRequest(saved, {
+      width: 512,
+      height: 512,
+      maxImageBytes: 256 * 1024,
+      imageTargetBytes: 128 * 1024,
+    })
+    expect(requestImg.width).toBeLessThanOrEqual(512)
+    expect(requestImg.data.byteLength).toBeLessThanOrEqual(256 * 1024)
+
+    const bogusLarge = new Uint8Array(70 * 1024)
+    await expect(store.saveImage({ data: bogusLarge, mediaType: 'image/png' }))
+      .rejects.toMatchObject({ name: 'AttachmentError' })
   })
 })

@@ -1,28 +1,19 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useState } from 'react'
 import clsx from 'clsx'
-import { structuredPatch } from 'diff'
 import { FoldToggle } from './FoldToggle.tsx'
 import { writeClipboard } from './clipboard.ts'
 import { CodeToolbar, type CodeToolbarLabels } from './CodeToolbar.tsx'
 import { languageForPath } from './code-highlighting.ts'
+import { diffTotals, type DiffHunk, type DiffRow } from './diff-rows.ts'
+import { useAsyncDiffRows } from './markdown/code-worker-client.ts'
 import cardCss from './CodeCard.module.css'
 import css from './DiffBlock.module.css'
 
+export { diffTotals }
+export type { DiffHunk }
+
 /** Output lines shown before the height cap collapses the middle. */
 export const DEFAULT_DIFF_MAX_LINES = 16
-
-/**
- * One file change in the form {@link DiffBlock} renders. It is declared here
- * so this primitive stays independent of the tool contract.
- */
-export interface DiffHunk {
-  /** The changed file's path, drawn verbatim as the hunk's header (the tool's model-facing path). */
-  path: string
-  /** Prior content including context, or `null` when no prior content is available. */
-  oldText: string | null
-  /** Content after the change, including any shared context. */
-  newText: string
-}
 
 export interface DiffBlockProps {
   /** One entry per applied hunk, in file order; empty renders nothing. */
@@ -45,12 +36,6 @@ export interface DiffBlockLabels extends CodeToolbarLabels {
   expand: (hidden: number) => string
 }
 
-/** A single rendered body line and its role, so the height cap slices a flat list. */
-interface DiffRow {
-  kind: 'path' | 'del' | 'add' | 'context' | 'gap'
-  text: string
-}
-
 /** Local exhaustiveness helper — this package does not depend on `dsh-llm`. */
 /* v8 ignore next 3 -- closed-union backstop; only reached if a row kind is forged */
 function assertNever(value: never): never {
@@ -64,80 +49,6 @@ const ROW_CLASS: Record<DiffRow['kind'], string | undefined> = {
   add: css.add,
   context: css.context,
   gap: css.gap,
-}
-
-/** Bound synchronous edit-graph search; one replacement consumes two edits. */
-const MAX_DIFF_EDIT_LENGTH = 256
-
-/** Derive exact local patches or a whole-fragment replacement when search exceeds the limit. */
-function localHunks(diff: DiffHunk) {
-  const oldLines = contentLines(diff.oldText ?? '')
-  const newLines = contentLines(diff.newText)
-  const normalize = (lines: string[]): string => lines.map(line => `${line}\n`).join('')
-  return structuredPatch('', '', normalize(oldLines), normalize(newLines),
-    undefined, undefined, { context: 3, maxEditLength: MAX_DIFF_EDIT_LENGTH })?.hunks
-    ?? [{ lines: [...oldLines.map(line => `-${line}`), ...newLines.map(line => `+${line}`)] }]
-}
-
-/**
- * Count displayed additions and deletions. Exact patches exclude shared context;
- * comparisons exceeding the edit limit count both complete fragments as replaced.
- * Text follows {@link contentLines}'s terminator rule.
- * @param diffs - the hunks to count.
- * @returns the +/- totals for tool summaries.
- */
-export function diffTotals(diffs: DiffHunk[]): { added: number; removed: number } {
-  let added = 0
-  let removed = 0
-  for (const diff of diffs) {
-    for (const hunk of localHunks(diff)) {
-      for (const line of hunk.lines) {
-        if (line.startsWith('+')) added++
-        if (line.startsWith('-')) removed++
-      }
-    }
-  }
-  return { added, removed }
-}
-
-/**
- * Flatten local patches into rows.
- * A path header opens each new file. A `⋯` gap separates consecutive same-file
- * fragments and distant patches within a fragment.
- * @param diffs - the hunks to render.
- * @returns the body rows.
- */
-function buildRows(diffs: DiffHunk[]): DiffRow[] {
-  const rows: DiffRow[] = []
-  let prevPath: string | undefined
-  for (const diff of diffs) {
-    if (diff.path !== prevPath) rows.push({ kind: 'path', text: diff.path })
-    else rows.push({ kind: 'gap', text: '⋯' })
-    prevPath = diff.path
-    for (const [index, hunk] of localHunks(diff).entries()) {
-      if (index > 0) rows.push({ kind: 'gap', text: '⋯' })
-      for (const line of hunk.lines) {
-        const kind = line.startsWith('-') ? 'del' : line.startsWith('+') ? 'add' : 'context'
-        rows.push({ kind, text: line.slice(1) })
-      }
-    }
-  }
-  return rows
-}
-
-/**
- * Split a side's text into its content lines. Empty text is zero lines (a full
- * deletion's `newText` or a create's absent `oldText` side draws nothing), and a
- * single trailing newline is a line terminator rather than an extra empty line —
- * the same terminator rule TerminalBlock applies to command output. An interior
- * blank line (a genuine `\n\n`) survives.
- * @param text - the removed or added side's text.
- * @returns the content lines, without the terminating newline.
- */
-function contentLines(text: string): string[] {
-  if (text === '') return []
-  const body = text.endsWith('\n') ? text.slice(0, -1) : text
-  return body.split('\n')
 }
 
 /**
@@ -166,7 +77,7 @@ function copyText(rows: DiffRow[]): string {
  * @returns the diff block element.
  */
 export function DiffBlock({ diffs, labels, maxLines = DEFAULT_DIFF_MAX_LINES, className }: DiffBlockProps) {
-  const rows = useMemo(() => buildRows(diffs), [diffs])
+  const rows = useAsyncDiffRows(diffs)
   const [expanded, setExpanded] = useState(false)
   const [copied, setCopied] = useState(false)
   const [wrapped, setWrapped] = useState(false)

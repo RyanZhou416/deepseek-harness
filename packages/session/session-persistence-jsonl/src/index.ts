@@ -35,17 +35,19 @@ import {
 } from '@deepseek-ai/dsh-session-persistence'
 import { JsonlBackendTracker, JsonlSessionHandle, type PendingSession, type StorageHandleState } from './storage.ts'
 import { SessionCatalog, type SessionCatalogEntry } from './catalog.ts'
+import { assertZstdHeaderFrame, decodeStoredLogPayload } from './decode-log.ts'
+import { JsonlDecodeWorkerPool, MIN_OFFLOAD_DECODE_BYTES } from './decode-worker-pool.ts'
 import { SessionWriteLease } from './lease.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { SESSION_FORMAT_VERSION, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionId, SessionHeader, SessionOrigin, SessionLogOffset as SessionLogOffsetType } from '@deepseek-ai/dsh-session'
 import {
   assertNoRetiredHeaderFields, encodeSegment, eventLines, generationLogFilename, generationLogPath, logPath, logSuffix,
-  parseGenerationLogFilename, projectDir, scanLog, sessionDir, SessionLogScanner, toHeaderLine,
+  parseGenerationLogFilename, projectDir, sessionDir, toHeaderLine,
   type JsonlCompression,
 } from './format.ts'
 import {
-  compressZstdFrame, createZstdFrameDecoder, decompressZstdFrame, decompressZstdPrefix, scanZstdFrames,
+  compressZstdFrame, decompressZstdFrame, scanZstdFrames,
 } from './zstd.ts'
 import { ensureDurableDirectoryWin32, publishNewFileWin32 } from './win32.ts'
 import { verifyCurrentGenerationInWorker } from './migration-verifier.ts'
@@ -96,13 +98,6 @@ const DEFAULT_COMPRESSION: JsonlCompression = 'zstd'
  * remains an indivisible synchronous decode.
  */
 const ZSTD_DECODE_YIELD_INTERVAL_MS = 50
-
-/** Assert that the independently decodable first frame contains only the header record. */
-function assertZstdHeaderFrame(plaintext: Buffer): void {
-  if (plaintext.length === 0 || plaintext.indexOf(0x0A) !== plaintext.length - 1) {
-    throw new Error('corrupt Zstandard session log: first frame is not exactly one header line')
-  }
-}
 
 /** Loader schema for the JSONL artifact's physical encoding. */
 export const JsonlCompressionSchema: z<JsonlCompression> = z.union([
@@ -501,6 +496,8 @@ export class JsonlSessionPersistence extends SessionPersistence {
   private readonly verifiedCurrentDirs = new Set<string>()
   /** Immutable-header cache reused across processes; rebuilt from log reads when absent or stale. */
   private readonly catalog: SessionCatalog
+  /** Dedicated worker pool decoding large Zstandard/JSONL logs off the main thread. */
+  private readonly decodePool = new JsonlDecodeWorkerPool()
 
   /**
    * @param ctx - context used for scoped diagnostics and filesystem reads.
@@ -533,6 +530,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
     }
     this.assertUsableRoot()
     ctx.effect(() => () => {
+      void this.decodePool.dispose()
       this.windowIndexMemo.dispose()
       this.frameTables.dispose()
       for (const timer of this.coldLogMemoTimers.values()) clearTimeout(timer)
@@ -681,7 +679,9 @@ export class JsonlSessionPersistence extends SessionPersistence {
         let maxEvents = endHint - fromSeq
         let window: Awaited<ReturnType<typeof readJsonlTailWindow>>
         for (let attempt = 0; ; attempt++) {
-          window = await readJsonlTailWindow(source.bytes, this.compression, headerValue, headerLine, maxEvents, signal)
+          window = source.bytes.byteLength >= MIN_OFFLOAD_DECODE_BYTES
+            ? await this.decodePool.readTailWindow(source.bytes, this.compression, headerValue, headerLine, maxEvents, signal)
+            : await readJsonlTailWindow(source.bytes, this.compression, headerValue, headerLine, maxEvents, signal)
           const first = window?.events[0]?.seq
           if (window === undefined || first === undefined || attempt === 3) return undefined
           // A log that ends at or before the window start has nothing to serve from it.
@@ -1067,14 +1067,9 @@ export class JsonlSessionPersistence extends SessionPersistence {
     signal?.throwIfAborted()
     let window: Awaited<ReturnType<typeof readJsonlTailWindow>>
     try {
-      window = await readJsonlTailWindow(
-        source.bytes,
-        this.compression,
-        headerValue,
-        headerLine,
-        maxEvents,
-        signal,
-      )
+      window = source.bytes.byteLength >= MIN_OFFLOAD_DECODE_BYTES
+        ? await this.decodePool.readTailWindow(source.bytes, this.compression, headerValue, headerLine, maxEvents, signal)
+        : await readJsonlTailWindow(source.bytes, this.compression, headerValue, headerLine, maxEvents, signal)
     } catch {
       signal?.throwIfAborted()
       return undefined
@@ -1400,22 +1395,9 @@ export class JsonlSessionPersistence extends SessionPersistence {
       frameRows?: { readonly frames: readonly ZstdFrameRange[]; readonly rows: readonly number[] }
     }
     try {
-      if (this.compression === 'zstd') {
-        parsed = await this.readZstdPrefix(buffer, signal)
-      } else {
-        signal?.throwIfAborted()
-        const { meta, inheritedEventCount, events, committedBytes } = scanLog(buffer)
-        signal?.throwIfAborted()
-        parsed = {
-          meta,
-          inheritedEventCount,
-          events,
-          tornTruncateTo: committedBytes < buffer.byteLength ? committedBytes : undefined,
-          // A torn raw tail is one incomplete JSONL line; it holds no complete
-          // record to recover.
-          recoveredTail: [],
-        }
-      }
+      parsed = buffer.byteLength >= MIN_OFFLOAD_DECODE_BYTES
+        ? await this.decodePool.decodeStoredLog(buffer, this.compression, signal)
+        : await decodeStoredLogPayload(buffer, this.compression, signal, true)
     } catch (error: unknown) {
       signal?.throwIfAborted()
       // A parse-time format refusal predates any SessionHeader, so attach the
@@ -1629,100 +1611,6 @@ export class JsonlSessionPersistence extends SessionPersistence {
     // the session directory — the last moment the directory can be absent.
     await this.rejectOppositeArtifact(header.cwd, header.id)
     return this.acquireLease(header.id, header.cwd)
-  }
-
-  /** Decode complete frames and retain complete JSONL records from a torn final frame. */
-  private async readZstdPrefix(
-    buffer: Buffer,
-    signal?: AbortSignal,
-  ): Promise<{
-    meta: SessionHeader
-    inheritedEventCount: SessionLogOffsetType
-    events: SessionEvent[]
-    tornTruncateTo: number | undefined
-    recoveredTail: SessionEvent[]
-    frameRows?: { readonly frames: readonly ZstdFrameRange[]; readonly rows: readonly number[] }
-  }> {
-    signal?.throwIfAborted()
-    const { frames, tornStart } = scanZstdFrames(buffer)
-    signal?.throwIfAborted()
-    if (frames.length === 0) throw new Error('empty or header-less Zstandard session log')
-
-    const decoder = createZstdFrameDecoder()
-    let yieldDeadline = performance.now() + ZSTD_DECODE_YIELD_INTERVAL_MS
-    try {
-      const decodedFrames = decoder.decode(buffer, frames)
-      signal?.throwIfAborted()
-      const headerFrame = decodedFrames.next()
-      signal?.throwIfAborted()
-      /* v8 ignore next -- a non-empty structural frame list makes the decoder yield its first frame or throw. */
-      if (headerFrame.done) throw new Error('empty or header-less Zstandard session log')
-      assertZstdHeaderFrame(headerFrame.value)
-      const scanner = new SessionLogScanner(headerFrame.value)
-
-      let remainingFrames = frames.length - 1
-      // Rows per frame for the persisted frame table, header frame first. A complete frame that ends inside a row
-      // fails the committed-bytes check below, so a returned count is always whole rows.
-      const rows: number[] = [0]
-      for (const plaintext of decodedFrames) {
-        signal?.throwIfAborted()
-        let count = 0
-        for (let newline = plaintext.indexOf(0x0A); newline !== -1; newline = plaintext.indexOf(0x0A, newline + 1)) count += 1
-        rows.push(count)
-        scanner.write(plaintext)
-        remainingFrames -= 1
-        if (remainingFrames > 0 && performance.now() >= yieldDeadline) {
-          await scheduler.yield()
-          signal?.throwIfAborted()
-          yieldDeadline = performance.now() + ZSTD_DECODE_YIELD_INTERVAL_MS
-        }
-      }
-      signal?.throwIfAborted()
-      const complete = scanner.checkpoint()
-      if (complete.committedBytes !== complete.inputBytes) {
-        throw new Error('corrupt Zstandard session log: complete frame contains a torn JSONL record')
-      }
-      if (tornStart === undefined) {
-        const prefix = scanner.finish()
-        return {
-          meta: prefix.meta,
-          inheritedEventCount: prefix.inheritedEventCount,
-          events: prefix.events,
-          tornTruncateTo: undefined,
-          recoveredTail: [],
-          frameRows: { frames, rows },
-        }
-      }
-      // A torn final frame's append never resolved, but complete JSONL records
-      // already flushed into it are real emitted events: recover them, and let
-      // the write path truncate the torn bytes and rewrite them durably.
-      let recoveredPlaintext: Buffer = Buffer.alloc(0)
-      try {
-        signal?.throwIfAborted()
-        recoveredPlaintext = await decompressZstdPrefix(buffer.subarray(tornStart))
-      } catch {
-        /* v8 ignore next -- decoder failure plus concurrent abort is timing-dependent */
-        if (signal?.aborted) signal.throwIfAborted()
-        // A structurally incomplete final frame may end before Node's decoder
-        // can emit any plaintext; the complete prior frames remain recoverable.
-      }
-      signal?.throwIfAborted()
-      scanner.write(recoveredPlaintext)
-      const prefix = scanner.finish()
-      return {
-        meta: prefix.meta,
-        inheritedEventCount: prefix.inheritedEventCount,
-        events: prefix.events,
-        tornTruncateTo: tornStart,
-        recoveredTail: prefix.events.slice(complete.eventCount),
-      }
-    } catch (error) {
-      /* v8 ignore next -- decoder failure plus concurrent abort is timing-dependent */
-      if (signal?.aborted) signal.throwIfAborted()
-      throw error
-    } finally {
-      decoder.close()
-    }
   }
 
   /**

@@ -8,9 +8,10 @@ import {
 } from './diff-fence.ts'
 import type { DiffRow } from './diff-fence.ts'
 import {
-  StreamingHighlightSession, grammarLoadCount, highlightToHtml, subscribeGrammarLoaded,
+  StreamingHighlightSession, grammarLoadCount, subscribeGrammarLoaded,
 } from './highlight.ts'
 import type { HighlightSpan, StreamingHighlightFrame } from './highlight.ts'
+import { useAsyncHighlightHtml } from './code-worker-client.ts'
 import { useViewportHighlighting } from './useViewportHighlighting.ts'
 import css from './CodeBlock.module.css'
 
@@ -219,11 +220,11 @@ export function CodeBlock({
     }
     return body
   }, [streaming, highlighting, diffRows, trimmed, lang, loaded])
-  const html = useMemo(
-    () => (diffRows === undefined && highlighting && streaming !== true && streamedBody === undefined
-      ? highlightToHtml(trimmed, lang)
-      : undefined),
-    [diffRows, streaming, highlighting, streamedBody, trimmed, lang, loaded],
+  const html = useAsyncHighlightHtml(
+    trimmed,
+    lang,
+    diffRows === undefined && highlighting && streaming !== true && streamedBody === undefined,
+    loaded,
   )
   const [copied, setCopied] = useState(false)
   const [localWrapped, setWrapped] = useState(true)

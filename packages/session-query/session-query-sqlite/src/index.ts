@@ -43,6 +43,8 @@ import {
   type JournalMode,
   openSearchDatabase,
 } from './schema.ts'
+import { SqliteSearchWorkerClient } from './sqlite-worker-client.ts'
+import type { HeaderBindingTuple, WorkerLiveWrite, WorkerPersistedReplacement } from './sqlite-worker-ops.ts'
 import {
   type NormalizedEventRequest,
   type NormalizedSessionRequest,
@@ -291,6 +293,7 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
   private readonly _instance = randomUUID()
   private _ready: Promise<void> | undefined
   private _db: DatabaseSync | undefined
+  private _worker: SqliteSearchWorkerClient | undefined
   private _persistenceBinding: PersistenceBinding = { identity: Symbol() }
   private _lastPersistenceIdentity: symbol | undefined
   private _persistenceEpoch = 0
@@ -352,7 +355,7 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
       const cacheKey = `${generation}\0${fingerprint}\0${normalized.cursor ?? ''}`
       const cached = this._sessionSearchCache.get(cacheKey)
       if (cached !== undefined) return cloneSessionSearchPage(cached)
-      const rows = this._querySessions(normalized, offset, persistenceBinding)
+      const rows = await this._querySessions(normalized, offset, persistenceBinding)
       const result = page(rows, normalized.limit, row => this._sessionHit(row), cursorOffset => encodeCursor({
         version: 1,
         instance: this._instance,
@@ -377,7 +380,7 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
       await this._ensureReady(signal)
       const persistenceBinding = await this._reconcile(signal)
       assertNotAborted(signal)
-      const target = this._targetObservation(normalized.sessionId, persistenceBinding)
+      const target = await this._targetObservation(normalized.sessionId, persistenceBinding)
       const fingerprint = requestFingerprint(normalized)
       const offset = normalized.cursor === undefined
         ? 0
@@ -385,7 +388,7 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
       const cacheKey = `${target.generation}\0${fingerprint}\0${normalized.cursor ?? ''}`
       const cached = this._eventSearchCache.get(cacheKey)
       if (cached !== undefined) return cloneEventSearchPage(cached)
-      const rows = this._queryEvents(normalized, offset, persistenceBinding)
+      const rows = await this._queryEvents(normalized, offset, persistenceBinding)
       const result: SessionEventSearchPage = {
         session: target.header,
         ...page(rows, normalized.limit, row => this._eventHit(row), cursorOffset => encodeCursor({
@@ -433,9 +436,30 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
     }
     this._db?.close()
     this._db = undefined
+    if (this._worker !== undefined) {
+      const worker = this._worker
+      this._worker = undefined
+      await worker.close()
+    }
   }
 
   private async _open(): Promise<void> {
+    if (this.config.path !== ':memory:') {
+      const worker = new SqliteSearchWorkerClient()
+      try {
+        const opened = await worker.open(this.config.path, this.config.journalMode)
+        this._worker = worker
+        this._globalGeneration = opened.globalGeneration
+        this._localGeneration = opened.globalGeneration
+        return
+      } catch (error: unknown) {
+        await worker.close()
+        // Fall back in-process only when worker_threads are unavailable on this platform.
+        if (!(error instanceof Error && 'code' in error && error.code === 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM')) {
+          throw error
+        }
+      }
+    }
     this._db = await openSearchDatabase(this.config.path, this.config.journalMode)
     const state = this._db.prepare(
       'SELECT global_generation FROM search_state WHERE singleton = 1',
@@ -484,13 +508,24 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
 
   private async _reconcile(signal: AbortSignal | undefined): Promise<PersistenceBinding> {
     assertNotAborted(signal)
-    const db = this._requireDb()
-    const persistedRows = db.prepare(
-      'SELECT id, revision, generation FROM persisted_sessions',
-    ).all() as unknown as IndexedPersistedRow[]
-    const liveRows = db.prepare(
-      'SELECT id, fingerprint, persisted, generation FROM temp.live_sessions',
-    ).all() as unknown as IndexedLiveRow[]
+    let persistedRows: readonly IndexedPersistedRow[]
+    let liveRows: readonly IndexedLiveRow[]
+    let nextMainGeneration: number
+    if (this._worker !== undefined) {
+      const state = await waitWithAbort(this._worker.readIndexState(), signal)
+      persistedRows = state.persistedRows
+      liveRows = state.liveRows
+      nextMainGeneration = state.mainGeneration
+    } else {
+      const db = this._requireDb()
+      persistedRows = db.prepare(
+        'SELECT id, revision, generation FROM persisted_sessions',
+      ).all() as unknown as IndexedPersistedRow[]
+      liveRows = db.prepare(
+        'SELECT id, fingerprint, persisted, generation FROM temp.live_sessions',
+      ).all() as unknown as IndexedLiveRow[]
+      nextMainGeneration = this._mainGeneration()
+    }
     const persistedById = new Map(persistedRows.map(row => [row.id as SessionId, row]))
     const liveById = new Map(liveRows.map(row => [row.id as SessionId, row]))
     const observation = await this._observeStable(persistedById, signal)
@@ -514,7 +549,6 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
       || liveChanges.length > 0
       || liveDeletes.length > 0
 
-    let nextMainGeneration = this._mainGeneration()
     let nextLocalGeneration = this._localGeneration
     if (persistentChanges.length > 0 || persistentDeletes.length > 0) nextMainGeneration += 1
     const liveWrites: LiveIndexWrite[] = liveChanges.map((entry) => {
@@ -532,45 +566,109 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
     })
 
     if (hasWrites) {
-      let began = false
-      try {
-        db.exec('BEGIN IMMEDIATE')
-        began = true
-        for (const row of persistentDeletes) this._deleteSession('persisted', row.id as SessionId)
-        for (const entry of persistentChanges) {
-          /* v8 ignore next -- observation loads every entry whose revision differs */
-          if (entry.loaded === undefined) throw new Error(`missing loaded revision for session "${entry.header.id}"`)
-          this._replacePersistedSession(entry.loaded, entry.revision, nextMainGeneration)
+      if (this._worker !== undefined) {
+        try {
+          const workerPersistedChanges: WorkerPersistedReplacement[] = persistentChanges.map((entry) => {
+            if (entry.loaded === undefined) throw new Error(`missing loaded revision for session "${entry.header.id}"`)
+            return {
+              id: entry.loaded.header.id,
+              headerBindings: headerBindings(entry.loaded.header, entry.loaded.inheritedEventCount),
+              revision: entry.revision,
+              generation: nextMainGeneration,
+              documents: entry.loaded.documents(),
+            }
+          })
+          const workerLiveWrites: WorkerLiveWrite[] = liveWrites.map((write) => {
+            if (write.kind === 'append') {
+              const live = write.entry.live
+              if (live === undefined) throw new Error(`missing live append proof for session "${write.entry.header.id}"`)
+              return {
+                kind: 'append',
+                id: write.entry.header.id,
+                fingerprint: write.entry.fingerprint,
+                persisted: write.persisted,
+                generation: write.generation,
+                documents: live.appendedDocuments(write.fromIndex),
+              }
+            }
+            if (write.kind === 'metadata') {
+              return {
+                kind: 'metadata',
+                id: write.entry.header.id,
+                fingerprint: write.entry.fingerprint,
+                persisted: write.persisted,
+                generation: write.generation,
+              }
+            }
+            return {
+              kind: 'replace',
+              id: write.entry.header.id,
+              headerBindings: headerBindings(write.entry.header, write.entry.inheritedEventCount),
+              fingerprint: write.entry.fingerprint,
+              persisted: write.persisted,
+              generation: write.generation,
+              documents: write.entry.documents(),
+            }
+          })
+          await waitWithAbort(this._worker.commitReconcile({
+            persistentDeletes: persistentDeletes.map(row => row.id),
+            persistentChanges: workerPersistedChanges,
+            updateMainGeneration: persistentChanges.length > 0 || persistentDeletes.length > 0
+              ? nextMainGeneration
+              : undefined,
+            liveDeletes: liveDeletes.map(row => row.id),
+            liveWrites: workerLiveWrites,
+          }), signal)
+        } catch (error: unknown) {
+          if (isAbort(error)) throw error
+          throw new SessionQueryError(
+            `session-search reconciliation failed: ${errorMessage(error)}`,
+            'SESSION_QUERY_INDEX_FAILED',
+            { cause: error },
+          )
         }
-        if (persistentChanges.length > 0 || persistentDeletes.length > 0) {
-          db.prepare('UPDATE search_state SET global_generation = ? WHERE singleton = 1').run(nextMainGeneration)
-        }
-        for (const row of liveDeletes) this._deleteSession('live', row.id as SessionId)
-        for (const write of liveWrites) {
-          if (write.kind === 'append') {
-            this._appendLiveSession(write.entry, write.fromIndex, write.generation, write.persisted)
-          } else if (write.kind === 'metadata') {
-            this._updateLiveSession(write.entry, write.generation, write.persisted)
-          } else {
-            this._replaceLiveSession(write.entry, write.generation, write.persisted)
+      } else {
+        const db = this._requireDb()
+        let began = false
+        try {
+          db.exec('BEGIN IMMEDIATE')
+          began = true
+          for (const row of persistentDeletes) this._deleteSession('persisted', row.id as SessionId)
+          for (const entry of persistentChanges) {
+            /* v8 ignore next -- observation loads every entry whose revision differs */
+            if (entry.loaded === undefined) throw new Error(`missing loaded revision for session "${entry.header.id}"`)
+            this._replacePersistedSession(entry.loaded, entry.revision, nextMainGeneration)
           }
-        }
-        db.exec('COMMIT')
-      } catch (error: unknown) {
-        /* v8 ignore next -- a BEGIN failure has no transaction to roll back; the common wrapper still reports it. */
-        if (began) {
-          /* v8 ignore next 5 -- ROLLBACK failure requires a SQLite double fault; the original failure remains actionable. */
-          try {
-            db.exec('ROLLBACK')
-          } catch (_rollbackFailed) {
-            // The original SQLite failure remains the actionable cause.
+          if (persistentChanges.length > 0 || persistentDeletes.length > 0) {
+            db.prepare('UPDATE search_state SET global_generation = ? WHERE singleton = 1').run(nextMainGeneration)
           }
+          for (const row of liveDeletes) this._deleteSession('live', row.id as SessionId)
+          for (const write of liveWrites) {
+            if (write.kind === 'append') {
+              this._appendLiveSession(write.entry, write.fromIndex, write.generation, write.persisted)
+            } else if (write.kind === 'metadata') {
+              this._updateLiveSession(write.entry, write.generation, write.persisted)
+            } else {
+              this._replaceLiveSession(write.entry, write.generation, write.persisted)
+            }
+          }
+          db.exec('COMMIT')
+        } catch (error: unknown) {
+          /* v8 ignore next -- a BEGIN failure has no transaction to roll back; the common wrapper still reports it. */
+          if (began) {
+            /* v8 ignore next 5 -- ROLLBACK failure requires a SQLite double fault; the original failure remains actionable. */
+            try {
+              db.exec('ROLLBACK')
+            } catch (_rollbackFailed) {
+              // The original SQLite failure remains the actionable cause.
+            }
+          }
+          throw new SessionQueryError(
+            `session-search reconciliation failed: ${errorMessage(error)}`,
+            'SESSION_QUERY_INDEX_FAILED',
+            { cause: error },
+          )
         }
-        throw new SessionQueryError(
-          `session-search reconciliation failed: ${errorMessage(error)}`,
-          'SESSION_QUERY_INDEX_FAILED',
-          { cause: error },
-        )
       }
     }
 
@@ -761,11 +859,11 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
     }
   }
 
-  private _querySessions(
+  private async _querySessions(
     request: NormalizedSessionRequest,
     offset: number,
     persistenceBinding: PersistenceBinding,
-  ): SearchRow[] {
+  ): Promise<SearchRow[]> {
     const selected = selectedDocumentsSql()
     const sessionWhere = buildSessionWhere(request.sessionFilters)
     const eventWhere = buildEventWhere(request.eventFilters)
@@ -779,7 +877,7 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
       offset,
     ]
     assertPortableBindingCount(bindings.length)
-    return this._requireDb().prepare(`
+    const sql = `
       ${selected.sql},
       filtered AS (
         SELECT * FROM matched ${where.length === 0 ? '' : `WHERE ${where}`}
@@ -795,14 +893,16 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
       WHERE event_rank = 1
       ORDER BY match_count DESC, document_length ASC, time DESC, session_id ASC, seq DESC
       LIMIT ? OFFSET ?
-    `).all(...bindings) as unknown as SearchRow[]
+    `
+    if (this._worker !== undefined) return this._worker.query(sql, bindings)
+    return this._requireDb().prepare(sql).all(...bindings) as unknown as SearchRow[]
   }
 
-  private _queryEvents(
+  private async _queryEvents(
     request: NormalizedEventRequest,
     offset: number,
     persistenceBinding: PersistenceBinding,
-  ): SearchRow[] {
+  ): Promise<SearchRow[]> {
     const selected = selectedDocumentsSql()
     const eventWhere = buildEventWhere(request.filters)
     assertFts5OuterPredicateCount(1 + eventWhere.predicateCount)
@@ -815,19 +915,36 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
       offset,
     ]
     assertPortableBindingCount(bindings.length)
-    return this._requireDb().prepare(`
+    const sql = `
       ${selected.sql}
       SELECT * FROM matched
       WHERE ${where}
       ORDER BY match_count DESC, document_length ASC, time DESC, seq DESC
       LIMIT ? OFFSET ?
-    `).all(...bindings) as unknown as SearchRow[]
+    `
+    if (this._worker !== undefined) return this._worker.query(sql, bindings)
+    return this._requireDb().prepare(sql).all(...bindings) as unknown as SearchRow[]
   }
 
-  private _targetObservation(
+  private async _targetObservation(
     sessionId: SessionId,
     persistenceBinding: PersistenceBinding,
-  ): { header: SessionHeader; generation: string } {
+  ): Promise<{ header: SessionHeader; generation: string }> {
+    if (this._worker !== undefined) {
+      const target = await this._worker.targetObservation(sessionId, persistenceBinding.service !== undefined)
+      if (target !== undefined) {
+        return {
+          header: rowHeader(target.row),
+          generation: target.source === 'live'
+            ? `live:${target.generation}`
+            : `persisted:${this._persistenceEpoch}:${target.generation}`,
+        }
+      }
+      throw new SessionQueryError(
+        `session "${sessionId}" not found`,
+        'SESSION_QUERY_SESSION_NOT_FOUND',
+      )
+    }
     const db = this._requireDb()
     const live = db.prepare(
       `SELECT
@@ -898,7 +1015,7 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
 function headerBindings(
   header: SessionHeader,
   inheritedEventCount: SessionLogOffset,
-): (string | number | null)[] {
+): HeaderBindingTuple {
   return [
     header.id,
     header.version,
@@ -908,7 +1025,7 @@ function headerBindings(
     header.isSeeded ? inheritedEventCount : null,
     header.delegationDepth ?? null,
     header.agentPreset ?? null,
-  ]
+  ] as const
 }
 
 function selectedDocumentsSql(): { sql: string } {

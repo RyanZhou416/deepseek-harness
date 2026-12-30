@@ -20,8 +20,8 @@ import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import { dshCachePath, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import type { NormalizationPolicy } from './normalization.ts'
 import { CompressionLimiter, compressionFailure } from './compression-limiter.ts'
-import { ImagePreviewWorkerPool } from './preview-worker-pool.ts'
-import { commitPreparedImageFile, normalizedImagePath, prepareImageFile, readImageFile, validateImageFile } from './store.ts'
+import { ImagePreviewWorkerPool, MIN_OFFLOAD_IMAGE_BYTES } from './preview-worker-pool.ts'
+import { commitPreparedImageFile, normalizedImagePath, prepareImageFile, readImageFile } from './store.ts'
 import {
   readFileStreamVerbatim, saveFileStreamVerbatim, saveFileVerbatim, storedFilePath,
 } from './file-store.ts'
@@ -227,18 +227,21 @@ export class LocalAttachmentStore extends AttachmentStore {
     }
     this.imageCompressionConcurrency = compressionConcurrency
     this.compression = new CompressionLimiter(compressionConcurrency)
-    this.previewPool = new ImagePreviewWorkerPool(join(this.cacheRoot, 'image-previews'))
+    this.previewPool = new ImagePreviewWorkerPool(
+      join(this.cacheRoot, 'image-previews'),
+      Math.max(2, compressionConcurrency),
+    )
     ctx.effect(() => () => this.previewPool.dispose(), 'attachment-local: preview worker pool')
   }
 
   async validateImage(input: SaveImageAttachment): Promise<void> {
-    await this.compression.run(() => validateImageFile(input, this.imageLimits, this.normalizationPolicy))
+    await this.compression.run(() => this.prepareOffloaded(input))
   }
 
   override async saveImages(inputs: readonly SaveImageAttachment[]): Promise<readonly ImageAttachmentRef[]> {
     this.validateImageBatch(inputs)
     const prepared = await Promise.all(inputs.map(input => this.compression.run(
-      () => prepareImageFile(input, this.imageLimits, this.normalizationPolicy),
+      () => this.prepareOffloaded(input),
     )))
     const refs: ImageAttachmentRef[] = []
     for (const image of prepared) refs.push(await commitPreparedImageFile(this.root, image))
@@ -247,7 +250,7 @@ export class LocalAttachmentStore extends AttachmentStore {
 
   async saveImage(input: SaveImageAttachment): Promise<ImageAttachmentRef> {
     const prepared = await this.compression.run(
-      () => prepareImageFile(input, this.imageLimits, this.normalizationPolicy),
+      () => this.prepareOffloaded(input),
     )
     return commitPreparedImageFile(this.root, prepared)
   }
@@ -334,6 +337,16 @@ export class LocalAttachmentStore extends AttachmentStore {
     }
     if (operation === undefined) {
       const shared = new SharedRequest<RequestImageAttachment>(sharedSignal => this.compression.run(async () => {
+        if (stored === undefined && ref.bytes >= MIN_OFFLOAD_IMAGE_BYTES) {
+          return await this.previewPool.readRequestImage(
+            this.root,
+            this.cacheRoot,
+            ref,
+            target,
+            this.requestImageResizePolicy,
+            sharedSignal,
+          )
+        }
         const request = await readRequestImageFile(
           this.cacheRoot,
           stored ?? await this.readImage(ref, sharedSignal),
@@ -350,6 +363,13 @@ export class LocalAttachmentStore extends AttachmentStore {
       }).catch(() => {})
     }
     return operation.wait(signal)
+  }
+
+  private prepareOffloaded(input: SaveImageAttachment) {
+    if (input.data.byteLength < MIN_OFFLOAD_IMAGE_BYTES) {
+      return prepareImageFile(input, this.imageLimits, this.normalizationPolicy)
+    }
+    return this.previewPool.prepareImage(input, this.imageLimits, this.normalizationPolicy)
   }
 
 }
