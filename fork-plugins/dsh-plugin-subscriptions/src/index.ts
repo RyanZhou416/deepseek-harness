@@ -2739,7 +2739,8 @@ export function apply(ctx: Context, config: Config): void {
       // Announce forced refresh only after the replacement catalog is ready.
       if (force) handles.get(provider)?.replace([provider])
       return {
-        provider, settings: safePreferences(provider), models: rows, tools: PROVIDER_TOOLS[provider],
+        provider, settings: safePreferences(provider), models: rows,
+        tools: config.proprietaryTools === true ? PROVIDER_TOOLS[provider] : [],
         ...(provider === 'google-ai-ultra' ? googleOAuth() : {}),
         // The config value the "follow config" choice resolves to, for the Settings page to label it.
         ...(provider === 'claude' ? { promptCacheTtlDefault: claudePromptCacheTtl } : {}),

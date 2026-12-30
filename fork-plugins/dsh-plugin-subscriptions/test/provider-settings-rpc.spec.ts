@@ -113,6 +113,8 @@ test('default plugin config registers no proprietary tools (x_search, image_gene
   const tools = new Set<string>()
   const searchProviders: string[] = []
   new LlmRuntime(ctx)
+  const connection = createFakeConnection()
+  ctx.provide('connection', connection.connection)
   ctx.provide('tools', { register: (definition: { name: string }) => { tools.add(definition.name); return () => {} } })
   ctx.provide('web', { registerSearchProvider: (provider: { id: string }) => { searchProviders.push(provider.id); return () => {} } } as never)
   const runtime = ctx.plugin(plugin, { providers: ['codex', 'grok'], pool: { enabled: false } })
@@ -120,6 +122,13 @@ test('default plugin config registers no proprietary tools (x_search, image_gene
     await new Promise(resolve => setTimeout(resolve, 50))
     assert.deepEqual([...tools], [])
     assert.deepEqual(searchProviders, [])
+    const call = (endpoint: string, payload: unknown) => connection.handler(endpoint, payload, new AbortController().signal)
+    const codexCatalog = await call('providerSettings', { provider: 'codex' })
+    const grokCatalog = await call('providerSettings', { provider: 'grok' })
+    assert.equal(codexCatalog.ok, true)
+    assert.equal(grokCatalog.ok, true)
+    assert.deepEqual((codexCatalog.value as { tools: string[] }).tools, [])
+    assert.deepEqual((grokCatalog.value as { tools: string[] }).tools, [])
   } finally {
     await runtime.dispose()
     if (previous === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previous
