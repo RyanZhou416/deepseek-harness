@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { registerWithAlias, TOOL_ALIASES } from '../src/tools/registration.js'
+import { Config } from '../src/index.js'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 
 function definition(name: string): ToolDefinition {
@@ -41,4 +42,9 @@ test('registerWithAlias skips and warns when canonical and alias collide', () =>
   assert.equal(warnings.length, 1)
   assert.match(warnings[0]!, /x_search/)
   assert.deepEqual([...tools.names].sort(), ['dsh_subscriptions_x_search', 'x_search'])
+})
+
+test('Config.proprietaryTools defaults to false so x_search, image_generate, and video_generate stay globally disabled', () => {
+  assert.equal(Config({}).proprietaryTools, false)
+  assert.equal(Config({ proprietaryTools: true }).proprietaryTools, true)
 })

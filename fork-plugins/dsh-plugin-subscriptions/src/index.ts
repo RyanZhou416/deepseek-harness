@@ -332,6 +332,13 @@ export interface Config {
    * request body is unchanged.
    */
   claudeDeferTools?: string[]
+  /**
+   * Enable provider-proprietary subscription capabilities (`x_search`,
+   * `image_generate`, `video_generate`, and the Codex search provider).
+   * Defaults to `false` so subscription accounts expose only LLM chat models
+   * unless explicitly opted in.
+   */
+  proprietaryTools?: boolean
   /** Whether and how long a route waits out a closed rate-limit window. */
   rateLimit?: RateLimitConfig
   /** Advisory model catalogs overriding the built-in defaults, per provider. */
@@ -408,6 +415,7 @@ export const Config: z<Config> = z.object({
   streamIdleTimeoutMs: z.number().min(1).default(DEFAULT_STREAM_IDLE_TIMEOUT_MS),
   claudePromptCacheTtl: z.union(['5m', '1h']).default(DEFAULT_PROMPT_CACHE_TTL),
   claudeDeferTools: z.array(z.string()).default([]),
+  proprietaryTools: z.boolean().default(false),
   rateLimit: z.object({
     wait: z.boolean().default(true),
     maxWaitMs: z.number().min(1).default(DEFAULT_RATE_LIMIT_MAX_WAIT_MS),
@@ -2803,7 +2811,8 @@ export function apply(ctx: Context, config: Config): void {
   // reports WEB_PROVIDER_UNAVAILABLE the way dsh-tool-web expects. Denying the
   // tool per agent would instead take web_search away from every other
   // provider in the composition.
-  if (codexTokens !== undefined) {
+  const proprietaryToolsEnabled = config.proprietaryTools === true
+  if (proprietaryToolsEnabled && codexTokens !== undefined) {
     const tokens = codexTokens
     ctx.inject(['web'], webCtx => {
       webCtx.web.registerSearchProvider(new CodexWebSearchProvider({
@@ -2849,7 +2858,7 @@ export function apply(ctx: Context, config: Config): void {
   }
   ctx.inject(['tools'], (toolsCtx) => {
     const registeredNames = new Map<string, string>()
-    if (grokTokens !== undefined) {
+    if (proprietaryToolsEnabled && grokTokens !== undefined) {
       for (const definition of [
         createXSearchTool({ tokens: grokTokens }),
         createVideoGenerateTool({ tokens: grokTokens }),
@@ -2858,7 +2867,7 @@ export function apply(ctx: Context, config: Config): void {
         if (result !== undefined) registeredNames.set(definition.name, result.name)
       }
     }
-    if (codexTokens !== undefined || grokTokens !== undefined) {
+    if (proprietaryToolsEnabled && (codexTokens !== undefined || grokTokens !== undefined)) {
       const result = registerWithAlias(toolsCtx.tools, createImageGenerateTool({
         imagePool,
         ...codexTokens === undefined ? {} : { codexTokens },
@@ -2898,23 +2907,25 @@ export function apply(ctx: Context, config: Config): void {
     }
     // Restrictions are scoped to each agent. Keep global definitions registered
     // so already-open sessions retain both their schemas and execution path.
-    toolsCtx.on('agent/created', ({ agent }) => {
-      const at = agent.session.header.createdAt
-      const deny: string[] = []
-      if (grokTokens !== undefined) {
-        for (const tool of ['x_search', 'video_generate'] as const) {
-          const registered = registeredNames.get(tool)
-          if (registered !== undefined && !preferences.toolEnabled('grok', tool, at)) deny.push(registered)
+    if (proprietaryToolsEnabled) {
+      toolsCtx.on('agent/created', ({ agent }) => {
+        const at = agent.session.header.createdAt
+        const deny: string[] = []
+        if (grokTokens !== undefined) {
+          for (const tool of ['x_search', 'video_generate'] as const) {
+            const registered = registeredNames.get(tool)
+            if (registered !== undefined && !preferences.toolEnabled('grok', tool, at)) deny.push(registered)
+          }
         }
-      }
-      if ((codexTokens !== undefined || grokTokens !== undefined)
-        && !(codexTokens !== undefined && preferences.toolEnabled('codex', 'image_generate', at))
-        && !(grokTokens !== undefined && preferences.toolEnabled('grok', 'image_generate', at))) {
-        const registered = registeredNames.get('image_generate')
-        if (registered !== undefined) deny.push(registered)
-      }
-      if (deny.length) agent.ctx.tools.restrict({ deny })
-      return undefined
-    })
+        if ((codexTokens !== undefined || grokTokens !== undefined)
+          && !(codexTokens !== undefined && preferences.toolEnabled('codex', 'image_generate', at))
+          && !(grokTokens !== undefined && preferences.toolEnabled('grok', 'image_generate', at))) {
+          const registered = registeredNames.get('image_generate')
+          if (registered !== undefined) deny.push(registered)
+        }
+        if (deny.length) agent.ctx.tools.restrict({ deny })
+        return undefined
+      })
+    }
   })
 }

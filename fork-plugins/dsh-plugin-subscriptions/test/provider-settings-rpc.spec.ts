@@ -33,7 +33,7 @@ test('provider settings RPC edits picker visibility without losing the editor ca
     if (unavailable && model === 'm2') throw new Error('capabilities unavailable')
     return { provider, id: model, name: model, reasoning: { efforts: [{ id: ReasoningEffortId('high'), name: 'High' }] } }
   }
-  const runtime = ctx.plugin(plugin, { providers: ['codex', 'grok'], pool: { enabled: false }, models: { codex: [{ id: 'm1', name: 'Model 1', inputModalities: ['text'] }, { id: 'm2', name: 'Model 2', inputModalities: ['text'] }] } })
+  const runtime = ctx.plugin(plugin, { providers: ['codex', 'grok'], proprietaryTools: true, pool: { enabled: false }, models: { codex: [{ id: 'm1', name: 'Model 1', inputModalities: ['text'] }, { id: 'm2', name: 'Model 2', inputModalities: ['text'] }] } })
   try {
     await new Promise(resolve => setTimeout(resolve, 50))
     if (!connection.registered()) await runtime
@@ -100,6 +100,28 @@ test('provider settings RPC edits picker visibility without losing the editor ca
   } finally {
     await runtime.dispose()
     CodexAdapter.prototype.resolveOwnModel = originalResolve
+    if (previous === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previous
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('default plugin config registers no proprietary tools (x_search, image_generate, video_generate, or Codex search)', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'proprietary-tools-off-'))
+  const previous = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  const ctx = new Context()
+  const tools = new Set<string>()
+  const searchProviders: string[] = []
+  new LlmRuntime(ctx)
+  ctx.provide('tools', { register: (definition: { name: string }) => { tools.add(definition.name); return () => {} } })
+  ctx.provide('web', { registerSearchProvider: (provider: { id: string }) => { searchProviders.push(provider.id); return () => {} } } as never)
+  const runtime = ctx.plugin(plugin, { providers: ['codex', 'grok'], pool: { enabled: false } })
+  try {
+    await new Promise(resolve => setTimeout(resolve, 50))
+    assert.deepEqual([...tools], [])
+    assert.deepEqual(searchProviders, [])
+  } finally {
+    await runtime.dispose()
     if (previous === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previous
     await rm(home, { recursive: true, force: true })
   }
