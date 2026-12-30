@@ -120,7 +120,7 @@ test('Config defaults disable idle killing for main sessions and processes while
     assert.equal(cfg.idleSessionTtlMs, 0);
     assert.equal(cfg.idleProcessTtlMs, 0);
     assert.equal(cfg.maxLiveSessions, 64);
-    assert.equal(cfg.subagentSessionTtlMs, 600_000);
+    assert.equal(cfg.subagentSessionTtlMs, 10_800_000);
 
     const rt = Object.create(AntigravityRuntime.prototype);
     rt.disposed = false;
@@ -135,7 +135,7 @@ test('Config defaults disable idle killing for main sessions and processes while
     rt.isIdle = (conv) => conv.turn === undefined && !conv.opening;
     rt.maybePruneAcpLogs = () => {};
 
-    const oldTime = Date.now() - 3_600_000;
+    const oldTime = Date.now() - 14_400_000;
     const mainConv = { key: 'main-1', isSubagent: false, accountId: 'default', sessionId: 's-main', turn: undefined, opening: false, lastUsed: oldTime };
     const subConv = { key: 'sub-1', isSubagent: true, accountId: 'default', sessionId: 's-sub', turn: undefined, opening: false, lastUsed: oldTime };
     rt.conversations = new Map([['main-1', mainConv], ['sub-1', subConv]]);

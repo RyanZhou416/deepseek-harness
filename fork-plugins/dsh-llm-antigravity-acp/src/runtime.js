@@ -36,7 +36,7 @@ import { delay, digest, KeyedMutex } from "./util.js";
 export { boundBridgeContent, boundBridgeToolText, buildInlineToolResultPrompt, compactBridgeTool, consumeToolDelta, filterToolsForEngineMode, MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, NATIVE_OVERLAPPING_DSH_TOOLS, resolveActiveToolSchemas, } from "./tool-bridge.js";
 /** Parked calls answer with a still-running notice before Gemini cache TTL expiry and agy's 180-second MCP deadline. */
 export const DEFAULT_RELAY_AFTER_MS = 85_000;
-const DEFAULT_SUBAGENT_SESSION_TTL_MS = 600_000;
+const DEFAULT_SUBAGENT_SESSION_TTL_MS = 10_800_000;
 const DEFAULT_IDLE_PROCESS_TTL_MS = 0;
 const SWEEP_INTERVAL_MS = 15_000;
 const LOW_MEMORY_BYTES = 1.5 * 1024 * 1024 * 1024;
