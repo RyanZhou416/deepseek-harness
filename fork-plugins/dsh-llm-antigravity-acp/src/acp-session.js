@@ -163,6 +163,8 @@ export function mountBridge(conv, port) {
                 conv.configOptions = update.configOptions;
                 port.observeConfigOptions(update.configOptions);
             }
+            if (conv.cancellingTurn === true)
+                return;
             if (recordReportedToolCall(conv, update) === 'conflict') {
                 port.warn(`antigravity-acp: agent reported conflicting identity for tool call ${String(update.toolCallId)}`);
             }

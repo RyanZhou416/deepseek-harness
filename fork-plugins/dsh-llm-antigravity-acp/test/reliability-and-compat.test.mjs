@@ -1,0 +1,295 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { Config } from '../src/config.js';
+import { AcpTurn, pumpStep } from '../src/conversation.js';
+import { fileUriToLocalPath, MarkdownFileUriNormalizer, normalizeMarkdownFileUris } from '../src/markdown-normalize.js';
+import { AntigravityRuntime, filterToolsForEngineMode, NATIVE_OVERLAPPING_DSH_TOOLS } from '../src/runtime.js';
+import { mountBridge } from '../src/acp-session.js';
+import { deferred } from '../src/util.js';
+
+async function collectStep(turn, host = {}, signal = new AbortController().signal) {
+    const chunks = [];
+    for await (const chunk of pumpStep(turn, {
+        parkSettleMs: 5,
+        maxContinuations: 1,
+        continuePrompt: async () => ({ stopReason: 'end_turn' }),
+        cancel: () => {},
+        recordUsage: () => {},
+        ...host,
+    }, signal)) {
+        chunks.push(chunk);
+    }
+    return chunks;
+}
+
+test('markdown-normalize converts file:// links, images, and ref definitions across chunks while leaving code untouched', () => {
+    assert.equal(fileUriToLocalPath('file:///D:/repo/a%20b/chart.png'), 'D:/repo/a b/chart.png');
+    assert.equal(fileUriToLocalPath('file:///D:/repo/foo.cpp#L10-L25'), 'D:/repo/foo.cpp#L10-L25');
+    assert.equal(fileUriToLocalPath('file:///home/user/pic.png'), '/home/user/pic.png');
+    assert.equal(fileUriToLocalPath('file://localhost/C:/tmp/a.png'), 'C:/tmp/a.png');
+    assert.equal(fileUriToLocalPath('file://filesrv/share/a.png'), '//filesrv/share/a.png');
+    assert.equal(fileUriToLocalPath('https://example.com/a.png'), undefined);
+
+    const input = [
+        '查看图片：![设计图](file:///D:/My%20Project/Temp/01_overview.png "总览")',
+        '未编码空格路径：![宽图](file:///D:/My Project/Temp/02 chart.png)',
+        '以及源码：[CityDetail.cpp](file:///D:/My%20Project/src/CityDetail.cpp#L42-L60)',
+        '尖括号形式：[说明](<file:///C:/Users/Test/a b.md#L3>)',
+        '',
+        '[ref1]: file:///D:/My%20Project/docs/spec.md',
+        '',
+        '行内代码保留 `![ignore](file:///D:/secret.png)` 和 ``[ignore2](file:///D:/a.ts)``。',
+        '',
+        '```markdown',
+        '![codeblock](file:///D:/inside_fence.png)',
+        '[fence-link](file:///D:/inside_fence.ts#L1)',
+        '```',
+        '',
+        '代码块之后恢复：[ok.png](file:///D:/after.png)',
+    ].join('\n');
+
+    const expected = [
+        '查看图片：![设计图](<D:/My Project/Temp/01_overview.png> "总览")',
+        '未编码空格路径：![宽图](<D:/My Project/Temp/02 chart.png>)',
+        '以及源码：[CityDetail.cpp](<D:/My Project/src/CityDetail.cpp#L42-L60>)',
+        '尖括号形式：[说明](<C:/Users/Test/a b.md#L3>)',
+        '',
+        '[ref1]: <D:/My Project/docs/spec.md>',
+        '',
+        '行内代码保留 `![ignore](file:///D:/secret.png)` 和 ``[ignore2](file:///D:/a.ts)``。',
+        '',
+        '```markdown',
+        '![codeblock](file:///D:/inside_fence.png)',
+        '[fence-link](file:///D:/inside_fence.ts#L1)',
+        '```',
+        '',
+        '代码块之后恢复：[ok.png](<D:/after.png>)',
+    ].join('\n');
+
+    assert.equal(normalizeMarkdownFileUris(input), expected);
+
+    // Stress test streaming chunk boundaries (1-char, 3-char, and 7-char chunks)
+    for (const step of [1, 3, 7]) {
+        const norm = new MarkdownFileUriNormalizer();
+        let out = '';
+        for (let i = 0; i < input.length; i += step) {
+            out += norm.push(input.slice(i, i + step));
+        }
+        out += norm.flush();
+        assert.equal(out, expected, `chunk step=${step} must match one-shot output`);
+    }
+});
+
+test('pumpStep streams normalized Markdown file:// links and images cleanly', async () => {
+    const turn = new AcpTurn('norm01', true);
+    turn.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '图：![图1](file:' } });
+    turn.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '///D:/a%20b/1.png) 见 [c.ts](file:///D:/c.ts#L9)' } });
+    turn.events.push({ kind: 'done', result: { stopReason: 'end_turn' } });
+
+    const chunks = await collectStep(turn);
+    const textBlock = chunks.find(c => c.type === 'block-end' && c.block.type === 'text');
+    assert.ok(textBlock);
+    assert.equal(textBlock.block.text, '图：![图1](<D:/a b/1.png>) 见 [c.ts](<D:/c.ts#L9>)');
+});
+
+test('filterToolsForEngineMode bridges all DSH tools in both native and bridge modes', () => {
+    assert.equal(NATIVE_OVERLAPPING_DSH_TOOLS.size, 0);
+    const declared = [
+        'read', 'write', 'edit', 'bash', 'glob', 'grep', 'working_directory',
+        'job_list', 'job_output', 'job_kill',
+        'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource',
+        'pwsh', 'apply_patch', 'present',
+    ].map(name => ({ name, description: name, parameters: { type: 'object', properties: {} } }));
+
+    const nativeFiltered = filterToolsForEngineMode(declared, 'native');
+    const bridgeFiltered = filterToolsForEngineMode(declared, 'bridge');
+    assert.deepEqual(nativeFiltered.map(t => t.name), declared.map(t => t.name));
+    assert.deepEqual(bridgeFiltered.map(t => t.name), declared.map(t => t.name));
+});
+
+test('Config defaults disable idle killing for main sessions and processes while keeping subagent cleanup', () => {
+    const cfg = Config({});
+    assert.equal(cfg.idleSessionTtlMs, 0);
+    assert.equal(cfg.idleProcessTtlMs, 0);
+    assert.equal(cfg.maxLiveSessions, 64);
+    assert.equal(cfg.subagentSessionTtlMs, 45_000);
+
+    const rt = Object.create(AntigravityRuntime.prototype);
+    rt.disposed = false;
+    rt.lastLogPruneAt = Date.now();
+    rt.retiringTenants = new Map();
+    rt.host = { config: cfg, log: { info() {}, warn() {} } };
+    rt.pool = { lastUsed: () => 0 };
+    let resetCalls = [];
+    let stoppedProcs = 0;
+    rt.persistConversation = () => {};
+    rt.resetSession = async (conv) => { resetCalls.push(conv.key); };
+    rt.isIdle = (conv) => conv.turn === undefined && !conv.opening;
+    rt.maybePruneAcpLogs = () => {};
+
+    const oldTime = Date.now() - 3_600_000;
+    const mainConv = { key: 'main-1', isSubagent: false, accountId: 'default', sessionId: 's-main', turn: undefined, opening: false, lastUsed: oldTime };
+    const subConv = { key: 'sub-1', isSubagent: true, accountId: 'default', sessionId: 's-sub', turn: undefined, opening: false, lastUsed: oldTime };
+    rt.conversations = new Map([['main-1', mainConv], ['sub-1', subConv]]);
+    rt.slots = new Map([['default', {
+        layout: { id: 'default' },
+        process: { alive: true, stop() { stoppedProcs += 1; } },
+        starting: undefined,
+        readyAt: oldTime,
+        state: 'ready',
+    }]]);
+
+    rt.sweep();
+    assert.deepEqual(resetCalls, ['sub-1'], 'only idle subagent sessions should be swept by default');
+    assert.equal(rt.conversations.has('main-1'), true, 'idle main session must remain alive');
+    assert.equal(stoppedProcs, 0, 'idle agy acp process must not be killed by default');
+});
+
+test('turn.relaying never silently swallows final answer when model finishes without calling dsh_await_result', async () => {
+    const turn = new AcpTurn('relay01', true);
+    const call = turn.park('pwsh', { command: 'echo hi' });
+    // Step 1 finishes with tool-calls
+    const step1 = await collectStep(turn);
+    assert.equal(step1.at(-1).reason.kind, 'tool-calls');
+
+    // Simulate 85s relay activating, then model replying directly and ending turn without calling dsh_await_result
+    turn.beginRelay(call.id);
+    turn.onUpdate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'checking status' } });
+    turn.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '最终结论已产出，见 [out.png](file:///D:/out.png)' } });
+    turn.events.push({ kind: 'done', result: { stopReason: 'end_turn' } });
+
+    const step2 = await collectStep(turn);
+    const textEnd = step2.find(c => c.type === 'block-end' && c.block.type === 'text');
+    assert.ok(textEnd, 'buffered final text must be flushed rather than dropped');
+    assert.equal(textEnd.block.text, '最终结论已产出，见 [out.png](<D:/out.png>)');
+    assert.equal(step2.at(-1).reason.kind, 'stop');
+    assert.equal(turn.relaying, false);
+});
+
+test('turn.relaying clears when model parks a new tool call without awaiting the old one', async () => {
+    const turn = new AcpTurn('relay02', true);
+    const call1 = turn.park('pwsh', { command: 'slow' });
+    await collectStep(turn);
+
+    turn.beginRelay(call1.id);
+    turn.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '先检查日志' } });
+    const call2 = turn.park('pwsh', { command: 'tail' });
+    assert.equal(turn.relaying, false, 'parking a new tool call must unlock relay suppression');
+    assert.notEqual(call2.id, call1.id);
+
+    const step2 = await collectStep(turn);
+    assert.equal(step2.at(-1).reason.kind, 'tool-calls');
+    const textEnd = step2.find(c => c.type === 'block-end' && c.block.type === 'text');
+    assert.equal(textEnd?.block.text, '先检查日志');
+});
+
+test('empty end_turn on a follow-up step after tool calls raises EMPTY_RESPONSE instead of silent stop', async () => {
+    const turn = new AcpTurn('empty02', true);
+    turn.park('pwsh', { command: 'echo ok' });
+    const step1 = await collectStep(turn);
+    assert.equal(step1.at(-1).reason.kind, 'tool-calls');
+    assert.equal(turn.produced, true);
+
+    // Step 2: upstream ends turn with zero text and zero tool calls
+    turn.events.push({ kind: 'done', result: { stopReason: 'end_turn' } });
+    await assert.rejects(
+        () => collectStep(turn),
+        (err) => err?.code === 'EMPTY_RESPONSE',
+        'follow-up step with zero visible output must trigger EMPTY_RESPONSE retry rather than silent stop',
+    );
+});
+
+test('deliverResults detects disconnected MCP waiter and falls back to inline prompt delivery after settling prior turn', async () => {
+    const rt = Object.create(AntigravityRuntime.prototype);
+    rt.host = {
+        config: { inlineImageCancelGraceMs: 5, inlineImageCancelTimeoutMs: 500 },
+        canReadImages: () => false,
+        log: { info() {}, warn() {} },
+    };
+    rt.engineMode = () => 'native';
+    rt.usedTurnTags = new Set();
+    rt.pinUsageCursors = () => {};
+
+    const startedPrompts = [];
+    rt.startPrompt = (conv, _proc, blocks) => { startedPrompts.push({ turn: conv.turn, blocks }); };
+
+    let cancelledSessions = 0;
+    const prevPrompt = deferred();
+    const proc = {
+        cancel: () => {
+            cancelledSessions += 1;
+            setTimeout(() => prevPrompt.resolve(undefined), 5);
+        },
+    };
+
+    const turn = new AcpTurn('disc01', true);
+    const call = turn.park('pwsh', { command: 'long' });
+    // Simulate MCP client closing HTTP SSE before result arrived (not relayed)
+    call.activeWaiters = 0;
+    call.relayed = false;
+    call.aborted = true;
+    turn.pendingCalls.set(call.id, call);
+    turn.events.shift();
+
+    const conv = {
+        key: 'main-disc',
+        sessionId: 'acp-disc-1',
+        engineMode: 'native',
+        turn,
+        promptGen: 1,
+        promptSettled: prevPrompt.promise,
+        cancellingTurn: false,
+        reportedToolCalls: new Map(),
+        advertisedTools: [],
+        advertisedToolNames: new Set(),
+        knownTools: new Map(),
+        health: { beginTurn() {} },
+        reanswer: { blocks: [], blocksAreReplay: false },
+    };
+
+    const resumed = await rt.deliverResults(
+        conv,
+        { layout: { geminiDir: '/tmp/no-db' } },
+        [{ role: 'tool', toolCallId: call.id, content: [{ type: 'text', text: 'build succeeded' }] }],
+        proc,
+        [],
+        false,
+    );
+
+    assert.equal(resumed, true);
+    assert.equal(cancelledSessions, 1);
+    assert.equal(conv.cancellingTurn, false);
+    assert.equal(startedPrompts.length, 1);
+    assert.match(startedPrompts[0].blocks[0].text, /build succeeded/);
+});
+
+test('mountBridge ignores stray session/update chunks while cancellingTurn is active', () => {
+    const turn = new AcpTurn('cancel01', true);
+    const conv = {
+        purpose: 'main',
+        engineMode: 'native',
+        sessionCwd: '/tmp',
+        advertisedTools: [],
+        reportedToolCalls: new Map(),
+        cancellingTurn: true,
+        turn,
+    };
+    const { listener } = mountBridge(conv, {
+        bridgeUrl: 'http://127.0.0.1:1',
+        engineMode: 'native',
+        promptCloak: false,
+        system: '',
+        toolContracts: '',
+        registerTenant: () => {},
+        observeConfigOptions: () => {},
+        permission: () => ({ outcome: 'cancelled' }),
+        warn: () => {},
+    });
+
+    listener.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'stale tail' } });
+    assert.equal(turn.events.peek(), undefined, 'stale updates during cancellation must be dropped');
+
+    conv.cancellingTurn = false;
+    listener.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'fresh text' } });
+    assert.deepEqual(turn.events.peek(), { kind: 'text', text: 'fresh text' });
+});

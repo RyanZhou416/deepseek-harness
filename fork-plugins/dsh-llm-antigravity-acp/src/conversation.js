@@ -13,6 +13,7 @@
 import { LlmError, ToolCallId } from '@deepseek-ai/dsh-llm';
 import { AGENT_TOOL_PREFIX, CALL_TOOL_NAME } from "./history.js";
 import { labeled } from "./labels.js";
+import { MarkdownFileUriNormalizer } from "./markdown-normalize.js";
 import { AsyncQueue, deferred } from "./util.js";
 export { CALL_TOOL_NAME };
 /** Agent-side transport retry notice streamed as message text, e.g. `⚠ API error (attempt 1): …`. */
@@ -307,8 +308,12 @@ export class AcpTurn {
     lastMcpDenial;
     /** The agent ended the prompt. */
     finished = false;
-    /** A parked call was answered with a still-running notice and the agent has not resumed waiting yet. */
-    relaying = false;
+    /** Parked call ids currently answered with a still-running notice while waiting for `dsh_await_result`. */
+    relayingCallIds = new Set();
+    /** Text buffered while `relaying` is active; discarded on `dsh_await_result` or flushed if the turn moves on without awaiting. */
+    relaySuppressedText = '';
+    /** Thought chunks buffered while `relaying` is active; discarded on `dsh_await_result` or flushed if the turn moves on without awaiting. */
+    relaySuppressedThought = '';
     /** The turn produced visible text or a tool call. */
     produced = false;
     /** Agent-side transport retry notices dropped from the output. */
@@ -339,6 +344,62 @@ export class AcpTurn {
     constructor(turnTag, nativeMode = false) {
         this.turnTag = turnTag;
         this.nativeMode = nativeMode;
+    }
+    /** Whether any parked call is currently waiting for the agent to issue `dsh_await_result`. */
+    get relaying() {
+        return this.relayingCallIds.size > 0;
+    }
+    set relaying(value) {
+        if (value) {
+            this.relayingCallIds.add('__legacy__');
+        }
+        else {
+            this.relayingCallIds.clear();
+            this.relaySuppressedText = '';
+            this.relaySuppressedThought = '';
+        }
+    }
+    /** Mark a parked call as waiting for `dsh_await_result` after the relay timer fired. */
+    beginRelay(callId) {
+        this.relayingCallIds.add(callId);
+    }
+    /** Clear relay suppression for a specific call id once awaited or resolved. */
+    endRelay(callId) {
+        this.relayingCallIds.delete(callId);
+        if (this.relayingCallIds.size === 0) {
+            this.relaySuppressedText = '';
+            this.relaySuppressedThought = '';
+        }
+    }
+    /**
+     * Release relay suppression when the agent moves on (new tool call or turn end)
+     * instead of calling `dsh_await_result`, optionally restoring buffered output.
+     */
+    clearRelay(flushSuppressed = true) {
+        const thought = this.relaySuppressedThought;
+        const text = this.relaySuppressedText;
+        this.relayingCallIds.clear();
+        this.relaySuppressedThought = '';
+        this.relaySuppressedText = '';
+        if (!flushSuppressed)
+            return { thought: '', text: '' };
+        return { thought, text };
+    }
+    recordOrPushText(text) {
+        if (text.length === 0)
+            return;
+        if (this.relaying)
+            this.relaySuppressedText += text;
+        else
+            this.events.push({ kind: 'text', text });
+    }
+    recordOrPushThought(text) {
+        if (text.length === 0)
+            return;
+        if (this.relaying)
+            this.relaySuppressedThought += text;
+        else
+            this.events.push({ kind: 'thought', text });
     }
     /**
      * Record one batch of per-step model usage read from the local session DB.
@@ -422,8 +483,15 @@ export class AcpTurn {
      * @returns the parked call.
      */
     park(name, args) {
+        // If the agent issued a new tool call while a prior relay flag was active,
+        // clear relay suppression so subsequent output is never silently swallowed.
+        const restored = this.clearRelay(true);
+        if (restored.thought.length > 0)
+            this.events.push({ kind: 'thought', text: restored.thought });
+        if (restored.text.length > 0)
+            this.events.push({ kind: 'text', text: restored.text });
         const held = this.recoverNoticeHold();
-        if (held.length > 0 && !this.relaying)
+        if (held.length > 0)
             this.events.push({ kind: 'text', text: held });
         this.agentFailure = undefined;
         this.pendingNativeDenials.length = 0;
@@ -433,6 +501,9 @@ export class AcpTurn {
             name,
             argumentsJson: JSON.stringify(args),
             result: deferred(),
+            activeWaiters: 0,
+            relayed: false,
+            aborted: false,
         };
         this.calls.set(call.id, call);
         this.events.push({ kind: 'park', call });
@@ -450,10 +521,10 @@ export class AcpTurn {
         }
         if (update.sessionUpdate === 'agent_thought_chunk') {
             const held = this.recoverNoticeHold();
-            if (held.length > 0 && !this.relaying)
-                this.events.push({ kind: 'text', text: held });
-            if (text.length > 0 && !this.relaying)
-                this.events.push({ kind: 'thought', text });
+            if (held.length > 0)
+                this.recordOrPushText(held);
+            if (text.length > 0)
+                this.recordOrPushThought(text);
             return;
         }
         if (this.nativeMode
@@ -465,10 +536,9 @@ export class AcpTurn {
             if (summary !== undefined) {
                 this.tracedToolCallIds.add(update.toolCallId);
                 const held = this.recoverNoticeHold();
-                if (held.length > 0 && !this.relaying)
-                    this.events.push({ kind: 'text', text: held });
-                if (!this.relaying)
-                    this.events.push({ kind: 'thought', text: `\n[agy] ${summary}\n` });
+                if (held.length > 0)
+                    this.recordOrPushText(held);
+                this.recordOrPushThought(`\n[agy] ${summary}\n`);
             }
         }
     }
@@ -501,8 +571,7 @@ export class AcpTurn {
             this.pendingNativeDenials.length = 0;
             this.lastMcpDenial = undefined;
         }
-        if (!this.relaying)
-            this.events.push({ kind: 'text', text: combined });
+        this.recordOrPushText(combined);
     }
     /**
      * Release a held prefix once the message stream moves on.
@@ -532,7 +601,7 @@ export class AcpTurn {
             this.pendingNativeDenials.length = 0;
             this.lastMcpDenial = undefined;
         }
-        return this.relaying ? '' : held;
+        return held;
     }
     /**
      * Abandon every parked call with an error result.
@@ -625,9 +694,18 @@ export function toTokenUsage(usage, calls = 1, decodeMs) {
 export async function* pumpStep(turn, host, signal) {
     let index = 0;
     let open;
+    let textNormalizer;
     const close = function* () {
         if (open === undefined)
             return;
+        if (open.type === 'text' && textNormalizer !== undefined) {
+            const flushed = textNormalizer.flush();
+            if (flushed.length > 0) {
+                open.text += flushed;
+                yield { type: 'text-delta', index: open.index, text: flushed };
+            }
+            textNormalizer = undefined;
+        }
         const block = open.type === 'text' ? { type: 'text', text: open.text } : { type: 'reasoning', text: open.text };
         yield { type: 'block-end', index: open.index, block };
         open = undefined;
@@ -636,10 +714,19 @@ export async function* pumpStep(turn, host, signal) {
         if (open?.type !== type) {
             yield* close();
             open = { index: index++, type, text: '' };
+            textNormalizer = type === 'text' ? new MarkdownFileUriNormalizer() : undefined;
             yield { type: 'block-start', index: open.index, blockType: type };
         }
+        if (type === 'text') {
+            const normalized = textNormalizer.push(text);
+            if (normalized.length > 0) {
+                open.text += normalized;
+                yield { type: 'text-delta', index: open.index, text: normalized };
+            }
+            return;
+        }
         open.text += text;
-        yield type === 'text' ? { type: 'text-delta', index: open.index, text } : { type: 'reasoning-delta', index: open.index, text };
+        yield { type: 'reasoning-delta', index: open.index, text };
     };
     let sawStepThought = false;
     let heldZeroThoughtText = '';
@@ -724,6 +811,23 @@ export async function* pumpStep(turn, host, signal) {
                 return;
             }
             case 'done': {
+                // If the turn ended while relay suppression was still active (for example the
+                // model answered directly without calling `dsh_await_result`), flush buffered
+                // output rather than silently dropping the entire response.
+                if (turn.relaying || turn.relaySuppressedThought.length > 0 || turn.relaySuppressedText.length > 0) {
+                    const restored = turn.clearRelay(true);
+                    if (restored.thought.length > 0) {
+                        sawStepThought = true;
+                        yield* flushHeldText();
+                        yield* append('reasoning', restored.thought);
+                    }
+                    if (restored.text.length > 0) {
+                        yield* flushHeldText();
+                        turn.produced = true;
+                        emittedVisibleText = true;
+                        yield* append('text', restored.text);
+                    }
+                }
                 if (turn.agentFailure !== undefined) {
                     heldZeroThoughtText = '';
                     turn.finished = true;
@@ -760,7 +864,8 @@ export async function* pumpStep(turn, host, signal) {
                     }
                 }
                 yield* flushHeldText();
-                if (stop === 'end_turn' && !turn.produced && turn.lastNativeDenial !== undefined) {
+                const stepProduced = emittedVisibleText;
+                if (stop === 'end_turn' && !stepProduced && turn.lastNativeDenial !== undefined) {
                     const d = turn.lastNativeDenial;
                     const fallback = `Operation refused by DSH sandbox policy (${d.sandboxMode}): ${d.tool} (${d.reason}).`;
                     turn.produced = true;
@@ -799,11 +904,11 @@ export async function* pumpStep(turn, host, signal) {
                 }
                 if (usage !== undefined)
                     yield { type: 'usage', usage };
-                if (stop === 'end_turn' && !turn.produced && turn.lastMcpDenial !== undefined) {
+                if (stop === 'end_turn' && !emittedVisibleText && turn.lastMcpDenial !== undefined) {
                     const d = turn.lastMcpDenial;
                     throw new LlmError(labeled('PERMISSION_DENIED', `Antigravity MCP tool call refused (${d.tool}: ${d.reason})`), 'PERMISSION_DENIED');
                 }
-                if (stop === 'end_turn' && !turn.produced) {
+                if (stop === 'end_turn' && !emittedVisibleText) {
                     throw new LlmError(labeled('EMPTY_RESPONSE', 'Antigravity ended the turn without visible output'), 'EMPTY_RESPONSE');
                 }
                 switch (stop) {

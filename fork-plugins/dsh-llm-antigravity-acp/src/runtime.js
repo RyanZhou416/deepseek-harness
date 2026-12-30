@@ -37,7 +37,7 @@ export { boundBridgeContent, boundBridgeToolText, buildInlineToolResultPrompt, c
 /** Parked calls answer with a still-running notice before Gemini cache TTL expiry and agy's 180-second MCP deadline. */
 export const DEFAULT_RELAY_AFTER_MS = 85_000;
 const DEFAULT_SUBAGENT_SESSION_TTL_MS = 45_000;
-const DEFAULT_IDLE_PROCESS_TTL_MS = 180_000;
+const DEFAULT_IDLE_PROCESS_TTL_MS = 0;
 const SWEEP_INTERVAL_MS = 15_000;
 const LOW_MEMORY_BYTES = 1.5 * 1024 * 1024 * 1024;
 const LOW_MEMORY_IDLE_TTL_MS = 60_000;
@@ -924,14 +924,6 @@ export class AntigravityRuntime {
         if (slot.engineMode !== undefined && slot.engineMode !== activeMode) {
             this.stopSlotProcess(slot, 'Antigravity engine mode changed; restarting ACP front.');
         }
-        else if (activeMode === 'native'
-            && preferredCwd !== undefined
-            && slot.process?.alive === true
-            && slot.frontCwd !== undefined
-            && slot.frontCwd !== preferredCwd
-            && !this.slotHasLiveSessions(slot.process)) {
-            this.stopSlotProcess(slot, 'Restarting idle native ACP front in session working directory.');
-        }
         if (slot.process?.alive === true)
             return slot.process;
         slot.starting ??= this.startSlot(slot, preferredCwd).finally(() => { slot.starting = undefined; });
@@ -1387,6 +1379,15 @@ export class AntigravityRuntime {
         if (conv.sessionId === undefined && !conv.dirty && conv.purpose === MAIN_PURPOSE && conv.dshSessionId !== undefined) {
             resumedFromDisk = await this.tryResumePersistedSession(conv, slot, engineMode, promptCloak, effectiveCwd, systemText, preparedMessages, activeSchemas, proc);
         }
+        // Never issue a new `session/prompt` on a warm session while a previous cancelled/aborted
+        // prompt is still settling on the ACP link; wait briefly or rebuild cleanly instead.
+        if (conv.sessionId !== undefined) {
+            const settled = await awaitSettled(conv.promptSettled, this.host.config.inlineImageCancelTimeoutMs ?? INLINE_IMAGE_CANCEL_TIMEOUT_MS);
+            if (!settled) {
+                this.host.log.warn(`antigravity-acp: prior prompt for ${conv.key} did not settle before next turn; rebuilding session.`);
+                await this.resetSession(conv);
+            }
+        }
         const plan = planPrompt(conv, systemText, preparedMessages, this.host.config.provider);
         if (plan.rebuild)
             await this.resetSession(conv);
@@ -1678,9 +1679,10 @@ export class AntigravityRuntime {
             }
             const max = Math.max(1, this.host.config.maxLiveSessions);
             if (this.conversations.size >= max) {
+                const evictionPriority = (c) => (c.isSubagent === true || c.purpose !== MAIN_PURPOSE || c.key.startsWith('anon-') ? 0 : 1);
                 const idle = [...this.conversations.values()]
                     .filter(c => c.turn === undefined && !c.opening)
-                    .sort((a, b) => a.lastUsed - b.lastUsed);
+                    .sort((a, b) => evictionPriority(a) - evictionPriority(b) || a.lastUsed - b.lastUsed);
                 while (this.conversations.size >= max && idle.length > 0) {
                     const victim = idle.shift();
                     this.persistConversation(victim);
@@ -1729,6 +1731,7 @@ export class AntigravityRuntime {
             reportedToolCalls: new Map(),
             opening: false,
             replayingPrelude: false,
+            cancellingTurn: false,
             usageSource: undefined,
             genMetaCursor: -1,
             usageCursor: -1,
@@ -2391,12 +2394,29 @@ export class AntigravityRuntime {
         turn.pendingCalls.clear();
         const inlineImages = await this.collectInlineToolImages(pending, results);
         const turnLive = !turn.finished && this.isTurnLive(turn);
-        if (!turnLive || inlineImages.totalCount > 0) {
+        const hasDisconnectedWaiter = pending.some(call => call.aborted === true && (call.activeWaiters ?? 0) === 0 && call.relayed !== true);
+        if (!turnLive || inlineImages.totalCount > 0 || hasDisconnectedWaiter) {
             if (turnLive) {
-                const settled = await this.cancelParkedTurnForInlineImages(conv, proc, pending);
+                const settled = await this.cancelParkedTurnForInlineImages(conv, proc, pending, hasDisconnectedWaiter && inlineImages.totalCount === 0
+                    ? '(Tool call channel disconnected; delivering result inline in the following prompt turn.)'
+                    : undefined);
                 if (!settled)
                     return false;
-                this.host.log.info?.(`antigravity-acp: delivering ${inlineImages.totalCount} tool image(s) inline via session/prompt for ${conv.key}`);
+                if (inlineImages.totalCount > 0) {
+                    this.host.log.info?.(`antigravity-acp: delivering ${inlineImages.totalCount} tool image(s) inline via session/prompt for ${conv.key}`);
+                }
+                else {
+                    this.host.log.warn?.(`antigravity-acp: MCP tool waiter disconnected for ${conv.key}; delivering tool result(s) inline via session/prompt`);
+                }
+            }
+            else {
+                // Ensure the finished/ended prior `session/prompt` RPC has fully settled before
+                // launching the follow-up inline tool-result prompt on the same ACP session.
+                const settled = await awaitSettled(conv.promptSettled, this.host.config.inlineImageCancelTimeoutMs ?? INLINE_IMAGE_CANCEL_TIMEOUT_MS);
+                if (!settled) {
+                    this.host.log.warn?.(`antigravity-acp: prior ended turn did not settle before inline tool-result delivery in ${conv.key}; rebuilding session.`);
+                    return false;
+                }
             }
             const entries = pending.map((call) => {
                 const message = results.get(call.id);
@@ -2429,6 +2449,7 @@ export class AntigravityRuntime {
             if (tail.length > 0)
                 result.content.push({ type: 'text', text: tail });
             call.result.resolve(result);
+            turn.endRelay?.(call.id);
         }
         return true;
     }
@@ -2499,26 +2520,32 @@ export class AntigravityRuntime {
      * @param pending - parked tool calls whose bridge promises must be released.
      * @returns true when the cancelled turn settled cleanly in time; false to rebuild.
      */
-    async cancelParkedTurnForInlineImages(conv, proc, pending) {
+    async cancelParkedTurnForInlineImages(conv, proc, pending, placeholderText = '(Tool result image delivered inline in the following prompt turn.)') {
         const prevSettled = conv.promptSettled;
         conv.promptGen += 1;
-        if (conv.sessionId !== undefined)
-            proc.cancel(conv.sessionId);
-        let settled = await awaitSettled(prevSettled, this.host.config.inlineImageCancelGraceMs ?? INLINE_IMAGE_CANCEL_GRACE_MS);
-        for (const call of pending) {
-            call.result.resolve({
-                content: [{ type: 'text', text: '(Tool result image delivered inline in the following prompt turn.)' }],
-                isError: false,
-            });
+        conv.cancellingTurn = true;
+        try {
+            if (conv.sessionId !== undefined)
+                proc.cancel(conv.sessionId);
+            let settled = await awaitSettled(prevSettled, this.host.config.inlineImageCancelGraceMs ?? INLINE_IMAGE_CANCEL_GRACE_MS);
+            for (const call of pending) {
+                call.result.resolve({
+                    content: [{ type: 'text', text: placeholderText }],
+                    isError: false,
+                });
+            }
+            if (!settled) {
+                settled = await awaitSettled(prevSettled, this.host.config.inlineImageCancelTimeoutMs ?? INLINE_IMAGE_CANCEL_TIMEOUT_MS);
+            }
+            if (!settled) {
+                this.host.log.warn(`antigravity-acp: timed out waiting for cancelled tool turn to settle before inline image delivery in ${conv.key}; rebuilding session.`);
+                return false;
+            }
+            return true;
         }
-        if (!settled) {
-            settled = await awaitSettled(prevSettled, this.host.config.inlineImageCancelTimeoutMs ?? INLINE_IMAGE_CANCEL_TIMEOUT_MS);
+        finally {
+            conv.cancellingTurn = false;
         }
-        if (!settled) {
-            this.host.log.warn(`antigravity-acp: timed out waiting for cancelled tool turn to settle before inline image delivery in ${conv.key}; rebuilding session.`);
-            return false;
-        }
-        return true;
     }
     isTurnLive(turn) {
         const head = turn.events.peek();
@@ -2736,7 +2763,9 @@ export class AntigravityRuntime {
             const call = turn.calls.get(callId);
             if (call === undefined)
                 return { content: [{ type: 'text', text: `Unknown harness call id ${callId}.` }], isError: true };
-            turn.relaying = false;
+            call.relayed = false;
+            call.aborted = false;
+            turn.endRelay(callId);
             return this.awaitCall(turn, call, request.signal);
         }
         if (request.name === CALL_TOOL_NAME) {
@@ -2778,17 +2807,24 @@ export class AntigravityRuntime {
                 signal.addEventListener('abort', onAbort, { once: true });
             }
         });
+        call.activeWaiters = (call.activeWaiters ?? 0) + 1;
         try {
             const outcome = await Promise.race([call.result.promise, relay, aborted]);
             if (outcome === 'relay') {
-                turn.relaying = true;
+                call.relayed = true;
+                turn.beginRelay(call.id);
                 return relayNotice(call);
             }
-            if (outcome === 'aborted')
+            if (outcome === 'aborted') {
+                call.aborted = true;
                 return { content: [{ type: 'text', text: 'The tool call was cancelled.' }], isError: true };
+            }
+            call.relayed = false;
+            call.aborted = false;
             return outcome;
         }
         finally {
+            call.activeWaiters = Math.max(0, (call.activeWaiters ?? 1) - 1);
             if (timer !== undefined)
                 clearTimeout(timer);
             if (onAbort !== undefined)
@@ -2801,21 +2837,24 @@ export class AntigravityRuntime {
             if (entry.expiresAt <= nowSweep) this.retiringTenants.delete(key);
         }
         this.maybePruneAcpLogs(nowSweep);
-        const mainTtl = this.host.config.idleSessionTtlMs;
+        const mainTtl = this.host.config.idleSessionTtlMs ?? 0;
         const lowMem = freemem() < LOW_MEMORY_BYTES;
-        const effectiveMainTtl = lowMem ? Math.min(mainTtl, LOW_MEMORY_IDLE_TTL_MS) : mainTtl;
         const subTtl = this.host.config.subagentSessionTtlMs ?? DEFAULT_SUBAGENT_SESSION_TTL_MS;
+        const effectiveSubTtl = lowMem ? Math.min(subTtl, LOW_MEMORY_IDLE_TTL_MS) : subTtl;
         const procTtl = this.host.config.idleProcessTtlMs ?? DEFAULT_IDLE_PROCESS_TTL_MS;
-        const effectiveProcTtl = lowMem ? Math.min(procTtl, LOW_MEMORY_IDLE_TTL_MS) : procTtl;
         const now = Date.now();
         for (const conv of [...this.conversations.values()]) {
-            const ttl = conv.isSubagent === true ? Math.min(effectiveMainTtl, subTtl) : effectiveMainTtl;
+            const ttl = conv.isSubagent === true ? effectiveSubTtl : mainTtl;
+            if (ttl <= 0)
+                continue;
             if (this.isIdle(conv) && now - conv.lastUsed > ttl) {
                 this.persistConversation(conv);
                 void this.resetSession(conv, true);
                 this.conversations.delete(conv.key);
             }
         }
+        if (procTtl <= 0)
+            return;
         const busy = new Set();
         for (const conv of this.conversations.values()) {
             if (conv.accountId !== undefined && (conv.sessionId !== undefined || conv.opening || conv.turn !== undefined)) {
@@ -2825,7 +2864,7 @@ export class AntigravityRuntime {
         for (const slot of this.slots.values()) {
             if (slot.process === undefined || slot.starting !== undefined || busy.has(slot.layout.id))
                 continue;
-            if (now - Math.max(this.pool.lastUsed(slot.layout.id), slot.readyAt) < effectiveProcTtl)
+            if (now - Math.max(this.pool.lastUsed(slot.layout.id), slot.readyAt) < procTtl)
                 continue;
             const proc = slot.process;
             slot.process = undefined;

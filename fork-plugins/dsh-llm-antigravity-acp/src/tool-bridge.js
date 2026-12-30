@@ -15,39 +15,24 @@ import { AWAIT_TOOL_NAME, CALL_TOOL_NAME } from "./conversation.js";
 import { AGENT_TOOL_PREFIX, cloakProse, MCP_SERVER_NAME } from "./history.js";
 import { digest } from "./util.js";
 /**
- * DSH built-in filesystem, shell, job, and MCP-resource tools that duplicate
- * Antigravity's own native workspace tools and are filtered out in `native` mode.
+ * Retained for backwards-compatible exports; empty so every DSH-declared tool
+ * (including `job_list`, `job_output`, `job_kill`, `read`, `write`, `edit`,
+ * `bash`, `glob`, `grep`, and MCP resource tools) is bridged in both `native`
+ * and `bridge` modes.
  */
-export const NATIVE_OVERLAPPING_DSH_TOOLS = new Set([
-    'read',
-    'write',
-    'edit',
-    'bash',
-    'glob',
-    'grep',
-    'working_directory',
-    'job_list',
-    'job_output',
-    'job_kill',
-    'list_mcp_resources',
-    'list_mcp_resource_templates',
-    'read_mcp_resource',
-]);
+export const NATIVE_OVERLAPPING_DSH_TOOLS = new Set();
 /**
- * Filter request tools according to the active engine mode. `bridge` mode keeps
- * every declared DSH tool; `native` mode drops only {@link NATIVE_OVERLAPPING_DSH_TOOLS}
- * so subagent, team, workflow, skill, UI, goal, schedule, web, and custom DSH
- * plugin tools remain available over the MCP bridge.
+ * Return all request tools exposed over the MCP bridge. Every declared DSH tool
+ * is bridged in both `native` and `bridge` modes so workspace hooks that disable
+ * Antigravity built-in tools never leave DSH tools unreachable.
  * @param tools - declared request tools.
- * @param engineMode - active ACP engine mode.
+ * @param _engineMode - active ACP engine mode.
  * @returns tools exposed to the session on the MCP bridge.
  */
-export function filterToolsForEngineMode(tools, engineMode) {
+export function filterToolsForEngineMode(tools, _engineMode) {
     if (tools === undefined || tools.length === 0)
         return [];
-    if (engineMode === 'bridge')
-        return [...tools];
-    return tools.filter(tool => !NATIVE_OVERLAPPING_DSH_TOOLS.has(tool.name));
+    return [...tools];
 }
 function nonEmpty(value) {
     return typeof value === 'string' && value.length > 0 ? value : undefined;
