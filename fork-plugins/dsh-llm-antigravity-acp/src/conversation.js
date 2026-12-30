@@ -308,6 +308,8 @@ export class AcpTurn {
     lastMcpDenial;
     /** The agent ended the prompt. */
     finished = false;
+    /** The active `session/prompt` RPC has settled (resolved or rejected), even if earlier events remain unread in `events`. */
+    promptDone = false;
     /** Parked call ids currently answered with a still-running notice while waiting for `dsh_await_result`. */
     relayingCallIds = new Set();
     /** Text buffered while `relaying` is active; discarded on `dsh_await_result` or flushed if the turn moves on without awaiting. */
@@ -608,6 +610,7 @@ export class AcpTurn {
      * @param reason - message delivered to the agent.
      */
     abandon(reason) {
+        this.clearRelay(false);
         for (const call of this.calls.values()) {
             call.result.resolve({ content: [{ type: 'text', text: reason }], isError: true });
         }
@@ -753,7 +756,10 @@ export async function* pumpStep(turn, host, signal) {
         if (turn.events.peek()?.kind !== 'text') {
             const held = turn.recoverNoticeHold();
             if (held.length > 0) {
-                if (host.holdZeroThoughtText === true && !sawStepThought && !emittedVisibleText) {
+                if (turn.relaying) {
+                    turn.recordOrPushText(held);
+                }
+                else if (host.holdZeroThoughtText === true && !sawStepThought && !emittedVisibleText) {
                     heldZeroThoughtText += held;
                 }
                 else {

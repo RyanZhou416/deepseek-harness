@@ -18,6 +18,28 @@
 const MAX_HOLD_CHARS = 4096;
 
 /**
+ * Percent-decode a URI path tolerating unencoded literal `%` characters
+ * (for example `100%_done.png`), while still decoding valid UTF-8 `%XX` sequences.
+ * @param raw - raw URI path portion.
+ * @returns decoded path string.
+ */
+function safeDecodeUriComponent(raw) {
+    try {
+        return decodeURIComponent(raw);
+    }
+    catch {
+        return raw.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+            try {
+                return decodeURIComponent(seq);
+            }
+            catch {
+                return seq;
+            }
+        });
+    }
+}
+
+/**
  * Convert a `file://` URI into a DSH-compatible local path destination, keeping
  * any `#fragment` (such as `#L12-L30`) intact.
  * @param rawUri - raw destination starting with `file://`.
@@ -39,25 +61,28 @@ export function fileUriToLocalPath(rawUri) {
     else if (/^localhost\//iu.test(rest)) {
         rawPath = rest.slice('localhost'.length);
     }
+    else if (/^[A-Za-z]:[\\/]/u.test(rest)) {
+        // Non-standard two-slash Windows URI: file://D:/foo/bar.png -> D:/foo/bar.png
+        rawPath = `/${rest}`;
+    }
     else {
         const slashIdx = rest.indexOf('/');
         if (slashIdx <= 0)
             return undefined;
         rawPath = `//${rest}`;
     }
-    let decoded;
-    try {
-        decoded = decodeURIComponent(rawPath);
-    }
-    catch {
-        return undefined;
-    }
+    let decoded = safeDecodeUriComponent(rawPath);
     if (decoded.length === 0 || /[\u0000-\u001f\u007f]/.test(decoded))
         return undefined;
-    if (/^\/[A-Za-z]:[\\/]/u.test(decoded)) {
+    // Normalize Windows backslashes inside file:// URIs so angle-bracket destinations stay portable.
+    if (decoded.includes('\\')) {
+        decoded = decoded.replaceAll('\\', '/');
+    }
+    if (/^\/[A-Za-z]:\//u.test(decoded)) {
         decoded = decoded.slice(1);
     }
-    return `${decoded}${fragment}`;
+    // Escape `<` / `>` if ever present so wrapping in `<...>` cannot break Markdown syntax.
+    return `${decoded}${fragment}`.replaceAll('<', '%3C').replaceAll('>', '%3E');
 }
 
 /**
@@ -179,7 +204,13 @@ export class MarkdownFileUriNormalizer {
                 const maybeFence = /^[ \t]{0,3}(?:`+|~+)$/u.test(restLine) || /^[ \t]{0,3}(?:`{3,}|~{3,})/u.test(restLine);
                 const maybeRefDef = /^[ \t]{0,3}\[/u.test(restLine);
                 if (lineEnd < 0 && !final && (maybeFence || maybeRefDef) && restLine.length < MAX_HOLD_CHARS) {
-                    if (maybeFence || (!restLine.includes('](') && !restLine.includes('] '))) {
+                    if (maybeFence) {
+                        break;
+                    }
+                    // Only keep holding a `[` line if it can still be `[ref]: file://...`:
+                    // unclosed `]`, ends right at `]`, or immediately followed by `:`.
+                    const closeBracket = restLine.indexOf(']');
+                    if (closeBracket < 0 || closeBracket === restLine.length - 1 || restLine[closeBracket + 1] === ':') {
                         break;
                     }
                 }

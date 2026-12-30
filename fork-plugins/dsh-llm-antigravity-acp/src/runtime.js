@@ -2060,15 +2060,31 @@ export class AntigravityRuntime {
     }
     startPrompt(conv, proc, blocks) {
         const turn = conv.turn;
+        turn.promptDone = false;
         const generation = ++conv.promptGen;
         const p = proc.prompt(conv.sessionId, blocks).then((result) => {
-            if (conv.turn === turn && conv.promptGen === generation)
+            if (conv.turn === turn && conv.promptGen === generation) {
+                turn.promptDone = true;
                 turn.events.push({ kind: 'done', result });
+            }
         }, (error) => {
-            if (conv.turn === turn && conv.promptGen === generation)
+            if (conv.turn === turn && conv.promptGen === generation) {
+                turn.promptDone = true;
                 turn.events.push({ kind: 'error', error: mapError(error) });
+            }
         });
         conv.promptSettled = p.then(() => undefined, () => undefined);
+    }
+    runContinuationPrompt(conv, turn, proc, blocks) {
+        turn.promptDone = false;
+        const generation = ++conv.promptGen;
+        const p = proc.prompt(conv.sessionId, blocks);
+        conv.promptSettled = p.then(() => undefined, () => undefined);
+        return p.finally(() => {
+            if (conv.turn === turn && conv.promptGen === generation) {
+                turn.promptDone = true;
+            }
+        });
     }
     /**
      * Feed earlier history chunks into a newly opened ACP session before the
@@ -2225,8 +2241,8 @@ export class AntigravityRuntime {
                 parkSettleMs: this.host.config.parkSettleMs,
                 maxContinuations: this.longDecodeContinuations(),
                 holdZeroThoughtText,
-                continuePrompt: () => proc.prompt(conv.sessionId, [{ type: 'text', text: CONTINUE_PROMPT }]),
-                continueAfterPermissionDenial: denials => proc.prompt(conv.sessionId, [{ type: 'text', text: formatPermissionDenialContinuation(denials, conv.sessionCwd) }]),
+                continuePrompt: () => this.runContinuationPrompt(conv, turn, proc, [{ type: 'text', text: CONTINUE_PROMPT }]),
+                continueAfterPermissionDenial: denials => this.runContinuationPrompt(conv, turn, proc, [{ type: 'text', text: formatPermissionDenialContinuation(denials, conv.sessionCwd) }]),
                 cancel: () => {
                     if (conv.sessionId !== undefined)
                         proc.cancel(conv.sessionId);
@@ -2449,7 +2465,8 @@ export class AntigravityRuntime {
             if (tail.length > 0)
                 result.content.push({ type: 'text', text: tail });
             call.result.resolve(result);
-            turn.endRelay?.(call.id);
+            if ((call.activeWaiters ?? 0) > 0)
+                turn.endRelay?.(call.id);
         }
         return true;
     }
@@ -2548,6 +2565,8 @@ export class AntigravityRuntime {
         }
     }
     isTurnLive(turn) {
+        if (turn.promptDone === true)
+            return false;
         const head = turn.events.peek();
         return head?.kind !== 'done' && head?.kind !== 'error';
     }

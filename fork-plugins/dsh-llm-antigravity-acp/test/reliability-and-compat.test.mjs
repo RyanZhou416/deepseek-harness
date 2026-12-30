@@ -25,10 +25,18 @@ async function collectStep(turn, host = {}, signal = new AbortController().signa
 test('markdown-normalize converts file:// links, images, and ref definitions across chunks while leaving code untouched', () => {
     assert.equal(fileUriToLocalPath('file:///D:/repo/a%20b/chart.png'), 'D:/repo/a b/chart.png');
     assert.equal(fileUriToLocalPath('file:///D:/repo/foo.cpp#L10-L25'), 'D:/repo/foo.cpp#L10-L25');
+    assert.equal(fileUriToLocalPath('file://D:/repo/two-slash.png'), 'D:/repo/two-slash.png');
+    assert.equal(fileUriToLocalPath('file:///D:\\repo\\win\\back.png'), 'D:/repo/win/back.png');
+    assert.equal(fileUriToLocalPath('file:///D:/repo/100%_done%20v2.png'), 'D:/repo/100%_done v2.png');
     assert.equal(fileUriToLocalPath('file:///home/user/pic.png'), '/home/user/pic.png');
     assert.equal(fileUriToLocalPath('file://localhost/C:/tmp/a.png'), 'C:/tmp/a.png');
     assert.equal(fileUriToLocalPath('file://filesrv/share/a.png'), '//filesrv/share/a.png');
     assert.equal(fileUriToLocalPath('https://example.com/a.png'), undefined);
+
+    // Streaming `[label]text` at line start must flush immediately without waiting for newline.
+    const streamNorm = new MarkdownFileUriNormalizer();
+    assert.equal(streamNorm.push('[分析]这是一段实时流式输出'), '[分析]这是一段实时流式输出');
+    assert.equal(streamNorm.flush(), '');
 
     const input = [
         '查看图片：![设计图](file:///D:/My%20Project/Temp/01_overview.png "总览")',
@@ -292,4 +300,80 @@ test('mountBridge ignores stray session/update chunks while cancellingTurn is ac
     conv.cancellingTurn = false;
     listener.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'fresh text' } });
     assert.deepEqual(turn.events.peek(), { kind: 'text', text: 'fresh text' });
+});
+
+test('deliverResults detects ended turn even when prior text chunks sit ahead of done in turn.events', async () => {
+    const rt = Object.create(AntigravityRuntime.prototype);
+    rt.host = {
+        config: { inlineImageCancelGraceMs: 5, inlineImageCancelTimeoutMs: 500 },
+        canReadImages: () => false,
+        log: { info() {}, warn() {} },
+    };
+    rt.engineMode = () => 'native';
+    rt.usedTurnTags = new Set();
+    rt.pinUsageCursors = () => {};
+
+    const startedPrompts = [];
+    rt.startPrompt = (conv, _proc, blocks) => { startedPrompts.push({ turn: conv.turn, blocks }); };
+
+    let cancelCalls = 0;
+    const proc = { cancel: () => { cancelCalls += 1; } };
+
+    const turn = new AcpTurn('ended01', true);
+    const call = turn.park('pwsh', { command: 'long' });
+    turn.pendingCalls.set(call.id, call);
+    turn.events.shift();
+
+    // Simulate prior prompt ending after emitting a text chunk ahead of `done`
+    turn.events.push({ kind: 'text', text: 'stale reply before tool finished' });
+    turn.events.push({ kind: 'done', result: { stopReason: 'end_turn' } });
+    turn.promptDone = true;
+
+    assert.equal(rt.isTurnLive(turn), false, 'turn with promptDone=true must not be treated as live');
+
+    const conv = {
+        key: 'main-ended',
+        sessionId: 'acp-ended-1',
+        engineMode: 'native',
+        turn,
+        promptGen: 1,
+        promptSettled: Promise.resolve(),
+        cancellingTurn: false,
+        reportedToolCalls: new Map(),
+        advertisedTools: [],
+        advertisedToolNames: new Set(),
+        knownTools: new Map(),
+        health: { beginTurn() {} },
+        reanswer: { blocks: [], blocksAreReplay: false },
+    };
+
+    const resumed = await rt.deliverResults(
+        conv,
+        { layout: { geminiDir: '/tmp/no-db' } },
+        [{ role: 'tool', toolCallId: call.id, content: [{ type: 'text', text: 'final tool output' }] }],
+        proc,
+        [],
+        false,
+    );
+
+    assert.equal(resumed, true);
+    assert.equal(cancelCalls, 0, 'already-settled prompt needs no redundant cancel');
+    assert.equal(startedPrompts.length, 1, 'tool result must be delivered in a fresh inline prompt turn');
+    assert.match(startedPrompts[0].blocks[0].text, /final tool output/);
+});
+
+test('recoverNoticeHold preserves chronological order behind relaySuppressedText when done arrives', async () => {
+    const turn = new AcpTurn('order01', true);
+    const call = turn.park('pwsh', { command: 'slow' });
+    await collectStep(turn);
+
+    turn.beginRelay(call.id);
+    turn.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '第一段正文。' } });
+    // Hold a prefix that looks like the start of a notice (`Warning:`)
+    turn.noticeHold = '第二段尾句。';
+    turn.events.push({ kind: 'done', result: { stopReason: 'end_turn' } });
+
+    const chunks = await collectStep(turn);
+    const textEnd = chunks.find(c => c.type === 'block-end' && c.block.type === 'text');
+    assert.equal(textEnd?.block.text, '第一段正文。第二段尾句。');
 });
