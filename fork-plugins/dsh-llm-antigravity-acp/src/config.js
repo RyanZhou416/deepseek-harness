@@ -69,7 +69,7 @@ export const Config = z.object({
     patchScript: z.string().default(''),
     maxLiveSessions: z.number().step(1).min(1).max(256).default(64),
     idleSessionTtlMs: z.number().step(1).min(0).default(0),
-    subagentSessionTtlMs: z.number().step(1).min(5_000).default(45_000),
+    subagentSessionTtlMs: z.number().step(1).min(0).default(600_000),
     idleProcessTtlMs: z.number().step(1).min(0).default(0),
     parkSettleMs: z.number().step(1).min(0).max(5_000).default(250),
     coldSwitchSettleMs: z.number().step(1).min(0).max(2_000).default(80),

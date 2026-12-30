@@ -238,6 +238,13 @@ export function apply(ctx, config) {
         const offAdapter = ctx.llm.registerAdapter([config.provider], adapter);
         if (typeof offAdapter === 'function')
             yield offAdapter;
+        const offDisposed = ctx.on('session/disposed', (session) => {
+            if (session?.id !== undefined) {
+                void runtime.onSessionDisposed(String(session.id));
+            }
+        }, { global: true });
+        if (typeof offDisposed === 'function')
+            yield offDisposed;
     }, 'antigravity-acp: runtime');
     ctx.inject(['settings'], (settingsCtx) => {
         const settings = settingsCtx.get('settings');

@@ -36,7 +36,7 @@ import { delay, digest, KeyedMutex } from "./util.js";
 export { boundBridgeContent, boundBridgeToolText, buildInlineToolResultPrompt, compactBridgeTool, consumeToolDelta, filterToolsForEngineMode, MAX_BRIDGE_RESULT_BYTES, MAX_EAGER_BRIDGE_TOOL_BYTES, NATIVE_OVERLAPPING_DSH_TOOLS, resolveActiveToolSchemas, } from "./tool-bridge.js";
 /** Parked calls answer with a still-running notice before Gemini cache TTL expiry and agy's 180-second MCP deadline. */
 export const DEFAULT_RELAY_AFTER_MS = 85_000;
-const DEFAULT_SUBAGENT_SESSION_TTL_MS = 45_000;
+const DEFAULT_SUBAGENT_SESSION_TTL_MS = 600_000;
 const DEFAULT_IDLE_PROCESS_TTL_MS = 0;
 const SWEEP_INTERVAL_MS = 15_000;
 const LOW_MEMORY_BYTES = 1.5 * 1024 * 1024 * 1024;
@@ -1732,6 +1732,7 @@ export class AntigravityRuntime {
             opening: false,
             replayingPrelude: false,
             cancellingTurn: false,
+            disposeAfterStep: false,
             usageSource: undefined,
             genMetaCursor: -1,
             usageCursor: -1,
@@ -2636,6 +2637,12 @@ export class AntigravityRuntime {
         if (conv.accountId !== undefined)
             this.pool.touch(conv.accountId);
         const idle = this.isIdle(conv);
+        if (idle && conv.disposeAfterStep === true) {
+            this.persistConversation(conv);
+            this.conversations.delete(conv.key);
+            await this.resetSession(conv, true);
+            return;
+        }
         if (idle && (conv.purpose !== MAIN_PURPOSE || conv.key.startsWith('anon-'))) {
             await this.resetSession(conv);
             this.conversations.delete(conv.key);
@@ -2643,6 +2650,26 @@ export class AntigravityRuntime {
         }
         if (idle && conv.sessionId === undefined && this.conversations.get(conv.key) === conv) {
             this.conversations.delete(conv.key);
+        }
+    }
+    /**
+     * Close ACP session workers bound to a disposed DSH session so worker
+     * lifetime follows DSH's own session retention/disposal lifecycle while the
+     * long-lived `agy acp` front stays alive with the DSH Host.
+     * @param dshSessionId - disposed DSH session id.
+     */
+    async onSessionDisposed(dshSessionId) {
+        if (this.disposed || typeof dshSessionId !== 'string' || dshSessionId.length === 0)
+            return;
+        const matches = [...this.conversations.values()].filter(conv => conv.dshSessionId === dshSessionId);
+        for (const conv of matches) {
+            if (!this.isIdle(conv)) {
+                conv.disposeAfterStep = true;
+                continue;
+            }
+            this.persistConversation(conv);
+            this.conversations.delete(conv.key);
+            await this.resetSession(conv, true);
         }
     }
     listTools(tenantKey) {

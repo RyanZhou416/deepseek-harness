@@ -120,7 +120,7 @@ test('Config defaults disable idle killing for main sessions and processes while
     assert.equal(cfg.idleSessionTtlMs, 0);
     assert.equal(cfg.idleProcessTtlMs, 0);
     assert.equal(cfg.maxLiveSessions, 64);
-    assert.equal(cfg.subagentSessionTtlMs, 45_000);
+    assert.equal(cfg.subagentSessionTtlMs, 600_000);
 
     const rt = Object.create(AntigravityRuntime.prototype);
     rt.disposed = false;
@@ -376,4 +376,42 @@ test('recoverNoticeHold preserves chronological order behind relaySuppressedText
     const chunks = await collectStep(turn);
     const textEnd = chunks.find(c => c.type === 'block-end' && c.block.type === 'text');
     assert.equal(textEnd?.block.text, '第一段正文。第二段尾句。');
+});
+
+test('onSessionDisposed closes idle session worker immediately and defers active turns without stopping the ACP front', async () => {
+    const rt = Object.create(AntigravityRuntime.prototype);
+    rt.disposed = false;
+    rt.pool = { touch() {} };
+    const persisted = [];
+    const resetCalls = [];
+    let frontStopped = 0;
+    rt.persistConversation = (conv) => { persisted.push(conv.key); };
+    rt.resetSession = async (conv, keepPersisted) => { resetCalls.push({ key: conv.key, keepPersisted }); };
+    rt.isIdle = (conv) => conv.turn === undefined && !conv.opening;
+
+    const idleConv = { key: 'main:sess-1', dshSessionId: 'sess-1', purpose: 'main', turn: undefined, opening: false, disposeAfterStep: false };
+    const busyConv = { key: 'main:sess-2', dshSessionId: 'sess-2', purpose: 'main', turn: {}, opening: false, disposeAfterStep: false };
+    const otherConv = { key: 'main:sess-3', dshSessionId: 'sess-3', purpose: 'main', turn: undefined, opening: false, disposeAfterStep: false };
+    rt.conversations = new Map([
+        [idleConv.key, idleConv],
+        [busyConv.key, busyConv],
+        [otherConv.key, otherConv],
+    ]);
+    rt.slots = new Map([['default', { process: { stop() { frontStopped += 1; } } }]]);
+
+    await rt.onSessionDisposed('sess-1');
+    assert.deepEqual(persisted, ['main:sess-1']);
+    assert.deepEqual(resetCalls, [{ key: 'main:sess-1', keepPersisted: true }]);
+    assert.equal(rt.conversations.has('main:sess-1'), false);
+    assert.equal(rt.conversations.has('main:sess-3'), true, 'unrelated sessions must stay alive');
+    assert.equal(frontStopped, 0, 'ACP front process must stay alive with DSH Host');
+
+    await rt.onSessionDisposed('sess-2');
+    assert.equal(busyConv.disposeAfterStep, true, 'active turn must not be interrupted mid-flight');
+    assert.equal(rt.conversations.has('main:sess-2'), true);
+
+    busyConv.turn = undefined;
+    await rt.afterStep(busyConv);
+    assert.equal(rt.conversations.has('main:sess-2'), false, 'deferred session must close cleanly after step finishes');
+    assert.deepEqual(resetCalls.at(-1), { key: 'main:sess-2', keepPersisted: true });
 });
