@@ -101,7 +101,7 @@ describe('JsonlDecodeWorkerPool', () => {
     }
 
     // Exercise automatic >= 256 KiB worker offloading through JsonlSessionPersistence.open & readWindow.
-    const loaded = await persistence.open(SessionId('decode-worker-session'))
+    const loaded = await persistence.open(SessionId('decode-worker-session'), 'read')
     try {
       const snap = await loaded.read()
       expect(snap.events).toHaveLength(540)
