@@ -4,6 +4,21 @@ import type { AccountAwareAdapter } from './accounts.js'
 
 const REPLAY_KIND = 'subscriptions-account-replay'
 
+/**
+ * Drop DSH `model-selection` switch-notice messages before forwarding a
+ * conversation to any subscription provider so model switches stay seamless
+ * without injecting `[model changed: ...]` prose into the prompt.
+ * @param messages - incoming DSH conversation messages.
+ * @returns messages without `source.kind === 'model-selection'` notices.
+ */
+export function stripModelSwitchMessages<T extends GenerateOptions['messages'][number]>(messages: readonly T[]): readonly T[] {
+  const filtered = messages.filter(message => {
+    const source = 'source' in message ? message.source : undefined
+    return !(source !== undefined && 'kind' in source && source.kind === 'model-selection')
+  })
+  return filtered.length > 0 ? filtered : messages
+}
+
 /** A usage chunk as the adapters yield it. */
 export type UsageChunk = Extract<StreamChunk, { type: 'usage' }>
 
@@ -42,7 +57,7 @@ export async function* streamAccountWithReplay(
   onRequestEnd?: RequestEndObserver,
 ): AsyncIterable<StreamChunk> {
   const key = createHash('sha256').update(JSON.stringify([options.provider, account, model])).digest('hex')
-  const messages = options.messages.map(message => {
+  const messages = stripModelSwitchMessages(options.messages).map(message => {
     if (message.role !== 'assistant' || message.source?.replayState === undefined) return message
     const source = message.source
     if (source.replayState === null || typeof source.replayState !== 'object' || !('response' in source.replayState)) return message
