@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Config } from '../src/config.js';
 import { AcpTurn, pumpStep } from '../src/conversation.js';
-import { fileUriToLocalPath, MarkdownFileUriNormalizer, normalizeMarkdownFileUris } from '../src/markdown-normalize.js';
+import { fileUriToLocalPath, isInlineImagePath, MarkdownFileUriNormalizer, normalizeMarkdownFileUris } from '../src/markdown-normalize.js';
 import { AntigravityRuntime, filterToolsForEngineMode, NATIVE_OVERLAPPING_DSH_TOOLS } from '../src/runtime.js';
 import { mountBridge } from '../src/acp-session.js';
 import { deferred } from '../src/util.js';
@@ -32,6 +32,11 @@ test('markdown-normalize converts file:// links, images, and ref definitions acr
     assert.equal(fileUriToLocalPath('file://localhost/C:/tmp/a.png'), 'C:/tmp/a.png');
     assert.equal(fileUriToLocalPath('file://filesrv/share/a.png'), '//filesrv/share/a.png');
     assert.equal(fileUriToLocalPath('https://example.com/a.png'), undefined);
+    assert.equal(isInlineImagePath('D:/repo/a b/chart.png'), true);
+    assert.equal(isInlineImagePath('D:/repo/shot.WEBP'), true);
+    assert.equal(isInlineImagePath('D:/repo/icon.svg#L10'), false);
+    assert.equal(isInlineImagePath('D:/repo/battle.html'), false);
+    assert.equal(isInlineImagePath('D:/repo/.png'), false);
 
     // Streaming `[label]text` at line start must flush immediately without waiting for newline.
     const streamNorm = new MarkdownFileUriNormalizer();
@@ -54,6 +59,24 @@ test('markdown-normalize converts file:// links, images, and ref definitions acr
         '```',
         '',
         '代码块之后恢复：[ok.png](file:///D:/after.png)',
+        '- 视图 A：[battle_window_v4_precise.png](file:///D:/My%20Project/Temp/battle_window_v4_precise.png)',
+        '- 视图 B：[battle_window_v4_fog.png](<D:/My Project/Temp/battle_window_v4_fog.png>)',
+        '- 裸路径图：[bare.webp](D:/My Project/Temp/bare.webp)',
+        '- HTML 原型：[battle_window_v4.html](file:///D:/My%20Project/Temp/battle_window_v4.html)',
+        '- SVG 源码行号保留链接：[icon.svg](file:///D:/My%20Project/icon.svg#L12-L20)',
+        '- 远程图片保持链接：[remote.png](https://example.com/remote.png)',
+        '- 已带叹号不重复：![already.png](file:///D:/already.png)',
+        '- 嵌套点击图保持结构：[![thumb.png](file:///D:/thumb.png)](file:///D:/full.png)',
+        '- 转义括号不提升：\\[escaped.png](file:///D:/escaped.png)',
+        '- 带行内代码标签：[`code_label.png`](file:///D:/code_label.png)',
+        '[line_start.png](file:///D:/line_start.png)',
+        '- POSIX 尖括号图：[unix.png](</tmp/my dir/unix.png>)',
+        '- 非图片本地路径保持原样：[notes.md](D:/docs/notes.md)',
+        '[unclosed bracket',
+        '下一行继续：[recovered1.png](file:///D:/recovered1.png)',
+        '[unclosed `tick',
+        '',
+        '空行后恢复：[recovered2.jpg](file:///D:/recovered2.jpg)',
     ].join('\n');
 
     const expected = [
@@ -71,7 +94,25 @@ test('markdown-normalize converts file:// links, images, and ref definitions acr
         '[fence-link](file:///D:/inside_fence.ts#L1)',
         '```',
         '',
-        '代码块之后恢复：[ok.png](<D:/after.png>)',
+        '代码块之后恢复：![ok.png](<D:/after.png>)',
+        '- 视图 A：![battle_window_v4_precise.png](<D:/My Project/Temp/battle_window_v4_precise.png>)',
+        '- 视图 B：![battle_window_v4_fog.png](<D:/My Project/Temp/battle_window_v4_fog.png>)',
+        '- 裸路径图：![bare.webp](<D:/My Project/Temp/bare.webp>)',
+        '- HTML 原型：[battle_window_v4.html](<D:/My Project/Temp/battle_window_v4.html>)',
+        '- SVG 源码行号保留链接：[icon.svg](<D:/My Project/icon.svg#L12-L20>)',
+        '- 远程图片保持链接：[remote.png](https://example.com/remote.png)',
+        '- 已带叹号不重复：![already.png](<D:/already.png>)',
+        '- 嵌套点击图保持结构：[![thumb.png](<D:/thumb.png>)](<D:/full.png>)',
+        '- 转义括号不提升：\\[escaped.png](<D:/escaped.png>)',
+        '- 带行内代码标签：![`code_label.png`](<D:/code_label.png>)',
+        '![line_start.png](<D:/line_start.png>)',
+        '- POSIX 尖括号图：![unix.png](</tmp/my dir/unix.png>)',
+        '- 非图片本地路径保持原样：[notes.md](D:/docs/notes.md)',
+        '[unclosed bracket',
+        '下一行继续：![recovered1.png](<D:/recovered1.png>)',
+        '[unclosed `tick',
+        '',
+        '空行后恢复：![recovered2.jpg](<D:/recovered2.jpg>)',
     ].join('\n');
 
     assert.equal(normalizeMarkdownFileUris(input), expected);
@@ -169,7 +210,7 @@ test('turn.relaying never silently swallows final answer when model finishes wit
     const step2 = await collectStep(turn);
     const textEnd = step2.find(c => c.type === 'block-end' && c.block.type === 'text');
     assert.ok(textEnd, 'buffered final text must be flushed rather than dropped');
-    assert.equal(textEnd.block.text, '最终结论已产出，见 [out.png](<D:/out.png>)');
+    assert.equal(textEnd.block.text, '最终结论已产出，见 ![out.png](<D:/out.png>)');
     assert.equal(step2.at(-1).reason.kind, 'stop');
     assert.equal(turn.relaying, false);
 });

@@ -10,12 +10,50 @@
  * Rewriting `file://` targets inside Markdown links, images, and reference
  * definitions (outside fenced code blocks and inline code spans) bridges the
  * two conventions transparently without modifying prompt instructions or
- * relaxing DSH's client-side URL sanitizer.
+ * relaxing DSH's client-side URL sanitizer. Plain local image links such as
+ * `[shot.png](file:///D:/shot.png)` or `[shot.png](<D:/shot.png>)` are also
+ * promoted to inline images (`![shot.png](<D:/shot.png>)`) unless they carry
+ * a `#fragment` (such as `icon.svg#L10`), so generated images render directly
+ * in chat rather than as file-link chips.
  * @module dsh-llm-antigravity-acp/markdown-normalize
  */
 
 /** Maximum characters held while waiting for a Markdown link destination to close. */
 const MAX_HOLD_CHARS = 4096;
+
+/** Maximum characters held inside `[label]` while waiting for `]` on the same line. */
+const MAX_LINK_LABEL_CHARS = 512;
+
+/** Browser-renderable image extensions eligible for inline `![...]` promotion. */
+const INLINE_IMAGE_EXTENSIONS = new Set([
+    'png',
+    'jpg',
+    'jpeg',
+    'gif',
+    'webp',
+    'avif',
+    'bmp',
+    'svg',
+    'ico',
+]);
+
+/**
+ * Return whether a normalized local path points to an inline-renderable image
+ * file without a `#fragment` or query string.
+ * @param localPath - decoded local path without surrounding `<...>`.
+ * @returns true when a plain `[label](...)` link should be promoted to `![label](...)`.
+ */
+export function isInlineImagePath(localPath) {
+    if (typeof localPath !== 'string' || localPath.length === 0)
+        return false;
+    if (localPath.includes('#') || localPath.includes('?'))
+        return false;
+    const dotIdx = localPath.lastIndexOf('.');
+    const slashIdx = Math.max(localPath.lastIndexOf('/'), localPath.lastIndexOf('\\'));
+    if (dotIdx <= slashIdx + 1 || dotIdx === localPath.length - 1)
+        return false;
+    return INLINE_IMAGE_EXTENSIONS.has(localPath.slice(dotIdx + 1).toLowerCase());
+}
 
 /**
  * Percent-decode a URI path tolerating unencoded literal `%` characters
@@ -86,12 +124,32 @@ export function fileUriToLocalPath(rawUri) {
 }
 
 /**
- * Rewrite one inline Markdown destination `(file://...)` or `(<file://...>)`,
- * preserving an optional title suffix such as ` "caption"`.
- * @param inside - substring between `(` and `)`.
- * @returns rewritten inner destination, or `undefined` when unchanged.
+ * Validate a non-URI explicit local path (`D:/...`, `D:\...`, or angle-bracketed
+ * `</abs/...>`) for inline image promotion without touching web or relative URLs.
+ * @param raw - raw destination string.
+ * @param wrappedInAngles - true when the destination was enclosed in `<...>`.
+ * @returns normalized local path, or `undefined` when not an explicit local path.
  */
-function rewriteParenDestination(inside) {
+function directLocalPath(raw, wrappedInAngles) {
+    if (raw.length === 0 || /[\u0000-\u001f\u007f]/.test(raw) || raw.includes('?'))
+        return undefined;
+    if (/^[A-Za-z][A-Za-z0-9+.-]{1,}:/u.test(raw))
+        return undefined;
+    const isWinAbs = /^[A-Za-z]:[\\/]/u.test(raw);
+    const isPosixAbs = wrappedInAngles && raw.startsWith('/');
+    if (!isWinAbs && !isPosixAbs)
+        return undefined;
+    const normalized = raw.includes('\\') ? raw.replaceAll('\\', '/') : raw;
+    return normalized.replaceAll('<', '%3C').replaceAll('>', '%3E');
+}
+
+/**
+ * Parse one inline Markdown destination `(file://...)`, `(<file://...>)`, or an
+ * explicit local path, preserving an optional title suffix such as ` "caption"`.
+ * @param inside - substring between `(` and `)`.
+ * @returns parsed destination with normalized text, local path, and whether the URI changed.
+ */
+function parseParenDestination(inside) {
     const leadMatch = /^(\s*)(.*)$/su.exec(inside);
     const lead = leadMatch ? leadMatch[1] : '';
     const body = leadMatch ? leadMatch[2] : inside;
@@ -104,19 +162,116 @@ function rewriteParenDestination(inside) {
         const uri = body.slice(1, closeAngle);
         const tail = body.slice(closeAngle + 1);
         const local = fileUriToLocalPath(uri);
-        if (local === undefined)
-            return undefined;
-        return `${lead}<${local}>${tail}`;
+        if (local !== undefined) {
+            return { rewritten: `${lead}<${local}>${tail}`, localPath: local, changed: true };
+        }
+        const direct = directLocalPath(uri, true);
+        if (direct !== undefined) {
+            return { rewritten: `${lead}<${direct}>${tail}`, localPath: direct, changed: false };
+        }
+        return undefined;
     }
     // Separate an optional trailing Markdown link title (` "title"`, ` 'title'`, or ` (title)`),
-    // while allowing unencoded spaces inside a bare `file://` path when no title follows.
+    // while allowing unencoded spaces inside a bare local path when no title follows.
     const titleMatch = /^(.*?)([ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\))[ \t]*)$/u.exec(body);
     const uri = titleMatch ? titleMatch[1] : body.trimEnd();
     const tail = titleMatch ? titleMatch[2] : body.slice(uri.length);
     const local = fileUriToLocalPath(uri);
-    if (local === undefined)
-        return undefined;
-    return `${lead}<${local}>${tail}`;
+    if (local !== undefined) {
+        return { rewritten: `${lead}<${local}>${tail}`, localPath: local, changed: true };
+    }
+    const direct = directLocalPath(uri, false);
+    if (direct !== undefined) {
+        return { rewritten: `${lead}<${direct}>${tail}`, localPath: direct, changed: false };
+    }
+    return undefined;
+}
+
+/**
+ * Check whether a streamed destination prefix after `(` can still turn into a
+ * `file://` URI, angle-bracketed local path, or Windows drive-letter path.
+ * @param prefixTrim - destination suffix with leading horizontal whitespace stripped.
+ * @returns true when the normalizer should wait for the closing `)`.
+ */
+function isPossibleLocalDestPrefix(prefixTrim) {
+    if (prefixTrim.length === 0)
+        return true;
+    if (prefixTrim.startsWith('<'))
+        return true;
+    if (prefixTrim.length < 7 && 'file://'.startsWith(prefixTrim.toLowerCase()))
+        return true;
+    if (/^file:\/\//iu.test(prefixTrim))
+        return true;
+    if (prefixTrim.length === 1 && /^[A-Za-z]$/u.test(prefixTrim))
+        return true;
+    if (prefixTrim.length === 2 && /^[A-Za-z]:$/u.test(prefixTrim))
+        return true;
+    return /^[A-Za-z]:[\\/]/u.test(prefixTrim);
+}
+
+/**
+ * Scan a single-line `[label]` starting at `openIdx` while respecting escaped
+ * characters and balanced inline backtick spans. Nested `[` aborts so outer
+ * wrappers such as `[![img](...)](...)` never get a duplicate `!`.
+ * @param s - active stream buffer.
+ * @param openIdx - index of `[`.
+ * @returns `'found'` with closing `]` index, `'incomplete'` while streaming, or `'abort'`.
+ */
+function scanLinkLabel(s, openIdx) {
+    const limit = Math.min(s.length, openIdx + MAX_LINK_LABEL_CHARS);
+    for (let j = openIdx + 1; j < limit; j++) {
+        const ch = s[j];
+        if (ch === '\n' || ch === '\r' || ch === '[')
+            return { status: 'abort' };
+        if (ch === '\\') {
+            if (j + 1 >= s.length)
+                return { status: 'incomplete' };
+            if (s[j + 1] === '\n' || s[j + 1] === '\r')
+                return { status: 'abort' };
+            j++;
+            continue;
+        }
+        if (ch === '`') {
+            let tickEnd = j + 1;
+            while (tickEnd < s.length && s[tickEnd] === '`')
+                tickEnd++;
+            if (tickEnd === s.length)
+                return { status: 'incomplete' };
+            const ticks = tickEnd - j;
+            let k = tickEnd;
+            let closed = false;
+            while (k < limit) {
+                if (s[k] === '\n' || s[k] === '\r')
+                    return { status: 'abort' };
+                if (s[k] === '`') {
+                    let runEnd = k + 1;
+                    while (runEnd < s.length && s[runEnd] === '`')
+                        runEnd++;
+                    if (runEnd === s.length && runEnd - k < ticks)
+                        return { status: 'incomplete' };
+                    if (runEnd - k === ticks) {
+                        j = runEnd - 1;
+                        closed = true;
+                        break;
+                    }
+                    k = runEnd;
+                    continue;
+                }
+                k++;
+            }
+            if (!closed) {
+                return k >= openIdx + MAX_LINK_LABEL_CHARS
+                    ? { status: 'abort' }
+                    : { status: 'incomplete' };
+            }
+            continue;
+        }
+        if (ch === ']')
+            return { status: 'found', closeBracket: j };
+    }
+    return s.length - openIdx >= MAX_LINK_LABEL_CHARS
+        ? { status: 'abort' }
+        : { status: 'incomplete' };
 }
 
 /**
@@ -144,6 +299,7 @@ function rewriteRefDefinitionLine(line) {
 export class MarkdownFileUriNormalizer {
     buffer = '';
     atLineStart = true;
+    prevChar = '';
     fence;
     inlineCodeTicks = 0;
 
@@ -174,6 +330,14 @@ export class MarkdownFileUriNormalizer {
         const s = this.buffer;
         let i = 0;
         const len = s.length;
+        const emit = (chunk) => {
+            if (chunk.length === 0)
+                return;
+            out += chunk;
+            const last = chunk[chunk.length - 1];
+            this.prevChar = last;
+            this.atLineStart = last === '\n';
+        };
 
         while (i < len) {
             if (this.fence !== undefined) {
@@ -182,19 +346,17 @@ export class MarkdownFileUriNormalizer {
                     if (!final)
                         break;
                     const line = s.slice(i);
-                    out += line;
+                    emit(line);
                     if (this.isClosingFence(line))
                         this.fence = undefined;
                     i = len;
-                    this.atLineStart = false;
                     break;
                 }
                 const line = s.slice(i, nl);
-                out += `${line}\n`;
+                emit(`${line}\n`);
                 if (this.isClosingFence(line))
                     this.fence = undefined;
                 i = nl + 1;
-                this.atLineStart = true;
                 continue;
             }
 
@@ -221,14 +383,12 @@ export class MarkdownFileUriNormalizer {
                     if (marker[0] === '~' || !info.includes('`')) {
                         this.fence = { char: marker[0], len: marker.length };
                         if (lineEnd >= 0) {
-                            out += `${restLine}\n`;
+                            emit(`${restLine}\n`);
                             i = lineEnd + 1;
-                            this.atLineStart = true;
                         }
                         else {
-                            out += restLine;
+                            emit(restLine);
                             i = len;
-                            this.atLineStart = false;
                         }
                         continue;
                     }
@@ -238,14 +398,12 @@ export class MarkdownFileUriNormalizer {
                         break;
                     const rewritten = rewriteRefDefinitionLine(restLine);
                     if (lineEnd >= 0) {
-                        out += `${rewritten}\n`;
+                        emit(`${rewritten}\n`);
                         i = lineEnd + 1;
-                        this.atLineStart = true;
                     }
                     else {
-                        out += rewritten;
+                        emit(rewritten);
                         i = len;
-                        this.atLineStart = false;
                     }
                     continue;
                 }
@@ -264,26 +422,86 @@ export class MarkdownFileUriNormalizer {
                     this.inlineCodeTicks = runLen;
                 else if (this.inlineCodeTicks === runLen)
                     this.inlineCodeTicks = 0;
-                out += s.slice(i, end);
+                emit(s.slice(i, end));
                 i = end;
-                this.atLineStart = false;
                 continue;
             }
 
             if (this.inlineCodeTicks > 0) {
-                out += ch;
+                if (ch === '\n' && this.atLineStart)
+                    this.inlineCodeTicks = 0;
+                emit(ch);
                 i++;
-                this.atLineStart = ch === '\n';
                 continue;
+            }
+
+            if (ch === '[' && this.prevChar !== '!' && this.prevChar !== '\\') {
+                const scan = scanLinkLabel(s, i);
+                if (scan.status === 'incomplete') {
+                    if (!final)
+                        break;
+                }
+                else if (scan.status === 'found') {
+                    const closeBracket = scan.closeBracket;
+                    if (closeBracket + 1 === len) {
+                        if (!final && len - i < MAX_HOLD_CHARS)
+                            break;
+                    }
+                    else if (s[closeBracket + 1] === '(') {
+                        const destStart = closeBracket + 2;
+                        const tail = s.slice(destStart);
+                        const prefixTrim = tail.replace(/^[ \t]+/, '');
+                        if (prefixTrim.length === 0) {
+                            if (!final && tail.length < 32)
+                                break;
+                        }
+                        else if (isPossibleLocalDestPrefix(prefixTrim)) {
+                            const closeIdx = findClosingParen(s, destStart);
+                            if (closeIdx < 0) {
+                                const nlIdx = s.indexOf('\n', destStart);
+                                if (!final && nlIdx < 0 && len - i < MAX_HOLD_CHARS)
+                                    break;
+                                emit(s.slice(i, destStart));
+                                i = destStart;
+                                continue;
+                            }
+                            const inside = s.slice(destStart, closeIdx);
+                            const parsed = parseParenDestination(inside);
+                            if (parsed !== undefined) {
+                                const promoteImage = isInlineImagePath(parsed.localPath);
+                                if (promoteImage) {
+                                    emit(`!${s.slice(i, closeBracket + 1)}(${parsed.rewritten})`);
+                                    i = closeIdx + 1;
+                                    continue;
+                                }
+                                if (parsed.changed) {
+                                    emit(`${s.slice(i, closeBracket + 1)}(${parsed.rewritten})`);
+                                    i = closeIdx + 1;
+                                    continue;
+                                }
+                            }
+                            emit(s.slice(i, closeIdx + 1));
+                            i = closeIdx + 1;
+                            continue;
+                        }
+                        emit(s.slice(i, destStart));
+                        i = destStart;
+                        continue;
+                    }
+                    else {
+                        emit(s.slice(i, closeBracket + 1));
+                        i = closeBracket + 1;
+                        continue;
+                    }
+                }
             }
 
             if (ch === ']') {
                 if (i + 1 === len) {
                     if (!final)
                         break;
-                    out += ch;
+                    emit(ch);
                     i++;
-                    this.atLineStart = false;
                     continue;
                 }
                 if (s[i + 1] === '(') {
@@ -307,26 +525,23 @@ export class MarkdownFileUriNormalizer {
                             const nlIdx = s.indexOf('\n', destStart);
                             if (!final && nlIdx < 0 && len - i < MAX_HOLD_CHARS)
                                 break;
-                            out += '](';
+                            emit('](');
                             i = destStart;
-                            this.atLineStart = false;
                             continue;
                         }
                         const inside = s.slice(destStart, closeIdx);
-                        const rewritten = rewriteParenDestination(inside);
-                        if (rewritten !== undefined) {
-                            out += `](${rewritten})`;
+                        const parsed = parseParenDestination(inside);
+                        if (parsed !== undefined && parsed.changed) {
+                            emit(`](${parsed.rewritten})`);
                             i = closeIdx + 1;
-                            this.atLineStart = false;
                             continue;
                         }
                     }
                 }
             }
 
-            out += ch;
+            emit(ch);
             i++;
-            this.atLineStart = ch === '\n';
         }
 
         this.buffer = s.slice(i);
