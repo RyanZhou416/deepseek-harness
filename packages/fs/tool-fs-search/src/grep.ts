@@ -17,7 +17,8 @@ import type { GenericCallView, SearchResultView, ToolResult } from '@deepseek-ai
 import type { RetainedItems } from '@deepseek-ai/dsh-output-retention'
 import type { SpillRef } from '@deepseek-ai/dsh-spill'
 import type { GrepMatch } from './search-core.ts'
-import { SearchError, classifySearchRun, previewLine, retainGrepMatches, runRipgrep, toWorkdirRelative, trySaveFormattedResult, withPartialDiagnostics } from './search-core.ts'
+import { SearchError, classifySearchRun, previewLine, retainGrepMatches, runRipgrep, targetsDirectorySegment, toWorkdirRelative, trySaveFormattedResult, withPartialDiagnostics } from './search-core.ts'
+import { GLOB_HEAVY_EXCLUDES, GLOB_VCS_EXCLUDES } from './glob.ts'
 import { grepSearchMeta, searchViewFromMeta } from './presentation.ts'
 import { acceptedDirectCallValue } from './direct-call.ts'
 import { createExecHostSearch } from './exec-host.ts'
@@ -60,6 +61,11 @@ export interface GrepInput {
   pattern: string
   path?: string
   include?: string
+  exclude?: string
+  caseInsensitive?: boolean
+  fixedStrings?: boolean
+  hidden?: boolean
+  noIgnore?: boolean
 }
 
 /** The canonical `grep` value a direct call produced, read back for over-cap staging. */
@@ -70,59 +76,94 @@ interface GrepValue {
 }
 
 /**
- * Reject an `include` that is not ONE positive glob filter: blank strings,
+ * Reject a file filter that is not ONE positive glob: blank strings,
  * negated patterns (`!…`), and comma-separated lists. A comma inside a brace
  * group is fine — `*.{ts,tsx}` is one glob with alternation, not a list.
  */
-function validateInclude(include: string): void {
-  if (include.trim().length === 0) throw new ToolArgsError(['include must be a non-empty glob when given'])
-  if (include.startsWith('!')) throw new ToolArgsError(['include must be a positive glob filter; negated patterns ("!…") are not supported'])
+function validateFilterGlob(field: 'include' | 'exclude', value: string): string {
+  if (value.trim().length === 0) throw new ToolArgsError([`${field} must be a non-empty glob when given`])
+  if (value.startsWith('!')) throw new ToolArgsError([`${field} must be a positive glob filter; negated patterns ("!…") are not supported`])
   let braceDepth = 0
-  for (const char of include) {
+  for (const char of value) {
     if (char === '{') braceDepth++
     else if (char === '}') braceDepth = Math.max(0, braceDepth - 1)
     else if (char === ',' && braceDepth === 0) {
-      throw new ToolArgsError(['include must be one glob, not a comma-separated list (use {a,b} alternation instead)'])
+      throw new ToolArgsError([`${field} must be one glob, not a comma-separated list (use {a,b} alternation instead)`])
     }
   }
+  return value.replaceAll('\\', '/')
 }
 
 /**
  * Validate value constraints the schema DSL can't express: a non-EMPTY
  * `pattern` (whitespace is a legitimate regex), a non-blank `path` when given,
- * and a single positive `include` glob ({@link GrepInput}). An exact empty
- * `include` is treated as omitted; whitespace-only values remain invalid.
- * Throws `ToolArgsError` (`INVALID_ARGS`) otherwise.
+ * and single positive `include`/`exclude` globs ({@link GrepInput}). Exact empty
+ * `include` or `exclude` strings are treated as omitted; whitespace-only values
+ * remain invalid. Throws `ToolArgsError` (`INVALID_ARGS`) otherwise.
  *
  * @param args - the schema-validated `grep` arguments.
- * @returns the accepted input with an empty `include` omitted.
+ * @returns the accepted input with empty filters omitted and globs normalized.
  */
-export function parseGrepArgs(args: { pattern: string; path?: string; include?: string }): GrepInput {
+export function parseGrepArgs(args: {
+  pattern: string
+  path?: string
+  include?: string
+  exclude?: string
+  caseInsensitive?: boolean
+  fixedStrings?: boolean
+  hidden?: boolean
+  noIgnore?: boolean
+}): GrepInput {
   if (args.pattern.length === 0) throw new ToolArgsError(['pattern must be a non-empty string'])
   if (args.path !== undefined && args.path.trim().length === 0) throw new ToolArgsError(['path must be a non-empty string when given'])
-  const include = args.include === '' ? undefined : args.include
-  if (include !== undefined) validateInclude(include)
+  const include = args.include === undefined || args.include === '' ? undefined : validateFilterGlob('include', args.include)
+  const exclude = args.exclude === undefined || args.exclude === '' ? undefined : validateFilterGlob('exclude', args.exclude)
   return {
     pattern: args.pattern,
     ...args.path !== undefined ? { path: args.path } : {},
     ...include !== undefined ? { include } : {},
+    ...exclude !== undefined ? { exclude } : {},
+    ...args.caseInsensitive === true ? { caseInsensitive: true } : {},
+    ...args.fixedStrings === true ? { fixedStrings: true } : {},
+    ...args.hidden === true ? { hidden: true } : {},
+    ...args.noIgnore === true ? { noIgnore: true } : {},
   }
 }
 
 /**
  * Build the fixed line-oriented `rg --json` argv for one `grep` call. Every
  * model-controlled value ({@link GrepInput.pattern}, {@link GrepInput.path},
- * {@link GrepInput.include}) is a plain argv element — no shell layer exists,
- * so no quoting applies; the pattern and include ride in `--flag=value` form
- * and the target behind `--`, so a leading-dash value can never be parsed as
- * a flag.
+ * {@link GrepInput.include}, {@link GrepInput.exclude}) is a plain argv element
+ * — no shell layer exists, so no quoting applies; the pattern and filters ride
+ * in `--flag=value` form and the target behind `--`, so a leading-dash value can
+ * never be parsed as a flag. When `hidden` or `noIgnore` is enabled, VCS
+ * metadata remains excluded, and `noIgnore` keeps heavy artifact directories
+ * excluded unless explicitly named by `path` or `include`.
  *
  * @param input - the validated arguments.
  * @returns the complete ripgrep argument vector (excluding the binary itself).
  */
 export function buildGrepCommand(input: GrepInput): string[] {
-  const parts = ['--json', `--regexp=${input.pattern}`]
-  if (input.include !== undefined) parts.push(`--glob=${input.include}`)
+  const parts = ['--json']
+  if (input.caseInsensitive === true) parts.push('--ignore-case')
+  if (input.fixedStrings === true) parts.push('--fixed-strings')
+  if (input.hidden === true) parts.push('--hidden')
+  if (input.noIgnore === true) parts.push('--no-ignore')
+  parts.push(`--regexp=${input.pattern}`)
+  if (input.include !== undefined) parts.push(`--glob=${input.include.replaceAll('\\', '/')}`)
+  if (input.exclude !== undefined) parts.push(`--glob=!${input.exclude.replaceAll('\\', '/')}`)
+  if (input.hidden === true || input.noIgnore === true) {
+    for (const name of GLOB_VCS_EXCLUDES) {
+      parts.push(`--glob=!**/${name}`, `--glob=!**/${name}/**`)
+    }
+  }
+  if (input.noIgnore === true) {
+    for (const name of GLOB_HEAVY_EXCLUDES) {
+      if (!targetsDirectorySegment([input.path, input.include], name)) {
+        parts.push(`--glob=!**/${name}`, `--glob=!**/${name}/**`)
+      }
+    }
+  }
   if (input.path !== undefined) parts.push('--', input.path)
   return parts
 }
@@ -296,9 +337,14 @@ export function applyGrepTool(ctx: Context, caps: GrepToolCaps): void {
     description: 'Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. '
       + `Returns up to ${caps.maxMatches} matches; a larger result reports where the complete match list was saved.`,
     parameters: {
-      pattern: { type: 'string', required: true, description: 'Regular expression to search for (ripgrep syntax).' },
+      pattern: { type: 'string', required: true, description: 'Pattern to search for (ripgrep regular expression, or literal text when fixedStrings is true).' },
       path: { type: 'string', description: 'File or directory to search. Defaults to the session workspace; a relative path resolves against it.' },
       include: { type: 'string', description: 'One glob filter for which files to search (e.g. "*.ts", "*.{js,jsx}"). Not a list; negation is not supported.' },
+      exclude: { type: 'string', description: 'One glob filter for files or paths to skip (e.g. "*.lock", "dist/**"). Not a list; do not prefix with "!".' },
+      caseInsensitive: { type: 'boolean', description: 'Match case-insensitively (default false).' },
+      fixedStrings: { type: 'boolean', description: 'Treat pattern as a literal string instead of a regular expression (default false).' },
+      hidden: { type: 'boolean', description: 'Search hidden files and directories (such as .github and .agents); VCS metadata stays excluded (default false).' },
+      noIgnore: { type: 'boolean', description: 'Include gitignored files; VCS metadata and heavy build/dependency caches stay excluded unless targeted (default false).' },
     },
     timeoutMs: caps.timeoutMs,
     host: 'bound',

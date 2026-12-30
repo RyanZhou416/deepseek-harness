@@ -47,8 +47,8 @@ A subprocess backend, then the tools; the spill backend is optional and makes ca
 
 | Tool | Arguments | Behavior |
 |---|---|---|
-| `glob` | `pattern`, `path?` | Finds files whose paths match a glob pattern, including hidden and ignored files but excluding VCS metadata; a pattern with no `/` matches basenames at any depth, so `*` matches the whole tree; complete results stay modification-time ordered |
-| `grep` | `pattern`, `path?`, `include?` | Searches file contents with a ripgrep regex and returns matches grouped by file as `Line N: <preview>`; omitted or exact empty `include` applies no file filter; otherwise `include` is one positive glob, with whitespace-only values, comma-separated lists, and negated values rejected up front |
+| `glob` | `pattern`, `path?` | Finds files whose paths match a glob pattern, including hidden and ignored files but excluding VCS metadata and heavy build caches unless named; a pattern with no `/` matches basenames at any depth, while relative patterns with `/` match beneath `path` (or the workspace when `path` is omitted); Windows backslashes normalize to `/`; complete results stay modification-time ordered |
+| `grep` | `pattern`, `path?`, `include?`, `exclude?`, `caseInsensitive?`, `fixedStrings?`, `hidden?`, `noIgnore?` | Searches file contents with a ripgrep regex (or literal string when `fixedStrings` is true) and returns matches grouped by file as `Line N: <preview>`; `include`/`exclude` accept one positive glob (normalized to `/`, empty string omitted); `hidden` and `noIgnore` keep VCS metadata excluded and `noIgnore` keeps heavy build caches excluded unless targeted |
 
 Routine budgets stay out of the model-facing schema: a model that needs surrounding context reads the matched file with `read`, and one that needs later results follows the returned spill locator's retrieval hint.
 

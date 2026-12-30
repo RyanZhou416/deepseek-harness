@@ -417,9 +417,25 @@ describe('command construction (plain argv)', () => {
     expect(argv).not.toContain('--glob=!**/node_modules')
     expect(argv).not.toContain('--glob=!**/Intermediate')
     expect(argv).toContain('--glob=!**/.pnpm-store')
-    expect(argv).toContain('--glob=node_modules/')
-    expect(argv).toContain('--glob=node_modules/pkg/')
-    expect(argv).toContain('--glob=node_modules/pkg/**/')
+    expect(argv).toContain('--glob=Intermediate/')
+    expect(argv).toContain('--glob=Intermediate/node_modules/')
+    expect(argv).toContain('--glob=Intermediate/node_modules/pkg/')
+    expect(argv).toContain('--glob=Intermediate/node_modules/pkg/**/')
+    expect(argv).toContain('--glob=Intermediate/node_modules/pkg/**/*.ts')
+
+    // Windows backslashes normalize to forward slashes; relative patterns scope under explicit path.
+    const winScoped = buildGlobCommand({ pattern: 'src\\**\\*.ts', path: 'packages\\foo' })
+    expect(winScoped).toContain('--glob=packages/foo/src/**/*.ts')
+    expect(winScoped).toContain('--glob=packages/foo/src/**/')
+    // Already-prefixed pattern is not double-prefixed; absolute/parent paths use **/ scoping.
+    expect(buildGlobCommand({ pattern: 'packages/foo/src/*.ts', path: 'packages/foo' }))
+      .toContain('--glob=packages/foo/src/*.ts')
+    expect(buildGlobCommand({ pattern: 'src/**/*.ts', path: 'C:\\Project\\foo' }))
+      .toContain('--glob=**/src/**/*.ts')
+    expect(buildGlobCommand({ pattern: 'src/*.ts', path: '../sibling' }))
+      .toContain('--glob=**/src/*.ts')
+    expect(buildGlobCommand({ pattern: '!src/*.ts', path: 'packages/foo' }))
+      .toContain('--glob=!src/*.ts')
 
     // Oversized nested prefix past 8 KiB drops pruning cleanly without falling back to unanchored brace globs.
     const hugeNested = `${Array.from({ length: 20 }, () => 'a'.repeat(240)).join('/')}/**/*.ts`
@@ -438,6 +454,34 @@ describe('command construction (plain argv)', () => {
   it('grep: include in --glob= form, path behind --, both plain elements', () => {
     expect(buildGrepCommand({ pattern: 'x', path: '-leading-dash', include: '*.{ts,tsx}' }))
       .toEqual(['--json', '--regexp=x', '--glob=*.{ts,tsx}', '--', '-leading-dash'])
+  })
+
+  it('grep: emits optional flags, exclude globs, and VCS/heavy excludes for hidden/noIgnore', () => {
+    const argv = buildGrepCommand({
+      pattern: 'arr[0].fn()',
+      path: 'node_modules/pkg',
+      include: 'src\\*.ts',
+      exclude: 'dist\\**',
+      caseInsensitive: true,
+      fixedStrings: true,
+      hidden: true,
+      noIgnore: true,
+    })
+    expect(argv.slice(0, 8)).toEqual([
+      '--json',
+      '--ignore-case',
+      '--fixed-strings',
+      '--hidden',
+      '--no-ignore',
+      '--regexp=arr[0].fn()',
+      '--glob=src/*.ts',
+      '--glob=!dist/**',
+    ])
+    expect(argv).toContain('--glob=!**/.git')
+    expect(argv).toContain('--glob=!**/.git/**')
+    expect(argv).not.toContain('--glob=!**/node_modules')
+    expect(argv).toContain('--glob=!**/.pnpm-store')
+    expect(argv.slice(-2)).toEqual(['--', 'node_modules/pkg'])
   })
 
   it.each([
@@ -651,12 +695,37 @@ describe('exit semantics and failure classification', () => {
     expect(result.error).toMatchObject({ info: { code: 'SEARCH_INVALID_PATTERN' } })
   })
 
-  it('other nonzero exits are SEARCH_FAILED carrying the stderr excerpt', async () => {
+  it('other nonzero exits are SEARCH_FAILED carrying the stderr excerpt and workdir', async () => {
     const { ctx, subprocess } = await setup()
     subprocess.handler = () => runResult('', { exitCode: 2, stderr: { text: 'rg: missing.dir: IO error: no such file or directory' } })
-    const result = await call(ctx, 'grep', { pattern: 'x', path: 'missing.dir' })
+    const result = await call(ctx, 'grep', { pattern: 'x', path: 'missing.dir' }, { agent: agent('/workspace/demo') })
     expect(result.error).toMatchObject({ info: { code: 'SEARCH_FAILED' } })
     expect(text(result)).toContain('IO error')
+    expect(text(result)).toContain('workdir: /workspace/demo')
+  })
+
+  it('validates grep exclude and normalizes Windows separators in include/exclude', async () => {
+    const { ctx, subprocess } = await setup()
+    subprocess.handler = () => runResult('', { exitCode: 1 })
+    const ok = await call(ctx, 'grep', {
+      pattern: 'x',
+      include: 'src\\*.ts',
+      exclude: '',
+      caseInsensitive: true,
+      fixedStrings: true,
+      hidden: true,
+      noIgnore: true,
+    })
+    expect(ok.isError).toBe(false)
+    expect(subprocess.spawns[0]?.argv).toContain('--glob=src/*.ts')
+    expect(subprocess.spawns[0]?.argv).toContain('--ignore-case')
+    expect(subprocess.spawns[0]?.argv).toContain('--fixed-strings')
+
+    for (const bad of ['   ', '!*.ts', '*.ts,*.js']) {
+      const rejected = await call(ctx, 'grep', { pattern: 'x', exclude: bad })
+      expect(rejected.isError).toBe(true)
+      expect(rejected.error).toMatchObject({ info: { code: 'INVALID_ARGS' } })
+    }
   })
 
   it('keeps grep matches when ripgrep exits 2 for paths it could not search', async () => {

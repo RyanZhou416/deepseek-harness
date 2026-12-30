@@ -144,11 +144,29 @@ function stderrExcerpt(stderrText: string, truncated: boolean): string {
  * no shell layer, so an exit 127 or shell "command not found" text cannot
  * occur — a launch failure rejects at spawn (see {@link runRipgrep}).
  */
-function classifyRunFailure(toolName: string, exitCode: number, stderr: string): SearchError {
+function classifyRunFailure(toolName: string, exitCode: number, stderr: string, workdir: string): SearchError {
   if (/regex parse error|error parsing glob/i.test(stderr)) {
     return new SearchError(`${toolName} pattern rejected by ripgrep: ${stderr}`, 'SEARCH_INVALID_PATTERN')
   }
-  return new SearchError(`${toolName} search failed (exit ${exitCode})${stderr.length > 0 ? `: ${stderr}` : ''}`, 'SEARCH_FAILED')
+  return new SearchError(`${toolName} search failed (exit ${exitCode}, workdir: ${workdir})${stderr.length > 0 ? `: ${stderr}` : ''}`, 'SEARCH_FAILED')
+}
+
+/**
+ * Whether any non-empty candidate path/glob explicitly names `dirName` as a
+ * path segment (case-insensitive, matching both `/` and `\` separators).
+ * @param candidates - pattern, path, or filter strings to inspect.
+ * @param dirName - directory segment name to look for.
+ * @returns true when at least one candidate explicitly names `dirName`.
+ */
+export function targetsDirectorySegment(candidates: readonly (string | undefined)[], dirName: string): boolean {
+  const needle = dirName.toLowerCase()
+  for (const raw of candidates) {
+    if (raw === undefined) continue
+    for (const part of raw.split(/[\\/]/)) {
+      if (part.toLowerCase() === needle) return true
+    }
+  }
+  return false
 }
 
 /**
@@ -171,7 +189,7 @@ function classifyRunFailure(toolName: string, exitCode: number, stderr: string):
  */
 export function classifySearchRun(toolName: string, run: RipgrepRun, found: number): SearchRunOutcome {
   if (run.exitCode === 0 || run.exitCode === 1) return { error: undefined, incomplete: undefined }
-  const error = classifyRunFailure(toolName, run.exitCode, run.stderr)
+  const error = classifyRunFailure(toolName, run.exitCode, run.stderr, run.workdir)
   if (run.exitCode !== 2 || found === 0 || error.code === 'SEARCH_INVALID_PATTERN') {
     return { error, incomplete: undefined }
   }

@@ -189,6 +189,24 @@ describe('search tools over the real subprocess service + the packaged rg', () =
       expect(text(result).split('\n').sort()).toEqual([join('src', 'alpha.ts'), join('src', 'beta.ts')])
     })
 
+    it('matches slash-containing and backslash patterns relative to an explicit relative or absolute path', async () => {
+      await mkdir(join(dir, 'packages', 'demo', 'src', 'sub'), { recursive: true })
+      await writeFile(join(dir, 'packages', 'demo', 'src', 'sub', 'item.ts'), 'export const item = 1\n')
+      await writeFile(join(dir, 'packages', 'demo', 'other.ts'), 'export const other = 2\n')
+
+      const relativeRoot = await call('glob', { pattern: 'src/**/*.ts', path: 'packages/demo' }, agent())
+      expect(relativeRoot.isError).toBe(false)
+      expect(text(relativeRoot).replaceAll('\\', '/')).toBe('packages/demo/src/sub/item.ts')
+
+      const windowsPattern = await call('glob', { pattern: 'src\\**\\*.ts', path: 'packages\\demo' }, agent())
+      expect(windowsPattern.isError).toBe(false)
+      expect(text(windowsPattern).replaceAll('\\', '/')).toBe('packages/demo/src/sub/item.ts')
+
+      const absoluteRoot = await call('glob', { pattern: 'src/**/*.ts', path: join(dir, 'packages', 'demo') }, agent())
+      expect(absoluteRoot.isError).toBe(false)
+      expect(text(absoluteRoot).replaceAll('\\', '/')).toBe('packages/demo/src/sub/item.ts')
+    })
+
     it('keeps an explicit path as the only search root when the pattern has a literal prefix', async () => {
       const spawn = vi.spyOn(ctx.subprocess, 'spawn')
       const result = await call('glob', { pattern: 'src/*.ts', path: '.' }, agent())
@@ -274,10 +292,36 @@ describe('search tools over the real subprocess service + the packaged rg', () =
       expect(result.error).toMatchObject({ info: { code: 'SEARCH_INVALID_PATTERN' } })
     })
 
-    it('classifies a missing target as SEARCH_FAILED', async () => {
-      const result = await call('grep', { pattern: 'x', path: 'no-such-dir' })
+    it('classifies a missing target as SEARCH_FAILED with the resolved workdir', async () => {
+      const result = await call('grep', { pattern: 'x', path: 'no-such-dir' }, agent())
       expect(result.isError).toBe(true)
       expect(result.error).toMatchObject({ info: { code: 'SEARCH_FAILED' } })
+      expect(text(result)).toContain(`workdir: ${dir}`)
+    })
+
+    it('supports caseInsensitive, fixedStrings, exclude, hidden, and noIgnore options', async () => {
+      await mkdir(join(dir, 'ignored-dir'), { recursive: true })
+      await writeFile(join(dir, '.gitignore'), 'ignored-dir/\n')
+      await writeFile(join(dir, 'ignored-dir', 'gen.ts'), 'export const ignoredNeedle = arr[0].fn()\n')
+      await writeFile(join(dir, 'src', 'literal.ts'), 'const val = arr[0].fn()\n')
+
+      const ci = await call('grep', { pattern: 'ALPHA', caseInsensitive: true, exclude: '*.md' }, agent())
+      expect(ci.isError).toBe(false)
+      expect(text(ci)).toContain('alpha.ts')
+      expect(text(ci)).not.toContain('notes.md')
+
+      const fixed = await call('grep', { pattern: 'arr[0].fn()', fixedStrings: true }, agent())
+      expect(fixed.isError).toBe(false)
+      expect(text(fixed)).toContain('literal.ts')
+
+      const hidden = await call('grep', { pattern: 'hidden', hidden: true }, agent())
+      expect(hidden.isError).toBe(false)
+      expect(text(hidden)).toContain('.hidden.ts')
+      expect(text(hidden)).not.toContain('.git')
+
+      const noIgnore = await call('grep', { pattern: 'ignoredNeedle', noIgnore: true }, agent())
+      expect(noIgnore.isError).toBe(false)
+      expect(text(noIgnore)).toContain(join('ignored-dir', 'gen.ts'))
     })
 
     it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(

@@ -47,8 +47,8 @@ kind: "package-reference"
 
 | 工具 | 参数 | 行为 |
 |---|---|---|
-| `glob` | `pattern`、`path?` | 查找路径匹配 glob 模式的文件，包含隐藏与忽略文件但排除 VCS 元数据；不含 `/` 的模式匹配任意深度的基名，因此 `*` 匹配整棵树；完整结果保持按修改时间排序 |
-| `grep` | `pattern`、`path?`、`include?` | 用 ripgrep 正则搜索文件内容，并按文件分组返回 `Line N: <preview>` 匹配；省略 `include` 或传入空字符串时不限制文件类型；否则 `include` 是一个正向 glob 过滤器，仅含空白的值、逗号分隔列表与否定值会被前置拒绝 |
+| `glob` | `pattern`、`path?` | 查找路径匹配 glob 模式的文件，包含隐藏与忽略文件，排除 VCS 元数据以及未显式指定的高体量构建缓存目录；不含 `/` 的模式匹配任意深度的基名，含 `/` 的相对模式在 `path`（未指定时为工作区）之下匹配；Windows 反斜杠会归一化为 `/`；完整结果保持按修改时间排序 |
+| `grep` | `pattern`、`path?`、`include?`、`exclude?`、`caseInsensitive?`、`fixedStrings?`、`hidden?`、`noIgnore?` | 用 ripgrep 正则（或在 `fixedStrings` 为 `true` 时按字面文本）搜索文件内容，并按文件分组返回 `Line N: <preview>` 匹配；`include`/`exclude` 接受单个正向 glob（反斜杠归一化为 `/`，空字符串视为省略）；`hidden` 与 `noIgnore` 保持排除 VCS 元数据，`noIgnore` 同时保持排除未显式指定的重型构建缓存 |
 
 常规预算不进入面向模型的 schema：需要周边上下文的模型用 `read` 读取匹配文件，需要后续结果的模型遵循返回的 spill locator 检索提示。
 

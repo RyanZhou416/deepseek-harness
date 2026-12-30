@@ -15,7 +15,7 @@ import { isAbsolute, resolve, sep } from 'node:path'
 import { ToolArgsError, defineTool } from '@deepseek-ai/dsh-tools'
 import type { GenericCallView, SearchResultView, ToolResult } from '@deepseek-ai/dsh-tools'
 import type { SpillRef } from '@deepseek-ai/dsh-spill'
-import { classifySearchRun, runRipgrep, toWorkdirRelative, trySaveFormattedResult, withPartialDiagnostics } from './search-core.ts'
+import { classifySearchRun, runRipgrep, targetsDirectorySegment, toWorkdirRelative, trySaveFormattedResult, withPartialDiagnostics } from './search-core.ts'
 import { globSearchMeta, searchViewFromMeta } from './presentation.ts'
 import { acceptedDirectCallValue } from './direct-call.ts'
 import { createExecHostSearch } from './exec-host.ts'
@@ -111,7 +111,7 @@ interface GlobValue {
 export function parseGlobArgs(args: { pattern: string; path?: string }): GlobInput {
   if (args.pattern.trim().length === 0) throw new ToolArgsError(['pattern must be a non-empty string'])
   if (args.path !== undefined && args.path.trim().length === 0) throw new ToolArgsError(['path must be a non-empty string when given'])
-  return { pattern: args.pattern, ...args.path !== undefined ? { path: args.path } : {} }
+  return { pattern: args.pattern.replaceAll('\\', '/'), ...args.path !== undefined ? { path: args.path } : {} }
 }
 
 /** Whether a path segment is safe to emit as a literal directory-only ripgrep glob. */
@@ -121,16 +121,26 @@ function isLiteralDirectorySegment(segment: string): boolean {
   return !GLOB_VCS_EXCLUDES.includes(segment)
 }
 
-/** Whether `pattern` or `path` explicitly references one directory name (case-insensitive segment match). */
-function explicitlyTargetsDirectory(input: GlobInput, dirName: string): boolean {
-  const needle = dirName.toLowerCase()
-  const candidates = [input.pattern, ...(input.path === undefined ? [] : [input.path])]
-  for (const raw of candidates) {
-    for (const part of raw.split(/[\\/]/)) {
-      if (part.toLowerCase() === needle) return true
-    }
+/**
+ * Scope a relative slash-containing glob pattern beneath an explicit `path` so
+ * `glob({ pattern: "src/**\/*.ts", path: "packages/foo" })` matches files under
+ * `packages/foo/src/` instead of failing against the `workdir`-relative path.
+ */
+function scopePatternToPath(pattern: string, path: string | undefined): string {
+  if (path === undefined) return pattern
+  if (!pattern.includes('/') || pattern.startsWith('!') || pattern.startsWith('/')
+    || pattern.startsWith('**/') || pattern.startsWith('./') || pattern.startsWith('../')) {
+    return pattern
   }
-  return false
+  const normalizedPath = path.replaceAll('\\', '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '')
+  if (normalizedPath === '' || normalizedPath === '.') return pattern
+  if (pattern === normalizedPath || pattern.startsWith(`${normalizedPath}/`)) return pattern
+  const isAbsolutePath = /^(?:\/|[a-zA-Z]:)/.test(normalizedPath)
+  const segments = normalizedPath.split('/')
+  const canAnchor = !isAbsolutePath && segments.every(
+    part => part.length > 0 && part !== '.' && part !== '..' && !/[*?[\]{}!]/.test(part),
+  )
+  return canAnchor ? `${normalizedPath}/${pattern}` : `**/${pattern}`
 }
 
 /**
@@ -222,13 +232,15 @@ async function sortLocalPathsByMtime(
  * @returns the complete ripgrep argument vector (excluding the binary itself).
  */
 export function buildGlobCommand(input: GlobInput, options: BuildGlobCommandOptions = {}): string[] {
-  const pruning = buildPrefixPruningGlobs(input.pattern)
-  const heavyExcludes = GLOB_HEAVY_EXCLUDES.filter(name => !explicitlyTargetsDirectory(input, name))
+  const normalizedPattern = input.pattern.replaceAll('\\', '/')
+  const effectivePattern = scopePatternToPath(normalizedPattern, input.path)
+  const pruning = buildPrefixPruningGlobs(effectivePattern)
+  const heavyExcludes = GLOB_HEAVY_EXCLUDES.filter(name => !targetsDirectorySegment([input.pattern, input.path], name))
   const excludes = [...GLOB_VCS_EXCLUDES, ...heavyExcludes]
   const parts = [
     '--files',
     ...pruning,
-    `--glob=${input.pattern}`,
+    `--glob=${effectivePattern}`,
     ...(options.sortByModified === false ? [] : ['--sort=modified']),
     '--no-ignore',
     '--hidden',
@@ -450,7 +462,7 @@ export function applyGlobTool(ctx: Context, caps: GlobToolCaps): void {
         type: 'string',
         required: true,
         description: 'Glob pattern to match file paths against (e.g. "**/*.ts", "src/**/*.test.js"). '
-          + 'A pattern with no "/" matches the basename at any depth, so "*" and "*.ts" both search the whole tree; include a separator to anchor the depth.',
+          + 'A pattern with no "/" matches the basename at any depth; relative patterns with "/" match beneath path (or the workspace when path is omitted).',
       },
       path: { type: 'string', description: 'Directory to search in. Defaults to the session workspace; a relative path resolves against it.' },
     },
