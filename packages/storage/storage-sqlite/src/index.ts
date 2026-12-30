@@ -12,6 +12,7 @@ import { StorageError, UNIT_NAME_RE, storageBackendServiceKey } from '@deepseek-
 import type { KvFacet, KvUnit, KvUnitDescriptor, StorageBackend } from '@deepseek-ai/dsh-storage'
 import { openDatabase, recordTableName, type JournalMode } from './schema.ts'
 import { SqliteKvUnit } from './unit.ts'
+import { SqliteStorageWorkerClient } from './sqlite-worker-client.ts'
 
 export { STORAGE_SQLITE_SCHEMA_VERSION, type JournalMode } from './schema.ts'
 
@@ -47,6 +48,126 @@ export const Config: z<Config> = z.object({
   journalMode: z.union(['wal', 'delete', 'truncate', 'persist'] as const).default('wal'),
 })
 
+type BackendMedium =
+  | { readonly kind: 'worker'; readonly worker: SqliteStorageWorkerClient }
+  | { readonly kind: 'inline'; readonly db: DatabaseSync }
+
+async function openMedium(path: string, journalMode: JournalMode): Promise<BackendMedium> {
+  if (path !== ':memory:') {
+    const worker = new SqliteStorageWorkerClient()
+    try {
+      await worker.open(path, journalMode)
+      return { kind: 'worker', worker }
+    } catch (error: unknown) {
+      await worker.close()
+      if (!(error instanceof Error && 'code' in error && error.code === 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM')) {
+        throw error
+      }
+    }
+  }
+  const db = await openDatabase(path, journalMode)
+  return { kind: 'inline', db }
+}
+
+class WorkerSqliteKvUnit implements KvUnit {
+  private readonly tableNames: ReadonlySet<string>
+  private closed = false
+
+  constructor(
+    private readonly worker: SqliteStorageWorkerClient,
+    private readonly descriptor: KvUnitDescriptor,
+    private readonly onClose: () => void,
+    private readonly ensureBackendUsable: () => void,
+    private readonly onRollbackFailure: (error: StorageError) => StorageError,
+  ) {
+    this.tableNames = new Set(descriptor.tables)
+  }
+
+  loadAll(): Promise<{ tables: Record<string, Record<string, unknown>>; global: unknown }> {
+    return this.runAsync(async () => {
+      const loaded = await this.worker.loadAll(this.descriptor.name)
+      const tables: Record<string, Record<string, unknown>> = {}
+      for (const [tableName, entries] of loaded.tables) {
+        const records: Record<string, unknown> = Object.create(null) as Record<string, unknown>
+        for (const [key, value] of entries) {
+          records[key] = value
+        }
+        tables[tableName] = records
+      }
+      return { tables, global: loaded.global }
+    })
+  }
+
+  putRecord(table: string, key: string, value: unknown, serialized?: string): Promise<void> {
+    return this.runAsync(async () => {
+      this.assertTable(table)
+      const text = serialized ?? JSON.stringify(value)
+      await this.worker.putRecord(this.descriptor.name, table, key, text)
+    })
+  }
+
+  deleteRecord(table: string, key: string): Promise<void> {
+    return this.runAsync(async () => {
+      this.assertTable(table)
+      await this.worker.deleteRecord(this.descriptor.name, table, key)
+    })
+  }
+
+  deleteRecords(table: string, keys: readonly string[]): Promise<void> {
+    return this.runAsync(async () => {
+      this.assertTable(table)
+      if (keys.length === 0) return
+      await this.worker.deleteRecords(this.descriptor.name, table, keys)
+    })
+  }
+
+  setGlobal(value: unknown): Promise<void> {
+    return this.runAsync(async () => {
+      if (!this.descriptor.hasGlobal) {
+        throw new Error(`kv unit '${this.descriptor.name}' declared no global slot`)
+      }
+      const text = JSON.stringify(value)
+      await this.worker.setGlobal(this.descriptor.name, text)
+    })
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return
+    this.closed = true
+    this.onClose()
+    try {
+      await this.worker.closeUnit(this.descriptor.name)
+    } catch (_alreadyClosed) {
+      // Backend shutdown may close the worker before or alongside unit close.
+    }
+  }
+
+  private async runAsync<T>(operation: () => Promise<T>): Promise<T> {
+    try {
+      this.ensureOpen()
+      return await operation()
+    } catch (error: unknown) {
+      if (error instanceof StorageError && error.code === 'unknown-state') {
+        throw this.onRollbackFailure(error)
+      }
+      throw error instanceof Error ? error : new Error(String(error))
+    }
+  }
+
+  private ensureOpen(): void {
+    if (this.closed) {
+      throw new StorageError('closed', `kv unit '${this.descriptor.name}' is closed`)
+    }
+    this.ensureBackendUsable()
+  }
+
+  private assertTable(table: string): void {
+    if (!this.tableNames.has(table)) {
+      throw new Error(`kv unit '${this.descriptor.name}' declared no table '${table}'`)
+    }
+  }
+}
+
 /**
  * The SQLite {@link StorageBackend}. Owns one `DatabaseSync` connection and
  * the open-unit table; `kv.open` validates names, enforces the per-unit
@@ -58,9 +179,9 @@ export class SqliteStorageBackend implements StorageBackend {
   /** The key-value facet; the only shape this backend serves. */
   readonly kv: KvFacet = { open: descriptor => this.openUnit(descriptor) }
 
-  private readonly ready: Promise<DatabaseSync>
+  private readonly ready: Promise<BackendMedium>
   /** Open (or still-opening) units by name; presence is the double-open guard. */
-  private readonly units = new Map<string, Promise<SqliteKvUnit>>()
+  private readonly units = new Map<string, Promise<KvUnit>>()
   private closing: Promise<void> | undefined
   private failure: StorageError | undefined
 
@@ -68,7 +189,7 @@ export class SqliteStorageBackend implements StorageBackend {
    * @param config - Validated plugin configuration.
    */
   constructor(config: Config) {
-    this.ready = openDatabase(config.path, (config as Required<Config>).journalMode)
+    this.ready = openMedium(config.path, (config as Required<Config>).journalMode)
     // Mark the rejection handled: every primitive re-awaits `ready`, so an
     // open failure still surfaces to each caller; this guard only prevents an
     // unhandled-rejection crash when the failure precedes the first use.
@@ -99,9 +220,28 @@ export class SqliteStorageBackend implements StorageBackend {
     return pending
   }
 
-  private async materializeUnit(descriptor: KvUnitDescriptor): Promise<SqliteKvUnit> {
-    const db = await this.ready
+  private async materializeUnit(descriptor: KvUnitDescriptor): Promise<KvUnit> {
+    const medium = await this.ready
     this.ensureUsable()
+    if (medium.kind === 'worker') {
+      try {
+        await medium.worker.openUnit(descriptor)
+      } catch (error: unknown) {
+        if (error instanceof StorageError && error.code === 'unknown-state') {
+          throw this.latchFailure(error)
+        }
+        throw error
+      }
+      this.ensureUsable()
+      return new WorkerSqliteKvUnit(
+        medium.worker,
+        descriptor,
+        () => { this.units.delete(descriptor.name) },
+        () => { this.ensureUsable() },
+        error => this.latchFailure(error),
+      )
+    }
+    const db = medium.db
     const row = db.prepare('SELECT version FROM units WHERE name = ?').get(descriptor.name) as
       | { version: number }
       | undefined
@@ -128,8 +268,13 @@ export class SqliteStorageBackend implements StorageBackend {
       row?.version ?? descriptor.version,
       () => { this.units.delete(descriptor.name) },
       () => { this.ensureUsable() },
-      (error) => { this.failure = error },
+      (error) => { this.latchFailure(error) },
     )
+  }
+
+  private latchFailure(error: StorageError): StorageError {
+    this.failure ??= error
+    return this.failure
   }
 
   private ensureUsable(): void {
@@ -147,9 +292,9 @@ export class SqliteStorageBackend implements StorageBackend {
   }
 
   private async doClose(): Promise<void> {
-    let db: DatabaseSync
+    let medium: BackendMedium
     try {
-      db = await this.ready
+      medium = await this.ready
     } catch {
       // The medium never opened; that failure already rejected the opener and
       // every unit call, so there is nothing left to release here.
@@ -159,7 +304,8 @@ export class SqliteStorageBackend implements StorageBackend {
       const unit = await pending.catch(() => undefined)
       await unit?.close()
     }
-    db.close()
+    if (medium.kind === 'worker') await medium.worker.close()
+    else medium.db.close()
   }
 }
 

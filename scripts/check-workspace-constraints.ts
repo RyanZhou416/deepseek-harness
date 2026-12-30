@@ -271,6 +271,8 @@ const packageFileExtras: Readonly<Record<string, readonly string[]>> = {
   '@deepseek-ai/dsh-session-persistence-jsonl': ['lib/worker.cjs', 'lib/decode-worker.cjs'],
   // The SQLite search backend runs FTS5 indexing and queries in a private Worker.
   '@deepseek-ai/dsh-session-query-sqlite': ['lib/sqlite-worker.cjs'],
+  // The SQLite KV storage backend runs SQLite I/O and transactions in a private Worker.
+  '@deepseek-ai/dsh-storage-sqlite': ['lib/sqlite-worker.cjs'],
   // The plugin market parses fetched indexes in a private Worker resolved
   // relative to import.meta.url; it is shipped without a public package subpath.
   '@deepseek-ai/dsh-plugin-market': ['lib/worker.cjs'],

@@ -132,13 +132,18 @@ export class SqliteKvUnit implements KvUnit {
     })
   }
 
-  setGlobal(value: unknown): Promise<void> {
+  /**
+   * Upsert the unit's global singleton slot.
+   * @param value - JSON-serializable global payload.
+   * @param serialized - optional pre-serialized JSON string bypassing `JSON.stringify`.
+   */
+  setGlobal(value: unknown, serialized?: string): Promise<void> {
     return this.settle(() => {
       if (this.globalUpsert === undefined) {
         throw new Error(`kv unit '${this.descriptor.name}' declared no global slot`)
       }
       const statement = this.globalUpsert
-      const text = JSON.stringify(value)
+      const text = serialized ?? JSON.stringify(value)
       this.write(() => statement.run(this.descriptor.name, text).changes)
     })
   }

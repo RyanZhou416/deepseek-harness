@@ -9,6 +9,16 @@ import type { KvUnit, KvUnitDescriptor } from '@deepseek-ai/dsh-storage'
 import { runKvBackendContract } from '../../storage/tests/contract.ts'
 import * as StorageSqlite from '../src/index.ts'
 import { Config, SqliteStorageBackend, STORAGE_SQLITE_SCHEMA_VERSION } from '../src/index.ts'
+import { SqliteStorageWorkerClient } from '../src/sqlite-worker-client.ts'
+
+/** Force in-process DatabaseSync open for tests that spy on DatabaseSync.prototype.exec. */
+function forceInlineFallback() {
+  return vi.spyOn(SqliteStorageWorkerClient.prototype, 'open').mockImplementation(() => {
+    const err = new Error('workers unavailable in fault-injection test') as Error & { code: string }
+    err.code = 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM'
+    return Promise.reject(err)
+  })
+}
 
 /** Mirror the loader: resolve schemastery defaults before construction. */
 function backendAt(path: string): SqliteStorageBackend {
@@ -87,8 +97,10 @@ describe('sqlite backend specifics', () => {
 
   it('reports unknown-state when a failed batch cannot roll back', async () => {
     const path = await freshDbPath()
+    const inline = forceInlineFallback()
     const backend = backendAt(path)
     const unit = await backend.kv.open(DESCRIPTOR)
+    inline.mockRestore()
     await unit.putRecord('records', 'a', { n: 1 })
     await unit.putRecord('records', 'b', { n: 2 })
     const db = new DatabaseSync(path)
@@ -118,8 +130,10 @@ describe('sqlite backend specifics', () => {
 
   it('leaves a batch unapplied when BEGIN fails, then retries on the same unit', async () => {
     const path = await freshDbPath()
+    const inline = forceInlineFallback()
     const backend = backendAt(path)
     const unit = await backend.kv.open(DESCRIPTOR)
+    inline.mockRestore()
     await unit.putRecord('records', 'a', { n: 1 })
     // oxlint-disable-next-line typescript/unbound-method -- Delegated through Reflect.apply with the spy's receiver.
     const original = DatabaseSync.prototype.exec
@@ -252,10 +266,12 @@ describe('sqlite backend specifics', () => {
     await first.close()
 
     const observer = new DatabaseSync(path)
+    const inline = forceInlineFallback()
     const backend = backendAt(path)
     try {
       observer.exec("CREATE TRIGGER reject_unit_version BEFORE UPDATE ON units BEGIN SELECT RAISE(ABORT, 'version write failed'); END")
       const unit = await backend.kv.open({ ...DESCRIPTOR, version: 2, compatibleVersions: [1] })
+      inline.mockRestore()
       const sibling = await backend.kv.open(siblingDescriptor)
       // oxlint-disable-next-line typescript/unbound-method -- replay the original method with the intercepted connection as this
       const originalExec = DatabaseSync.prototype.exec

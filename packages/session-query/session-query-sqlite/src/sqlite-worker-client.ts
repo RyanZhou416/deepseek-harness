@@ -153,7 +153,7 @@ export class SqliteSearchWorkerClient {
     if (worker === undefined) return
     try {
       await this.call<void>({ op: 'close' })
-    } catch {
+    } catch (_closeFailed) {
       // Proceed to terminate the worker even if graceful close failed.
     }
     this.worker = undefined
