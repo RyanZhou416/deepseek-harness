@@ -8,6 +8,7 @@ import type {
   FileAttachmentRef,
   ImageAttachmentLimits,
   ImageAttachmentRef,
+  ImageMediaType,
   ImageRequestTarget,
   RequestImageAttachment,
   SaveFileAttachment,
@@ -15,9 +16,11 @@ import type {
   SaveImageAttachment,
   StoredImageAttachment,
 } from '@deepseek-ai/dsh-attachment'
+import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import { dshCachePath, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import type { NormalizationPolicy } from './normalization.ts'
 import { CompressionLimiter, compressionFailure } from './compression-limiter.ts'
+import { ImagePreviewWorkerPool } from './preview-worker-pool.ts'
 import { commitPreparedImageFile, normalizedImagePath, prepareImageFile, readImageFile, validateImageFile } from './store.ts'
 import {
   readFileStreamVerbatim, saveFileStreamVerbatim, saveFileVerbatim, storedFilePath,
@@ -184,6 +187,7 @@ export class LocalAttachmentStore extends AttachmentStore {
   private readonly requestImageResizePolicy: Readonly<RequestImageResizePolicy>
   private readonly cacheRoot: string
   private readonly compression: CompressionLimiter
+  private readonly previewPool: ImagePreviewWorkerPool
   private readonly requestInflight = new Map<string, SharedRequest<RequestImageAttachment>>()
 
   constructor(ctx: Context, config: Config) {
@@ -223,6 +227,8 @@ export class LocalAttachmentStore extends AttachmentStore {
     }
     this.imageCompressionConcurrency = compressionConcurrency
     this.compression = new CompressionLimiter(compressionConcurrency)
+    this.previewPool = new ImagePreviewWorkerPool(join(this.cacheRoot, 'image-previews'))
+    ctx.effect(() => () => this.previewPool.dispose(), 'attachment-local: preview worker pool')
   }
 
   async validateImage(input: SaveImageAttachment): Promise<void> {
@@ -252,6 +258,40 @@ export class LocalAttachmentStore extends AttachmentStore {
 
   override imageHostPath(ref: ImageAttachmentRef): string {
     return normalizedImagePath(this.root, ref)
+  }
+
+  override renderPreview(
+    sourcePath: string,
+    options: { readonly maxWidth: number; readonly version: string },
+    signal?: AbortSignal,
+  ): Promise<{ readonly data: Uint8Array; readonly mediaType: string } | undefined> {
+    return this.previewPool.renderPreview(sourcePath, options, signal)
+  }
+
+  override async readAttachmentBinary(
+    attachmentId: string,
+    mediaType: ImageMediaType,
+    options?: { readonly maxWidth?: number },
+    signal?: AbortSignal,
+  ): Promise<{ readonly data: Uint8Array; readonly mediaType: string } | undefined> {
+    signal?.throwIfAborted()
+    const hostPath = normalizedImagePath(this.root, {
+      attachmentId: AttachmentId(attachmentId),
+      mediaType,
+      bytes: 1,
+      width: 1,
+      height: 1,
+    })
+    if (options?.maxWidth !== undefined && mediaType !== 'image/gif') {
+      const preview = await this.previewPool.renderPreview(hostPath, {
+        maxWidth: options.maxWidth,
+        version: attachmentId,
+        minSourceBytes: 64 * 1024,
+      }, signal)
+      if (preview !== undefined) return preview
+    }
+    const data = await this.previewPool.readFile(hostPath, this.imageLimits.maxImageBytes, signal)
+    return data === undefined ? undefined : { data, mediaType }
   }
 
   override async saveFile(input: SaveFileAttachment): Promise<FileAttachmentRef> {

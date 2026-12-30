@@ -70,6 +70,8 @@ export class HistoricalImageCache {
     const key = attachment.attachmentId
     const cached = entries.get(key)
     if (cached !== undefined) return cached.pending
+    const direct = binding.session.attachmentUrl?.(attachment)
+    if (direct !== undefined) return Promise.resolve(direct)
     const entry: ImageUrlEntry = {
       binding,
       pending: Promise.resolve(''),
@@ -87,7 +89,10 @@ export class HistoricalImageCache {
    */
   peek(sessionId: SessionId, attachment: ImageAttachmentRef): string | undefined {
     const binding = this.sessions.binding(sessionId)
-    return binding === undefined ? undefined : this.entries.get(binding)?.get(attachment.attachmentId)?.current
+    if (binding === undefined) return undefined
+    const cached = this.entries.get(binding)?.get(attachment.attachmentId)?.current
+    if (cached !== undefined) return cached
+    return binding.session.attachmentUrl?.(attachment)
   }
 
   /**
@@ -139,7 +144,7 @@ export class HistoricalImageCache {
       if (typeof URL.createObjectURL !== 'function') {
         url = `data:${stored.attachment.mediaType};base64,${bytesToBase64(stored.data)}`
       } else {
-        url = URL.createObjectURL(new Blob([stored.data.buffer as ArrayBuffer], { type: stored.attachment.mediaType }))
+        url = URL.createObjectURL(new Blob([stored.data as Uint8Array<ArrayBuffer>], { type: stored.attachment.mediaType }))
       }
       this.assertLive(key, entry)
       this.urls.add(url)

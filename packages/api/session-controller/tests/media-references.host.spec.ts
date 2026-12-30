@@ -6,7 +6,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { FsError, type FsTargetKey, type FsVersion } from '@deepseek-ai/dsh-fs'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { LocalFileSystem } from '@deepseek-ai/dsh-fs-local'
-import { SessionMediaReferences } from '../src/media-references.ts'
+import { SessionAttachmentMedia, SessionMediaReferences } from '../src/media-references.ts'
 
 const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4])
 const DEFAULT_LIMIT = 20 * 1024 * 1024
@@ -252,5 +252,94 @@ describe('SessionMediaReferences /api/file', () => {
     const route = await mount()
     await route.dispose()
     expect(route.unregister).toHaveBeenCalledTimes(1)
+  })
+
+  it('preserves preview query params across 302 redirect and serves WebP preview when available', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    let handler: ((request: Request) => Promise<Response>) | undefined
+    ctx.provide('connection', {
+      fetch: {
+        register: (registered: { fetch: (request: Request) => Promise<Response> }) => {
+          handler = registered.fetch
+          return () => {}
+        },
+      },
+    } as never)
+    const previewBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 1, 2, 3, 4])
+    const renderPreview = vi.fn(async () => ({ data: previewBytes, mediaType: 'image/webp' }))
+    ctx.provide('attachments', {
+      imageLimits: { maxImageBytes: DEFAULT_LIMIT },
+      renderPreview,
+    } as never)
+    await ctx.plugin(LocalFileSystem, { cwd: root }).await()
+    await ctx.plugin(SessionMediaReferences).await()
+
+    const filePath = join(root, 'hero.png')
+    await writeFile(filePath, PNG_BYTES)
+    const firstUrl = `http://127.0.0.1/api/file?path=${encodeURIComponent(filePath)}&preview=1&w=1200&load=9`
+    const first = await handler!(new Request(firstUrl))
+    expect(first.status).toBe(302)
+    const location = new URL(first.headers.get('location')!, firstUrl)
+    expect(location.searchParams.get('preview')).toBe('1')
+    expect(location.searchParams.get('w')).toBe('1200')
+    expect(location.searchParams.get('v')).toBeTruthy()
+
+    const second = await handler!(new Request(location.href))
+    expect(second.status).toBe(200)
+    expect(second.headers.get('content-type')).toBe('image/webp')
+    expect(second.headers.get('cache-control')).toBe('private, max-age=31536000, immutable')
+    expect(await responseBytes(second)).toEqual(previewBytes)
+    expect(renderPreview).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('SessionAttachmentMedia /api/attachment', () => {
+  const contexts: Context[] = []
+
+  afterEach(async () => {
+    await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose()))
+  })
+
+  it('serves immutable binary attachments and thumbnails while rejecting invalid ids and MIME types', async () => {
+    const ctx = new Context()
+    contexts.push(ctx)
+    let handler: ((request: Request) => Promise<Response>) | undefined
+    ctx.provide('connection', {
+      fetch: {
+        register: (registered: { fetch: (request: Request) => Promise<Response> }) => {
+          handler = registered.fetch
+          return () => {}
+        },
+      },
+    } as never)
+    const thumbBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 9, 8, 7])
+    const readAttachmentBinary = vi.fn(async (_id: string, mediaType: string, opts?: { maxWidth?: number }) => (
+      opts?.maxWidth !== undefined
+        ? { data: thumbBytes, mediaType: 'image/webp' }
+        : { data: PNG_BYTES, mediaType }
+    ))
+    ctx.provide('attachments', {
+      imageLimits: { maxImageBytes: DEFAULT_LIMIT },
+      readAttachmentBinary,
+    } as never)
+    await ctx.plugin(SessionAttachmentMedia).await()
+
+    const validId = `sha256:${'a'.repeat(64)}`
+    const origRes = await handler!(new Request(`http://127.0.0.1/api/attachment?id=${validId}&type=image%2Fpng`))
+    expect(origRes.status).toBe(200)
+    expect(origRes.headers.get('content-type')).toBe('image/png')
+    expect(origRes.headers.get('cache-control')).toBe('private, max-age=31536000, immutable')
+    expect(origRes.headers.get('x-content-type-options')).toBe('nosniff')
+    expect(await responseBytes(origRes)).toEqual(PNG_BYTES)
+
+    const thumbRes = await handler!(new Request(`http://127.0.0.1/api/attachment?id=${validId}&type=image%2Fpng&w=512`))
+    expect(thumbRes.status).toBe(200)
+    expect(thumbRes.headers.get('content-type')).toBe('image/webp')
+    expect(await responseBytes(thumbRes)).toEqual(thumbBytes)
+    expect(readAttachmentBinary).toHaveBeenLastCalledWith(validId, 'image/png', { maxWidth: 512 }, expect.any(AbortSignal))
+
+    expect((await handler!(new Request('http://127.0.0.1/api/attachment?id=../escape&type=image%2Fpng'))).status).toBe(400)
+    expect((await handler!(new Request(`http://127.0.0.1/api/attachment?id=${validId}&type=text%2Fhtml`))).status).toBe(400)
   })
 })

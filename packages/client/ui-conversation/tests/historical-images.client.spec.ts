@@ -137,6 +137,28 @@ it('retries a transient read failure under the same promise', async () => {
   }
 })
 
+it('returns a direct authenticated HTTP URL synchronously without invoking readAttachment', async () => {
+  const runtime = await SlotTestRuntime.create()
+  const attachment = {
+    attachmentId: brandString<AttachmentId>(`sha256:${'b'.repeat(64)}`),
+    mediaType: 'image/png' as const, bytes: 1024, width: 1200, height: 800,
+  }
+  const directUrl = `http://127.0.0.1:3080/api/attachment?id=${encodeURIComponent(attachment.attachmentId)}&type=image%2Fpng`
+  const readAttachment = vi.fn()
+  const sessionId = await runtime.sessions.add({
+    id: 's-direct',
+    session: { readAttachment, attachmentUrl: () => directUrl },
+  })
+  const reference = runtime.sessions.retain(sessionId)
+  await reference.ready
+  const cache = new HistoricalImageCache(runtime.ctx, runtime.ctx.sessions)
+  expect(cache.peek(sessionId, attachment)).toBe(directUrl)
+  await expect(cache.resolve(sessionId, attachment)).resolves.toBe(directUrl)
+  expect(readAttachment).not.toHaveBeenCalled()
+  reference.release()
+  await runtime.dispose()
+})
+
 it('retries an ATTACHMENT_READ_FAILED reason and rejects a permanent reason once', async () => {
   const created = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:read-failed')
   try {

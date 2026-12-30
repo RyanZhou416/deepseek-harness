@@ -3,6 +3,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { InboxState, InboxTarget } from '@deepseek-ai/dsh-agent/types'
 import { base64ToBytes, randomUUID } from '@deepseek-ai/dsh-util-crypto'
+import { attachmentMediaUrl } from '@deepseek-ai/dsh-util-workspace-path'
 import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import type { MessageId } from '@deepseek-ai/dsh-llm/types'
@@ -400,6 +401,16 @@ export class Session implements SessionFace {
     })
     if (!result.ok) return result
     return { ok: true, value: { attachment: result.value.attachment, data: base64ToBytes(result.value.data) } }
+  }
+
+  /**
+   * Resolve a direct authenticated immutable binary URL for one stored image attachment.
+   * @param attachment - complete image reference from the folded session log.
+   * @returns an authenticated `/api/attachment` URL, or undefined outside browser HTTP/Desktop contexts.
+   */
+  attachmentUrl(attachment: ImageAttachmentRef): string | undefined {
+    if (typeof document === 'undefined') return undefined
+    return attachmentMediaUrl(document.baseURI, attachment.attachmentId, attachment.mediaType)
   }
 
   /** Apply one operation to a still-pending queue occurrence. */

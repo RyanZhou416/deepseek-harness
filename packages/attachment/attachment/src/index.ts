@@ -11,6 +11,7 @@ import type {
   FileAttachmentRef,
   ImageAttachmentLimits,
   ImageAttachmentRef,
+  ImageMediaType,
   ImageRequestTarget,
   PromptContentPart,
   RequestImageAttachment,
@@ -286,6 +287,47 @@ export abstract class AttachmentStore extends Service {
       'The mounted attachment provider cannot derive model-request images.',
       'ATTACHMENT_PROJECTION_UNSUPPORTED',
     ))
+  }
+
+  /**
+   * Render or retrieve a downscaled WebP preview for a host-backed image file,
+   * running decode and encode work off the main thread when supported.
+   * @param sourcePath - absolute host path to the source image.
+   * @param options - target maximum width and file version token for cache invalidation.
+   * @param signal - optional cancellation signal.
+   * @returns encoded preview bytes and media type, or undefined when previews are unsupported or skipped.
+   */
+  renderPreview(
+    sourcePath: string,
+    options: { readonly maxWidth: number; readonly version: string },
+    signal?: AbortSignal,
+  ): Promise<{ readonly data: Uint8Array; readonly mediaType: string } | undefined> {
+    signal?.throwIfAborted()
+    void sourcePath
+    void options
+    return Promise.resolve(undefined)
+  }
+
+  /**
+   * Read a stored image attachment as raw binary (or a downscaled WebP preview)
+   * for authenticated HTTP media routes without base64/JSON encoding.
+   * @param attachmentId - content-addressed attachment id.
+   * @param mediaType - declared image media type.
+   * @param options - optional maximum preview width.
+   * @param signal - optional cancellation signal.
+   * @returns encoded image bytes and response media type, or undefined when unavailable.
+   */
+  readAttachmentBinary(
+    attachmentId: string,
+    mediaType: ImageMediaType,
+    options?: { readonly maxWidth?: number },
+    signal?: AbortSignal,
+  ): Promise<{ readonly data: Uint8Array; readonly mediaType: string } | undefined> {
+    signal?.throwIfAborted()
+    void attachmentId
+    void mediaType
+    void options
+    return Promise.resolve(undefined)
   }
 
 }

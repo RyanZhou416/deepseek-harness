@@ -81,6 +81,7 @@ export function MessageImage({ image, load, variant, labels, fileDrag, getTrigge
   const [loaded, setLoaded] = useState<string | null>(() =>
     attachment === undefined ? null : (load.peek?.(attachment) ?? null))
   const [failure, setFailure] = useState<Error | undefined>(undefined)
+  const [thumbFailed, setThumbFailed] = useState(false)
   const [open, setOpen] = useState(false)
   // Retry re-arms the one load effect below, so every attempt — first load or
   // retry — runs under the same liveness guard and the same reset.
@@ -104,6 +105,7 @@ export function MessageImage({ image, load, variant, labels, fileDrag, getTrigge
     if (attachment === undefined) return
     let live = true
     setFailure(undefined)
+    setThumbFailed(false)
     setLoaded(load.peek?.(attachment) ?? null)
     void load(attachment).then((url) => { if (live) setLoaded(url) }).catch((error: unknown) => {
       if (!live) return
@@ -117,6 +119,28 @@ export function MessageImage({ image, load, variant, labels, fileDrag, getTrigge
   }, [attachment, load, attempt])
 
   const src = preview?.url ?? loaded
+  const inlineSrc = useMemo(() => {
+    if (src === null) return null
+    try {
+      const parsed = new URL(src)
+      if (!parsed.pathname.endsWith('/api/attachment')) return src
+      if (!thumbFailed && !parsed.searchParams.has('w')) {
+        parsed.searchParams.set('w', variant === 'single' ? '512' : '256')
+      }
+      if (attempt > 0) parsed.searchParams.set('retry', String(attempt))
+      return parsed.href
+    } catch {
+      return src
+    }
+  }, [attempt, src, thumbFailed, variant])
+  const handleImageError = useCallback(() => {
+    if (attachment === undefined) return
+    if (!thumbFailed && inlineSrc !== src) {
+      setThumbFailed(true)
+      return
+    }
+    setFailure(new Error('attachment image failed to load'))
+  }, [attachment, inlineSrc, src, thumbFailed])
   const label = ('attachment' in image ? image.label : undefined)
     ?? preview?.name ?? attachment?.name ?? labels.image
   const contextMenuProps = getTriggerProps(src === null ? undefined : { kind: 'image', value: {
@@ -155,7 +179,9 @@ export function MessageImage({ image, load, variant, labels, fileDrag, getTrigge
               {loadingThumbnail ? <IconLoadingOutlineRegular className={css.spinner} /> : labels.loading}
             </span>
           )
-          : <DraggableImage fileDrag={fileDrag} src={src} alt={label} name={preview?.name ?? attachment?.name ?? 'image'}
+          : <DraggableImage fileDrag={fileDrag} src={inlineSrc ?? src} alt={label} name={preview?.name ?? attachment?.name ?? 'image'}
+            decoding="async"
+            onError={handleImageError}
             style={fit === undefined ? undefined : { objectPosition: fit.objectPosition }} />}
       </button>
       {open && src !== null && <ImageLightbox src={src} alt={label} labels={labels.lightbox} onClose={close}

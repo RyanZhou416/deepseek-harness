@@ -42,6 +42,7 @@ export interface MarkdownDelegate {
   readonly fileImages?: {
     fileDrag: FileDragActions
     resolve: (path: string) => string | undefined
+    resolvePreview?: ((path: string) => string | undefined) | undefined
     resourceAddress?: ((path: string) => string) | undefined
     labels: ImageLightboxLabels & { open: string; loading: string; failed: string }
   } | undefined

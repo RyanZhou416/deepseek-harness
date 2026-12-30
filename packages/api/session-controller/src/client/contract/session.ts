@@ -119,6 +119,13 @@ export interface ISession {
     attachment: ImageAttachmentRef,
   ): Promise<RemoteResult<{ attachment: ImageAttachmentRef; data: Uint8Array<ArrayBuffer> }>>
   /**
+   * Build a direct authenticated immutable binary URL for a stored image attachment
+   * when the Session is backed by the Host HTTP `/api/attachment` route.
+   * @param attachment - complete image reference from the folded session log.
+   * @returns an absolute authenticated URL, or undefined when direct HTTP reads are unavailable.
+   */
+  attachmentUrl?(attachment: ImageAttachmentRef): string | undefined
+  /**
    * Apply one edit, remove, or Steer action to a still-pending queue occurrence.
    * @param itemId - agent-owned inbox occurrence identity.
    * @param action - requested queue operation.

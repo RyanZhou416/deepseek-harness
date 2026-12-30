@@ -165,3 +165,44 @@ export function fileMediaUrl(base: string, path: string): string | undefined {
     || /^[/\\]{2}/u.test(path) || /[\u0000-\u001f\u007f]/u.test(path)) return undefined
   return new URL(`api/file?path=${encodeURIComponent(path)}`, base).href
 }
+
+/**
+ * Address a decoded absolute image path through the authenticated file route's
+ * downscaled WebP preview mode for fast inline chat rendering.
+ * @param base - HTTP(S) application base, including its deployment prefix, or `dsh-app://app/`.
+ * @param path - Native file path; URL escapes in authored Markdown must already be decoded.
+ * @param maxWidth - Target maximum pixel width for the inline preview.
+ * @returns Preview file URL, or undefined for unsupported transports and non-absolute paths.
+ */
+export function filePreviewMediaUrl(base: string, path: string, maxWidth = 1200): string | undefined {
+  const full = fileMediaUrl(base, path)
+  if (full === undefined) return undefined
+  const width = Math.max(64, Math.min(2400, Math.round(maxWidth)))
+  return `${full}&preview=1&w=${String(width)}`
+}
+
+const ATTACHMENT_ID_PATTERN = /^sha256:[0-9a-f]{64}$/u
+
+/**
+ * Address a content-addressed image attachment through the authenticated
+ * immutable binary `/api/attachment` route.
+ * @param base - HTTP(S) application base, including its deployment prefix, or `dsh-app://app/`.
+ * @param attachmentId - Content-addressed `sha256:...` attachment identifier.
+ * @param mediaType - Declared image MIME type.
+ * @param maxWidth - Optional target maximum pixel width for thumbnail previews.
+ * @returns Binary attachment URL, or undefined when the transport or id is unsupported.
+ */
+export function attachmentMediaUrl(
+  base: string,
+  attachmentId: string,
+  mediaType: string,
+  maxWidth?: number,
+): string | undefined {
+  if ((!/^https?:/u.test(base) && !base.startsWith('dsh-app://app/'))
+    || !ATTACHMENT_ID_PATTERN.test(attachmentId)) return undefined
+  const params = new URLSearchParams({ id: attachmentId, type: mediaType })
+  if (maxWidth !== undefined && Number.isFinite(maxWidth)) {
+    params.set('w', String(Math.max(64, Math.min(2400, Math.round(maxWidth)))))
+  }
+  return new URL(`api/attachment?${params.toString()}`, base).href
+}

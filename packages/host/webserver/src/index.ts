@@ -336,8 +336,17 @@ function createGzipMiddleware(config: ResolvedConfig): NodeMiddleware {
     threshold: config.compressionThresholdBytes,
     filter(request, response) {
       if (response.getHeader('content-range') !== undefined) return false
+      if (typeof request.url === 'string' && request.url.includes('/session/attachment')) return false
       const contentType = response.getHeader('content-type')
-      if (typeof contentType === 'string' && contentType.toLowerCase().startsWith('text/event-stream')) return false
+      if (typeof contentType === 'string') {
+        const lower = contentType.toLowerCase()
+        if (lower.startsWith('text/event-stream')
+          || lower.startsWith('image/')
+          || lower.startsWith('video/')
+          || lower.startsWith('audio/')) {
+          return false
+        }
+      }
       if (typeof contentType === 'string' && /^multipart\/form-data(?:;|$)/i.test(contentType)) return true
       return compressionMiddleware.filter(request, response)
     },

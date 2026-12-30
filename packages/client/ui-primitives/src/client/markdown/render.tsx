@@ -663,7 +663,7 @@ function MarkdownFileLink({ file, glyph, children }: {
   if (openFile === undefined) return <>{children}</>
   // Pure-image anchors already contain their preview and keep one navigation target.
   const preview = glyph && classifyLinkPath(file.path) === 'image' ? fileImages : undefined
-  const resolved = preview?.resolve(file.path)
+  const resolved = preview?.resolvePreview?.(file.path) ?? preview?.resolve(file.path)
   const src = resolved === undefined ? undefined : freshImageUrl(resolved, load)
   const anchor = (
     <button
@@ -716,25 +716,39 @@ function MarkdownImage({ destination, alt, pathImages, streaming, inLink }: {
   const [load] = useState(nextImageLoad)
   const file = streaming ? undefined : parseFileLink(destination)
   const resolved = file === undefined ? undefined : fileImages?.resolve(file.path)
+  const resolvedPreview = file === undefined ? undefined : fileImages?.resolvePreview?.(file.path)
   const src = resolved === undefined ? imageSource(destination, pathImages, load) : freshImageUrl(resolved, load)
+  const previewSrc = resolvedPreview === undefined ? undefined : freshImageUrl(resolvedPreview, load)
   if (src === undefined) return <span className={css.imageAlt}>{alt}</span>
-  return <LoadedMarkdownImage key={src} src={src} alt={alt} destination={destination} preview={inLink ? undefined : fileImages} />
+  return <LoadedMarkdownImage
+    key={src} src={src} previewSrc={previewSrc} alt={alt}
+    destination={destination} preview={inLink ? undefined : fileImages} />
 }
 
-function LoadedMarkdownImage({ src, alt, destination, preview }: {
+function LoadedMarkdownImage({ src, previewSrc, alt, destination, preview }: {
   src: string
+  previewSrc?: string | undefined
   alt: string
   destination: string
   preview: ReturnType<typeof useMarkdownDelegate>['fileImages']
 }): ReactNode {
   const { getTriggerProps } = useMarkdownDelegate()
   const [failed, setFailed] = useState(false)
+  const [previewFailed, setPreviewFailed] = useState(false)
   const [open, setOpen] = useState(false)
   const close = useCallback(() => { setOpen(false) }, [])
   if (failed) return <span className={css.imageAlt}>{preview === undefined ? '' : `${preview.labels.failed} · `}{alt || destination}</span>
   const file = parseFileLink(destination)
+  const displaySrc = !previewFailed && previewSrc !== undefined ? previewSrc : src
+  const handleError = (): void => {
+    if (!previewFailed && previewSrc !== undefined && previewSrc !== src) {
+      setPreviewFailed(true)
+    } else {
+      setFailed(true)
+    }
+  }
   const contextMenuProps = getTriggerProps?.({ kind: 'image', url: src, ...(file === undefined ? {} : { path: file.path }) })
-  const imageProps = { className: css.image, src, alt, onError: () => { setFailed(true) },
+  const imageProps = { className: css.image, src: displaySrc, alt, onError: handleError,
     loading: 'lazy' as const, decoding: 'async' as const, referrerPolicy: 'no-referrer' as const }
   if (preview === undefined) return <img {...imageProps} {...contextMenuProps} />
   const localFileName = file?.path.split(/[\\/]/u).at(-1)
