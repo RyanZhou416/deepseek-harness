@@ -517,3 +517,190 @@ test('snapshotFor: a missing login does not consume the next forced badge refres
   await badge()
   assert.equal(calls, 3)
 })
+
+test('passive Claude mode: inference response headers update quota without polling /api/oauth/usage', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 })
+  let calls = 0
+  const tracker = new PoolUsageTracker(
+    (provider, account) => provider === 'claude' && account === 'a1'
+      ? async () => {
+        calls += 1
+        return {
+          supported: true,
+          plan: 'max',
+          windows: [
+            { kind: 'weekly', usedPercent: 17, resetsAt: 1_800_500_000_000 },
+            { kind: 'weekly', scope: 'Fable', usedPercent: 4, resetsAt: 1_800_500_000_000 },
+          ],
+        }
+      }
+      : undefined,
+    5 * 60_000,
+    { passiveProviders: new Set<ProviderId>(['claude']) },
+  )
+
+  // Cold quotaFor never hits /api/oauth/usage.
+  const coldQuota = await tracker.quotaFor(MEMBER)
+  assert.equal(coldQuota.available, true)
+  assert.equal(calls, 0, 'passive quotaFor must not call /api/oauth/usage on cold cache')
+
+  // Passive headers populate 5h and 7d directly and ignore 7d_oi/overage.
+  const passive1 = tracker.observeClaudeRateLimit('a1', {
+    status: 'allowed',
+    observedAt: Date.now(),
+    windows: [
+      { window: '5h', utilization: 0.32, resetsAt: 1_800_018_000_000 },
+      { window: '7d', utilization: 0.21, resetsAt: 1_800_500_000_000 },
+      { window: '7d_oi', utilization: 0.5 },
+      { window: 'overage', utilization: 0.9 },
+    ],
+  })
+  assert.ok(passive1 !== undefined)
+  assert.deepEqual(
+    passive1.windows?.map(w => ({ kind: w.kind, usedPercent: w.usedPercent, scope: w.scope })),
+    [
+      { kind: 'session', usedPercent: 32, scope: undefined },
+      { kind: 'weekly', usedPercent: 21, scope: undefined },
+    ],
+  )
+  assert.equal(calls, 0)
+
+  // Older observation is ignored.
+  assert.equal(tracker.observeClaudeRateLimit('a1', {
+    status: 'allowed',
+    observedAt: Date.now() - 10_000,
+    windows: [{ window: '5h', utilization: 0.99 }],
+  }), undefined)
+
+  // Stale plain reads (past 5 min TTL) and quotaFor STILL make zero /api/oauth/usage calls.
+  t.mock.timers.tick(20 * 60_000)
+  const staleDisplay = await tracker.displaySnapshotFor('claude', 'a1', false)
+  assert.equal(staleDisplay.windows?.[0]?.usedPercent, 32)
+  assert.equal(staleDisplay.stale, true)
+  assert.equal(staleDisplay.refreshFailed, false)
+  await tracker.quotaFor(MEMBER, false, { fresh: true })
+  assert.equal(calls, 0, 'expired passive cache never triggers automatic /api/oauth/usage polling')
+
+  // Manual click (force=true) DOES hit /api/oauth/usage and brings back plan + Fable scope.
+  const manual = await tracker.displaySnapshotFor('claude', 'a1', true)
+  assert.equal(calls, 1)
+  assert.equal(manual.plan, 'max')
+  assert.equal(manual.windows?.some(w => w.scope === 'Fable'), true)
+
+  // Subsequent passive inference headers update 5h/7d while preserving plan and Fable scope.
+  t.mock.timers.tick(10_000)
+  const passive2 = tracker.observeClaudeRateLimit('a1', {
+    status: 'allowed',
+    observedAt: Date.now(),
+    windows: [
+      { window: '5h', utilization: 1, resetsAt: 1_800_020_000_000 },
+      { window: '7d', utilization: 0.23, resetsAt: 1_800_500_000_000 },
+    ],
+  })
+  assert.equal(passive2?.plan, 'max')
+  assert.equal(passive2?.windows?.find(w => w.scope === 'Fable')?.usedPercent, 4)
+  assert.equal(passive2?.windows?.find(w => w.kind === 'session' && w.scope === undefined)?.usedPercent, 100)
+  assert.equal(passive2?.windows?.find(w => w.kind === 'weekly' && w.scope === undefined)?.usedPercent, 23)
+  assert.equal((await tracker.quotaFor(MEMBER)).exhausted, true, 'passive 100% header immediately marks account exhausted')
+  assert.equal(calls, 1)
+})
+
+test('passive Claude mode: live /api/oauth/usage 429 cooldown survives passive header refresh and blocks manual clicks', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 })
+  let calls = 0
+  let fail = false
+  const tracker = new PoolUsageTracker(
+    (provider, account) => provider === 'claude' && account === 'a1'
+      ? async () => {
+        calls += 1
+        if (fail) throw new OAuthEndpointError('claude usage token endpoint error (HTTP 429)', 429, undefined, 120_000)
+        return { supported: true, windows: [{ kind: 'weekly', usedPercent: 10 }] }
+      }
+      : undefined,
+    5 * 60_000,
+    { passiveProviders: new Set<ProviderId>(['claude']) },
+  )
+
+  await tracker.snapshotFor('claude', 'a1', true)
+  assert.equal(calls, 1)
+
+  fail = true
+  const after429 = await tracker.displaySnapshotFor('claude', 'a1', true)
+  assert.equal(calls, 2)
+  assert.equal(after429.refreshFailed, true)
+  assert.ok(after429.retryAt !== undefined && after429.retryAt > Date.now())
+
+  // Inference response headers arrive during the 429 cooldown: UI recovers to fresh passive data.
+  t.mock.timers.tick(10_000)
+  tracker.observeClaudeRateLimit('a1', {
+    status: 'allowed',
+    observedAt: Date.now(),
+    windows: [{ window: '7d', utilization: 0.14 }],
+  })
+  const live = await tracker.displaySnapshotFor('claude', 'a1', false)
+  assert.equal(live.refreshFailed, false)
+  assert.equal(live.windows?.[0]?.usedPercent, 14)
+
+  // Manual click during the remaining 429 cooldown still does NOT hammer /api/oauth/usage.
+  const blockedClick = await tracker.displaySnapshotFor('claude', 'a1', true)
+  assert.equal(blockedClick.windows?.[0]?.usedPercent, 14)
+  assert.equal(calls, 2, 'manual click during active /api/oauth/usage 429 cooldown must not re-hit endpoint')
+
+  // Once the 429 cooldown expires, manual click succeeds again.
+  t.mock.timers.tick(120_000)
+  fail = false
+  const recovered = await tracker.displaySnapshotFor('claude', 'a1', true)
+  assert.equal(recovered.windows?.[0]?.usedPercent, 10)
+  assert.equal(calls, 3)
+})
+
+test('durable UsageStore hydrates startup cache for passive Claude and persists passive updates', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 })
+  const saved = new Map<string, import('../src/providers/usage-store.js').PersistedUsageAccount>()
+  saved.set('claude/a1', {
+    provider: 'claude',
+    account: 'a1',
+    observedAt: 1_799_999_000_000,
+    checkedAt: 1_799_999_000_000,
+    plan: 'max',
+    windows: [
+      { kind: 'weekly', usedPercent: 19, resetsAt: 1_800_500_000_000, observedAt: 1_799_999_000_000 },
+      { kind: 'weekly', scope: 'Fable', usedPercent: 2, resetsAt: 1_800_500_000_000, observedAt: 1_799_999_000_000 },
+    ],
+  })
+  const store: import('../src/providers/usage-store.js').UsageStore = {
+    records: () => [...saved.values()],
+    save: record => { saved.set(`${record.provider}/${record.account}`, record) },
+    remove: (provider, account) => { saved.delete(`${provider}/${account}`) },
+    flush: async () => {},
+    dispose: async () => {},
+  }
+  let calls = 0
+  const tracker = new PoolUsageTracker(
+    (provider, account) => provider === 'claude' && account === 'a1'
+      ? async () => { calls += 1; return OK_USAGE }
+      : undefined,
+    5 * 60_000,
+    { passiveProviders: new Set<ProviderId>(['claude']), store },
+  )
+
+  // Startup read serves persisted Claude windows with zero network calls.
+  const startup = await tracker.displaySnapshotFor('claude', 'a1', false)
+  assert.equal(calls, 0, 'hydrated passive Claude must not call /api/oauth/usage on startup')
+  assert.equal(startup.plan, 'max')
+  assert.equal(startup.windows?.find(w => w.kind === 'weekly' && w.scope === undefined)?.usedPercent, 19)
+  assert.equal(startup.windows?.find(w => w.scope === 'Fable')?.usedPercent, 2)
+
+  // Passive header update persists to store while keeping Fable scope.
+  tracker.observeClaudeRateLimit('a1', {
+    status: 'allowed',
+    observedAt: Date.now(),
+    windows: [{ window: '7d', utilization: 0.25, resetsAt: 1_800_500_000_000 }],
+  })
+  assert.equal(saved.get('claude/a1')?.windows.find(w => w.kind === 'weekly' && w.scope === undefined)?.usedPercent, 25)
+  assert.equal(saved.get('claude/a1')?.windows.find(w => w.scope === 'Fable')?.usedPercent, 2)
+
+  // Invalidate removes from store.
+  tracker.invalidate('claude', 'a1')
+  assert.equal(saved.has('claude/a1'), false)
+})

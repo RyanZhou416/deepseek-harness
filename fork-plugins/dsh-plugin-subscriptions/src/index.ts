@@ -206,6 +206,7 @@ import { buildAccountPools, poolKey } from './providers/pool-family.js'
 import type { PoolDefinition, PoolMemberRef } from './providers/pool-family.js'
 import { PoolHealthRegistry } from './providers/pool-health.js'
 import { PoolUsageTracker } from './providers/pool-usage.js'
+import { createFileUsageStore } from './providers/usage-store.js'
 import { BADGE_FORCE_MIN_INTERVAL_MS } from './usage/refresh-policy.js'
 import { observeUsageFetchers, type SnapshotObserver, type UsageFetchers } from './usage/snapshot-hook.js'
 import { WindowStore } from './usage/window-store.js'
@@ -1683,6 +1684,15 @@ export function apply(ctx: Context, config: Config): void {
   // is pending.
   const usageStore = new WindowStore({ onWarn })
   ctx.effect(() => () => usageStore.dispose(), 'dsh-plugin-subscriptions: usage window store')
+  const fileUsageStore = createFileUsageStore({
+    file: dshHomePath('plugins', 'subscriptions', 'usage-cache.json'),
+    onWarn,
+  })
+  ctx.effect(() => () => fileUsageStore.dispose(), 'dsh-plugin-subscriptions: usage cache store')
+  const trackUsage: SnapshotObserver = (provider, account, snapshot, at) => {
+    try { usageStore.observe(provider, account, snapshot, at) }
+    catch { onWarn(`Could not track the ${provider} quota window`) }
+  }
   // The provider total from before tracking: folded once from DSH's
   // session history, which only `sessionQuery` reads. The service is
   // optional (headless profiles have none), so the scan waits for it.
@@ -1968,6 +1978,10 @@ export function apply(ctx: Context, config: Config): void {
           speedFor: (model: string): boolean => modelSpeeds.get(model) === 'fast',
           protocolBlocks: claudeProtocolBlocks,
           requestPolicy: ({ account }) => claudeRequestPolicyFor(claudePolicyLimits?.status(account)),
+          usageObserverFor: (account) => (state) => {
+            const merged = poolUsage?.observeClaudeRateLimit(account, state)
+            if (merged !== undefined) trackUsage('claude', account, merged, state.observedAt)
+          },
           recovery: claudeRecovery,
           maintenance: {
             beforeAccountRequest: async (attempt) => {
@@ -2399,10 +2413,6 @@ export function apply(ctx: Context, config: Config): void {
     }
   }
 
-  const trackUsage: SnapshotObserver = (provider, account, snapshot, at) => {
-    try { usageStore.observe(provider, account, snapshot, at) }
-    catch { onWarn(`Could not track the ${provider} quota window`) }
-  }
   observeUsageFetchers(usageFetchers, trackUsage)
 
   // Every usage poll gets a hard timeout: a cold usage cache AWAITS the first
@@ -2416,7 +2426,10 @@ export function apply(ctx: Context, config: Config): void {
     return fetcher === undefined ? undefined : () =>
       fetcher(account, AbortSignal.timeout(POOL_USAGE_TIMEOUT_MS))
   }
-  poolUsage = new PoolUsageTracker(usageFetcherFor)
+  poolUsage = new PoolUsageTracker(usageFetcherFor, undefined, {
+    passiveProviders: new Set<ProviderId>(['claude']),
+    store: fileUsageStore,
+  })
 
   // Each catalog model keeps its picker identity. A single eligible account
   // still uses the pool for quota checks and cooldowns. Tiers add extra rows.

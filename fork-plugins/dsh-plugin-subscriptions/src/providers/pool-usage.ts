@@ -12,9 +12,11 @@
  */
 
 import { isMissingOrInvalidCredential, OAuthEndpointError } from './common.js'
-import type { ProviderUsage, UsageWindow } from './common.js'
+import type { ProviderUsage, UsageFailureReason, UsageWindow } from './common.js'
 import type { ProviderId } from '../auth/store.js'
 import type { ConcretePoolMember } from './pool-family.js'
+import type { UnifiedRateLimitState } from './unified-rate-limit.js'
+import type { PersistedUsageAccount, PersistedUsageWindow, UsageStore } from './usage-store.js'
 
 /** Near-full members are tried only after members below this fill level. */
 export const QUOTA_FULL_PERCENT = 95
@@ -115,6 +117,26 @@ interface FailureEntry {
 
 type CacheEntry = SnapshotEntry | FailureEntry
 
+/** Options for constructing a {@link PoolUsageTracker}. */
+export interface PoolUsageTrackerOptions {
+  /**
+   * Providers whose quota is updated passively from inference response headers
+   * and only re-queried against the usage endpoint on an explicit manual
+   * refresh (`force: true`). Prevents background polling from tripping strict
+   * usage-endpoint rate limits (such as Anthropic's `/api/oauth/usage`).
+   */
+  readonly passiveProviders?: ReadonlySet<ProviderId>
+  /** Optional durable cache store for seeding last-known readings and cooldowns across restarts. */
+  readonly store?: UsageStore
+}
+
+/** Active cooldown on the upstream usage endpoint itself, kept separate from passive snapshots. */
+interface EndpointCooldown {
+  at: number
+  cooldownMs: number
+  error: unknown
+}
+
 /**
  * Per-ACCOUNT usage snapshots with in-flight dedupe and
  * stale-while-revalidate refresh. Providers without a usage endpoint
@@ -129,11 +151,55 @@ export class PoolUsageTracker {
   private readonly expiredFetches = new WeakSet<Promise<ProviderUsage>>()
   /** Start timestamp of the last rate-limited forced refresh per `provider/account`. */
   private readonly lastLimitedForceAt = new Map<string, number>()
+  /** Live usage-endpoint failure cooldowns per `provider/account`, preserved across passive header updates. */
+  private readonly fetchCooldowns = new Map<string, EndpointCooldown>()
+  private readonly passiveProviders: ReadonlySet<ProviderId>
+  private readonly store: UsageStore | undefined
 
   constructor(
     private readonly fetcherFor: (provider: ProviderId, account: string) => (() => Promise<ProviderUsage>) | undefined,
     private readonly ttlMs = USAGE_TTL_MS,
-  ) {}
+    options?: PoolUsageTrackerOptions,
+  ) {
+    this.passiveProviders = options?.passiveProviders ?? new Set<ProviderId>()
+    this.store = options?.store
+    if (this.store !== undefined) this.hydrateFromStore(this.store)
+  }
+
+  /**
+   * Merge passive Claude `anthropic-ratelimit-unified-*` inference response
+   * headers into the account's cached usage snapshot without hitting
+   * `/api/oauth/usage`. Preserves model-scoped windows (e.g. `Fable`,
+   * `Sonnet`), `plan`, and `credits` from any prior snapshot while refreshing
+   * account-wide `5h`/`7d` windows. Any live `/api/oauth/usage` 429 cooldown
+   * stays tracked in `fetchCooldowns` so a subsequent manual click still
+   * respects it.
+   * @param account - canonical Claude account key.
+   * @param state - parsed `anthropic-ratelimit-unified-*` response headers.
+   * @returns the merged snapshot when at least one `5h`/`7d` utilization was observed, else `undefined`.
+   */
+  observeClaudeRateLimit(account: string, state: UnifiedRateLimitState): ProviderUsage | undefined {
+    const incoming = claudePassiveWindows(state)
+    if (incoming.length === 0) return undefined
+    const observedAt = Number.isFinite(state.observedAt) ? state.observedAt : Date.now()
+    const key = `claude/${account}`
+    const prior = this.entries.get(key)
+    const priorObservedAt = prior?.snapshot !== undefined
+      ? (prior.fetchedAt ?? prior.at)
+      : prior?.lastSnapshotAt
+    if (prior?.snapshot !== undefined && priorObservedAt !== undefined && Number.isFinite(priorObservedAt) && priorObservedAt > observedAt) {
+      return undefined
+    }
+    const base = prior?.snapshot ?? prior?.lastSnapshot
+    const merged: ProviderUsage = {
+      ...(base ?? { supported: true }),
+      supported: true,
+      windows: mergePassiveClaudeWindows(base?.windows ?? [], incoming),
+    }
+    this.entries.set(key, { snapshot: merged, at: observedAt, fetchedAt: observedAt })
+    this.persistSnapshot('claude', account, merged, observedAt)
+    return merged
+  }
 
   /**
    * The quota view of one member. A cold cache awaits the first fetch; a
@@ -157,6 +223,14 @@ export class PoolUsageTracker {
     if (fetcher === undefined) return { available: true, urgency: 0, fetchedAt: 0 }
     const entry = this.entries.get(key)
     const minFetchedAt = options?.minFetchedAt ?? Number.NEGATIVE_INFINITY
+    if (this.passiveProviders.has(member.provider)) {
+      if (entry === undefined) return { available: true, urgency: 0, fetchedAt: 0 }
+      if (entry.snapshot !== undefined) {
+        const fresh = Date.now() - entry.at < this.ttlMs && entry.at >= minFetchedAt
+        return this.score(member, entry, normalized, fresh)
+      }
+      return this.failedQuota(member, entry.error, entry.lastSnapshot)
+    }
     if (entry !== undefined) {
       const withinWindow = Date.now() - entry.at < (entry.cooldownMs ?? this.ttlMs)
       if (entry.snapshot !== undefined) {
@@ -217,9 +291,21 @@ export class PoolUsageTracker {
     const key = `${provider}/${account}`
     const now = Date.now()
     const entry = this.entries.get(key)
+    const passive = this.passiveProviders.has(provider)
     const interval = force ? options?.minForceIntervalMs : undefined
     const last = this.lastLimitedForceAt.get(key)
     const limited = interval !== undefined && last !== undefined && now - last < interval
+    if (passive && !force && entry !== undefined) {
+      if (entry.snapshot !== undefined) return entry.snapshot
+      if (entry.lastSnapshot !== undefined) return entry.lastSnapshot
+      throw entry.error
+    }
+    const activeCooldown = this.fetchCooldowns.get(key)
+    if (activeCooldown !== undefined && now - activeCooldown.at < activeCooldown.cooldownMs) {
+      if (entry?.snapshot !== undefined) return entry.snapshot
+      if (entry?.lastSnapshot !== undefined) return entry.lastSnapshot
+      throw activeCooldown.error
+    }
     if (entry !== undefined && now - entry.at < (entry.cooldownMs ?? this.ttlMs)) {
       if (entry.snapshot !== undefined) {
         // A second tab joins the first tab's pending refresh, even when it
@@ -235,9 +321,12 @@ export class PoolUsageTracker {
         throw entry.error
       }
     }
+    if (passive && force && limited && !this.inflight.has(key) && entry?.snapshot !== undefined) {
+      return entry.snapshot
+    }
     if (interval !== undefined && !limited) this.lastLimitedForceAt.set(key, now)
     try {
-      return await this.refresh(key, fetcher)
+      return await this.refresh(key, fetcher, provider, account)
     } catch (error: unknown) {
       // Same fallback as the already-cooling-down branch above, for the
       // fetch that just failed on THIS call: `refresh` recorded whatever
@@ -286,14 +375,28 @@ export class PoolUsageTracker {
       const key = `${provider}/${account}`
       this.entries.delete(key)
       this.lastLimitedForceAt.delete(key)
+      this.fetchCooldowns.delete(key)
+      this.store?.remove(provider, account)
       return
     }
+    const prefix = `${provider}/`
+    const removedAccounts = new Set<string>()
     for (const key of [...this.entries.keys()]) {
-      if (key.startsWith(`${provider}/`)) this.entries.delete(key)
+      if (key.startsWith(prefix)) {
+        this.entries.delete(key)
+        removedAccounts.add(key.slice(prefix.length))
+      }
     }
     for (const key of [...this.lastLimitedForceAt.keys()]) {
-      if (key.startsWith(`${provider}/`)) this.lastLimitedForceAt.delete(key)
+      if (key.startsWith(prefix)) this.lastLimitedForceAt.delete(key)
     }
+    for (const key of [...this.fetchCooldowns.keys()]) {
+      if (key.startsWith(prefix)) {
+        this.fetchCooldowns.delete(key)
+        removedAccounts.add(key.slice(prefix.length))
+      }
+    }
+    for (const removed of removedAccounts) this.store?.remove(provider, removed)
   }
 
   /**
@@ -304,9 +407,17 @@ export class PoolUsageTracker {
    * member rejoins routing the instant its login is fixed, rather than
    * waiting out a stale cooldown.
    */
-  private refresh(key: string, fetcher: () => Promise<ProviderUsage>): Promise<ProviderUsage> {
+  private refresh(
+    key: string,
+    fetcher: () => Promise<ProviderUsage>,
+    provider?: ProviderId,
+    account?: string,
+  ): Promise<ProviderUsage> {
     let pending = this.inflight.get(key)
     if (pending === undefined) {
+      const resolved = provider !== undefined && account !== undefined
+        ? { provider, account }
+        : splitEntryKey(key)
       // Captured before the fetch starts: whichever real snapshot is on
       // record right now is what a failure below should fall back to. A
       // failure entry's own `lastSnapshot` counts too — otherwise the stale
@@ -320,6 +431,8 @@ export class PoolUsageTracker {
           const fetchedAt = Date.now()
           const at = pending && this.expiredFetches.has(pending) ? Number.NEGATIVE_INFINITY : fetchedAt
           this.entries.set(key, { snapshot, at, fetchedAt })
+          this.fetchCooldowns.delete(key)
+          if (resolved !== undefined) this.persistSnapshot(resolved.provider, resolved.account, snapshot, fetchedAt)
           return snapshot
         },
         (error: unknown) => {
@@ -327,14 +440,21 @@ export class PoolUsageTracker {
             // A missing login never reaches the provider and must not consume
             // the next badge refresh after the credentials become available.
             this.lastLimitedForceAt.delete(key)
+            this.fetchCooldowns.delete(key)
           } else {
+            const at = Date.now()
+            const cooldownMs = cooldownFor(error, this.ttlMs)
+            this.fetchCooldowns.set(key, { at, cooldownMs, error })
             this.entries.set(key, {
               error,
-              at: Date.now(),
-              cooldownMs: cooldownFor(error, this.ttlMs),
+              at,
+              cooldownMs,
               ...lastSnapshot === undefined ? {} : { lastSnapshot },
               ...lastSnapshotAt === undefined ? {} : { lastSnapshotAt },
             })
+            if (resolved !== undefined) {
+              this.persistFailure(resolved.provider, resolved.account, error, at, cooldownMs, lastSnapshot, lastSnapshotAt)
+            }
           }
           throw error
         },
@@ -344,6 +464,98 @@ export class PoolUsageTracker {
       this.inflight.set(key, pending)
     }
     return pending
+  }
+
+  /** Seed cached snapshots and still-live failure cooldowns from disk at startup. */
+  private hydrateFromStore(store: UsageStore): void {
+    const now = Date.now()
+    for (const record of store.records()) {
+      const key = `${record.provider}/${record.account}`
+      const windows: UsageWindow[] = record.windows.map(window => ({
+        kind: window.kind,
+        ...window.scope === undefined ? {} : { scope: window.scope },
+        usedPercent: window.usedPercent,
+        ...window.resetsAt === undefined ? {} : { resetsAt: window.resetsAt },
+        ...defaultWindowDurationMs(record.provider, window.kind),
+      }))
+      const snapshot: ProviderUsage | undefined = windows.length > 0 || record.checkedAt !== undefined
+        ? {
+          supported: true,
+          windows,
+          ...record.plan === undefined ? {} : { plan: record.plan },
+        }
+        : undefined
+      const fetchedAt = record.observedAt ?? record.checkedAt
+      if (record.failure !== undefined && record.failure.retryAt > now) {
+        const cooldownMs = Math.max(0, record.failure.retryAt - record.failure.at)
+        const error = new OAuthEndpointError(
+          `${record.provider} usage endpoint cooling down`,
+          record.failure.status ?? 429,
+          record.failure.code,
+          cooldownMs,
+        )
+        this.fetchCooldowns.set(key, { at: record.failure.at, cooldownMs, error })
+        this.entries.set(key, {
+          error,
+          at: record.failure.at,
+          cooldownMs,
+          ...snapshot === undefined ? {} : { lastSnapshot: snapshot },
+          ...fetchedAt === undefined ? {} : { lastSnapshotAt: fetchedAt },
+        })
+      } else if (snapshot !== undefined) {
+        this.entries.set(key, {
+          snapshot,
+          at: fetchedAt ?? 0,
+          ...fetchedAt === undefined ? {} : { fetchedAt },
+        })
+      }
+    }
+  }
+
+  /** Persist a successful or passively-observed snapshot to the durable cache store. */
+  private persistSnapshot(provider: ProviderId, account: string, snapshot: ProviderUsage, observedAt: number): void {
+    if (this.store === undefined || !snapshot.supported) return
+    const windows = toPersistedWindows(snapshot.windows ?? [], observedAt)
+    const cooldown = this.fetchCooldowns.get(`${provider}/${account}`)
+    const now = Date.now()
+    const failure = cooldown !== undefined && cooldown.at + cooldown.cooldownMs > now
+      ? toPersistedFailure(cooldown.error, cooldown.at, cooldown.cooldownMs)
+      : undefined
+    const record: PersistedUsageAccount = {
+      provider,
+      account,
+      ...windows.length > 0 ? { observedAt } : {},
+      checkedAt: observedAt,
+      ...snapshot.plan === undefined ? {} : { plan: snapshot.plan },
+      windows,
+      ...failure === undefined ? {} : { failure },
+    }
+    this.store.save(record)
+  }
+
+  /** Persist a failed usage read and its cooldown alongside the last known windows. */
+  private persistFailure(
+    provider: ProviderId,
+    account: string,
+    error: unknown,
+    at: number,
+    cooldownMs: number,
+    lastSnapshot?: ProviderUsage,
+    lastSnapshotAt?: number,
+  ): void {
+    if (this.store === undefined) return
+    const windowTime = lastSnapshotAt ?? at
+    const windows = lastSnapshot?.supported ? toPersistedWindows(lastSnapshot.windows ?? [], windowTime) : []
+    const record: PersistedUsageAccount = {
+      provider,
+      account,
+      ...lastSnapshotAt !== undefined && windows.length > 0 ? { observedAt: lastSnapshotAt } : {},
+      ...lastSnapshotAt !== undefined ? { checkedAt: lastSnapshotAt } : {},
+      ...lastSnapshot?.plan === undefined ? {} : { plan: lastSnapshot.plan },
+      windows,
+      failure: toPersistedFailure(error, at, cooldownMs),
+    }
+    this.store.save(record)
   }
 
   /** Score one member against a snapshot's windows. */
@@ -434,4 +646,99 @@ function windowUrgency(window: UsageWindow, now = Date.now()): number {
     ? Math.max(window.resetsAt - now, 1)
     : FALLBACK_HORIZON_MS[window.kind]
   return remaining / horizon
+}
+
+/** Extract account-wide `5h`/`7d` windows from Claude's `anthropic-ratelimit-unified-*` headers. */
+function claudePassiveWindows(state: UnifiedRateLimitState): UsageWindow[] {
+  const windows: UsageWindow[] = []
+  for (const reading of state.windows) {
+    if (reading.window !== '5h' && reading.window !== '7d') continue
+    if (reading.utilization === undefined || !Number.isFinite(reading.utilization)) continue
+    const usedPercent = Math.max(0, Math.min(100, Math.round(reading.utilization * 100)))
+    const kind = reading.window === '5h' ? 'session' : 'weekly'
+    const durationMs = reading.window === '5h' ? 5 * 60 * 60_000 : 7 * 24 * 60 * 60_000
+    windows.push({
+      kind,
+      usedPercent,
+      durationMs,
+      ...reading.resetsAt === undefined ? {} : { resetsAt: reading.resetsAt },
+    })
+  }
+  return windows
+}
+
+/** Merge incoming account-wide Claude windows with existing windows, preserving model-scoped buckets. */
+function mergePassiveClaudeWindows(
+  existing: readonly UsageWindow[],
+  incoming: readonly UsageWindow[],
+): UsageWindow[] {
+  const incomingByKind = new Map<UsageWindow['kind'], UsageWindow>()
+  for (const window of incoming) incomingByKind.set(window.kind, window)
+  const result: UsageWindow[] = []
+  const placed = new Set<UsageWindow['kind']>()
+  for (const window of existing) {
+    if (window.scope === undefined && incomingByKind.has(window.kind)) {
+      if (!placed.has(window.kind)) {
+        result.push(incomingByKind.get(window.kind)!)
+        placed.add(window.kind)
+      }
+      continue
+    }
+    result.push(window)
+  }
+  const missing: UsageWindow[] = []
+  for (const kind of ['session', 'weekly'] as const) {
+    const window = incomingByKind.get(kind)
+    if (window !== undefined && !placed.has(kind)) missing.push(window)
+  }
+  return missing.length > 0 ? [...missing, ...result] : result
+}
+
+function splitEntryKey(key: string): { provider: ProviderId; account: string } | undefined {
+  const slash = key.indexOf('/')
+  if (slash <= 0 || slash >= key.length - 1) return undefined
+  return { provider: key.slice(0, slash) as ProviderId, account: key.slice(slash + 1) }
+}
+
+function defaultWindowDurationMs(provider: ProviderId, kind: PersistedUsageWindow['kind']): { durationMs?: number } {
+  if (provider !== 'claude') return {}
+  if (kind === 'session') return { durationMs: 5 * 60 * 60_000 }
+  if (kind === 'weekly') return { durationMs: 7 * 24 * 60 * 60_000 }
+  return {}
+}
+
+function toPersistedWindows(windows: readonly UsageWindow[], observedAt: number): PersistedUsageWindow[] {
+  const out: PersistedUsageWindow[] = []
+  for (const window of windows) {
+    if (!Number.isFinite(window.usedPercent)) continue
+    const kind: PersistedUsageWindow['kind'] = window.kind === 'session' || window.kind === 'weekly' ? window.kind : 'other'
+    out.push({
+      kind,
+      ...window.scope === undefined ? {} : { scope: window.scope },
+      usedPercent: window.usedPercent,
+      ...window.resetsAt === undefined || !Number.isFinite(window.resetsAt) ? {} : { resetsAt: window.resetsAt },
+      observedAt,
+    })
+  }
+  return out
+}
+
+function toPersistedFailure(error: unknown, at: number, cooldownMs: number): NonNullable<PersistedUsageAccount['failure']> {
+  let reason: UsageFailureReason = 'unknown'
+  let status: number | undefined
+  let code: string | undefined
+  if (error instanceof OAuthEndpointError) {
+    status = error.status
+    code = error.oauthCode
+    if (error.status === 429) reason = 'rate_limited'
+    else if (error.status === 401 || error.status === 403) reason = 'unauthorized'
+    else if (error.status >= 500) reason = 'unreachable'
+  }
+  return {
+    at,
+    retryAt: at + cooldownMs,
+    reason,
+    ...status === undefined ? {} : { status },
+    ...code === undefined ? {} : { code },
+  }
 }
