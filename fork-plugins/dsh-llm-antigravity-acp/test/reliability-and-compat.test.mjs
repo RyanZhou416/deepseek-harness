@@ -248,6 +248,87 @@ test('empty end_turn on a follow-up step after tool calls raises EMPTY_RESPONSE 
     );
 });
 
+test('whitespace-only end_turn (e.g. lone newline after reasoning) raises EMPTY_RESPONSE without opening a text block', async () => {
+    const turn = new AcpTurn('ws01', true);
+    turn.onUpdate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Planning next tool call...' } });
+    turn.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n' } });
+    turn.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '   \t\n' } });
+    turn.events.push({ kind: 'done', result: { stopReason: 'end_turn' } });
+
+    const emitted = [];
+    await assert.rejects(async () => {
+        for await (const chunk of pumpStep(turn, {
+            parkSettleMs: 5,
+            maxContinuations: 1,
+            continuePrompt: async () => ({ stopReason: 'end_turn' }),
+            cancel: () => {},
+            recordUsage: () => {},
+        }, new AbortController().signal)) {
+            emitted.push(chunk);
+        }
+    }, (err) => err?.code === 'EMPTY_RESPONSE');
+
+    assert.equal(emitted.some(c => c.type === 'block-start' && c.blockType === 'text'), false, 'must not open a text block for whitespace-only output');
+    assert.equal(turn.produced, false);
+});
+
+test('whitespace-only end_turn recovers via in-place warm continuation when model resumes with tool call or text', async () => {
+    const turn = new AcpTurn('ws02', true);
+    turn.onUpdate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Need to inspect remaining modules.' } });
+    turn.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n' } });
+    turn.events.push({ kind: 'done', result: { stopReason: 'end_turn' } });
+
+    let continuations = 0;
+    const chunks = await collectStep(turn, {
+        continueAfterEmptyEndTurn: async () => {
+            continuations++;
+            turn.onUpdate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Executing planned tool now.' } });
+            turn.park('read', { file_path: 'SimCore/docs/plan.md' });
+            return { stopReason: 'end_turn' };
+        },
+    });
+
+    assert.equal(continuations, 1);
+    assert.equal(turn.emptyContinuations, 1);
+    assert.equal(chunks.at(-1).reason.kind, 'tool-calls');
+    assert.equal(chunks.some(c => c.type === 'block-start' && c.blockType === 'text'), false, 'discarded leading newline must not leak into output');
+    const toolCall = chunks.find(c => c.type === 'block-end' && c.block.type === 'tool-call');
+    assert.equal(toolCall?.block.name, 'read');
+});
+
+test('whitespace-only end_turn escalates to EMPTY_RESPONSE after exhausting in-place continuation cap', async () => {
+    const turn = new AcpTurn('ws03', true);
+    turn.onUpdate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Thinking...' } });
+    turn.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n' } });
+    turn.events.push({ kind: 'done', result: { stopReason: 'end_turn' } });
+
+    let continuations = 0;
+    await assert.rejects(
+        () => collectStep(turn, {
+            continueAfterEmptyEndTurn: async () => {
+                continuations++;
+                turn.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' \n' } });
+                return { stopReason: 'end_turn' };
+            },
+        }),
+        (err) => err?.code === 'EMPTY_RESPONSE',
+    );
+    assert.equal(continuations, 1);
+    assert.equal(turn.emptyContinuations, 1);
+});
+
+test('leading whitespace followed by real text is preserved verbatim', async () => {
+    const turn = new AcpTurn('ws04', true);
+    turn.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n' } });
+    turn.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '真实回复正文' } });
+    turn.events.push({ kind: 'done', result: { stopReason: 'end_turn' } });
+
+    const chunks = await collectStep(turn);
+    assert.equal(chunks.at(-1).reason.kind, 'stop');
+    const textEnd = chunks.find(c => c.type === 'block-end' && c.block.type === 'text');
+    assert.equal(textEnd?.block.text, '\n真实回复正文');
+});
+
 test('deliverResults detects disconnected MCP waiter and falls back to inline prompt delivery after settling prior turn', async () => {
     const rt = Object.create(AntigravityRuntime.prototype);
     rt.host = {

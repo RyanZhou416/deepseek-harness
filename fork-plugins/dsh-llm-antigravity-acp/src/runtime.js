@@ -75,6 +75,7 @@ const FALLBACK_ACP_CLIENT_VERSION = '1.5.5';
 /** Failure text of a provider whose account list is empty, which only the settings page can fix. */
 const NO_ACCOUNT_MESSAGE = '没有可用的 Antigravity 账号，请在设置页添加账号或使用本机登录。';
 const CONTINUE_PROMPT = 'Continue exactly where your previous output stopped. Do not repeat any earlier text.';
+const EMPTY_END_TURN_CONTINUE_PROMPT = '[HARNESS_NOTICE] Your previous step ended after thinking without any visible reply or tool call. Execute your planned tool call(s) or provide your response now.';
 const REROLL_CONTINUATION_PROMPT = '[HARNESS_NOTICE] Your previous attempt was discarded before reaching the user because upstream routed it to a degraded fallback node without executing any tools. Disregard any prior unexecuted draft, inspect the full context and workspace with your tools as needed, and complete my latest request above from scratch.';
 /** Owner of the ACP processes, the MCP bridge, and every conversation. */
 export class AntigravityRuntime {
@@ -2244,6 +2245,10 @@ export class AntigravityRuntime {
                 holdZeroThoughtText,
                 continuePrompt: () => this.runContinuationPrompt(conv, turn, proc, [{ type: 'text', text: CONTINUE_PROMPT }]),
                 continueAfterPermissionDenial: denials => this.runContinuationPrompt(conv, turn, proc, [{ type: 'text', text: formatPermissionDenialContinuation(denials, conv.sessionCwd) }]),
+                continueAfterEmptyEndTurn: () => {
+                    this.host.log.warn(`antigravity-acp: ${conv.key} ended step without visible output or tool calls on ${options.model}; sending in-place continuation`);
+                    return this.runContinuationPrompt(conv, turn, proc, [{ type: 'text', text: EMPTY_END_TURN_CONTINUE_PROMPT }]);
+                },
                 cancel: () => {
                     if (conv.sessionId !== undefined)
                         proc.cancel(conv.sessionId);

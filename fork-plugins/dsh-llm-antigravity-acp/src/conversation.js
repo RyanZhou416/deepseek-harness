@@ -169,6 +169,8 @@ export const CALL_TOOL = {
 };
 /** Maximum in-place continuation prompts sent per turn when `agy` ends a turn right after a native permission denial. */
 export const MAX_PERMISSION_CONTINUATIONS = 2;
+/** Maximum in-place continuation prompts sent for one step when `agy` ends a turn with no non-whitespace visible output or tool calls. */
+export const MAX_EMPTY_END_TURN_CONTINUATIONS = 1;
 /**
  * Maximum self-healing serialized-tool retries per identical request after upstream
  * aborts generation with a bare generic `INVALID_ARGUMENT (code 400): Request contains
@@ -300,6 +302,8 @@ export class AcpTurn {
     continuations = 0;
     /** In-place continuations sent after `agy` aborted `session/prompt` on a denied native built-in tool call. */
     permissionContinuations = 0;
+    /** In-place continuations sent after `agy` ended a turn with empty or whitespace-only text and no tool calls. */
+    emptyContinuations = 0;
     /** Unhandled native built-in permission denials since the last visible text or MCP tool park. */
     pendingNativeDenials = [];
     /** Most recent native built-in permission denial in this turn, used as visible fallback after continuation cap. */
@@ -733,15 +737,33 @@ export async function* pumpStep(turn, host, signal) {
     };
     let sawStepThought = false;
     let heldZeroThoughtText = '';
+    let leadingWhitespace = '';
     let emittedVisibleText = false;
+    let stepEmptyContinuations = 0;
+    const emitText = function* (text) {
+        if (text.length === 0)
+            return;
+        if (!emittedVisibleText) {
+            if (text.trim().length === 0) {
+                leadingWhitespace += text;
+                return;
+            }
+            const combined = leadingWhitespace + text;
+            leadingWhitespace = '';
+            turn.produced = true;
+            emittedVisibleText = true;
+            yield* append('text', combined);
+            return;
+        }
+        turn.produced = true;
+        yield* append('text', text);
+    };
     const flushHeldText = function* () {
         if (heldZeroThoughtText.length === 0)
             return;
         const text = heldZeroThoughtText;
         heldZeroThoughtText = '';
-        turn.produced = true;
-        emittedVisibleText = true;
-        yield* append('text', text);
+        yield* emitText(text);
     };
     for (;;) {
         const ready = await turn.events.wait(signal);
@@ -749,6 +771,7 @@ export async function* pumpStep(turn, host, signal) {
             host.cancel();
             turn.abandon('The harness cancelled this request.');
             heldZeroThoughtText = '';
+            leadingWhitespace = '';
             yield* close();
             yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'Request aborted', code: 'ABORTED' } } };
             return;
@@ -763,9 +786,7 @@ export async function* pumpStep(turn, host, signal) {
                     heldZeroThoughtText += held;
                 }
                 else {
-                    turn.produced = true;
-                    emittedVisibleText = true;
-                    yield* append('text', held);
+                    yield* emitText(held);
                 }
             }
         }
@@ -781,13 +802,12 @@ export async function* pumpStep(turn, host, signal) {
                     heldZeroThoughtText += event.text;
                 }
                 else {
-                    turn.produced = true;
-                    emittedVisibleText = true;
-                    yield* append('text', event.text);
+                    yield* emitText(event.text);
                 }
                 break;
             case 'park': {
                 yield* flushHeldText();
+                leadingWhitespace = '';
                 turn.produced = true;
                 yield* close();
                 const batch = [event.call];
@@ -829,13 +849,12 @@ export async function* pumpStep(turn, host, signal) {
                     }
                     if (restored.text.length > 0) {
                         yield* flushHeldText();
-                        turn.produced = true;
-                        emittedVisibleText = true;
-                        yield* append('text', restored.text);
+                        yield* emitText(restored.text);
                     }
                 }
                 if (turn.agentFailure !== undefined) {
                     heldZeroThoughtText = '';
+                    leadingWhitespace = '';
                     turn.finished = true;
                     yield* close();
                     throw turn.agentFailure;
@@ -857,19 +876,37 @@ export async function* pumpStep(turn, host, signal) {
                         break;
                     }
                 }
+                if (stop === 'end_turn'
+                    && !emittedVisibleText
+                    && heldZeroThoughtText.trim().length === 0
+                    && turn.lastNativeDenial === undefined
+                    && turn.lastMcpDenial === undefined) {
+                    const maxEmptyCont = host.maxEmptyContinuations ?? MAX_EMPTY_END_TURN_CONTINUATIONS;
+                    if (host.continueAfterEmptyEndTurn !== undefined && stepEmptyContinuations < maxEmptyCont) {
+                        heldZeroThoughtText = '';
+                        leadingWhitespace = '';
+                        yield* close();
+                        stepEmptyContinuations++;
+                        turn.emptyContinuations++;
+                        void host.continueAfterEmptyEndTurn().then(result => turn.events.push({ kind: 'done', result }), (error) => turn.events.push({ kind: 'error', error: error instanceof Error ? error : new Error(String(error)) }));
+                        break;
+                    }
+                }
                 if (stop === 'end_turn' && host.verifyEndTurn !== undefined) {
-                    const hadZeroThoughtHold = !sawStepThought && heldZeroThoughtText.length > 0 && !emittedVisibleText;
+                    const hadZeroThoughtHold = !sawStepThought && heldZeroThoughtText.trim().length > 0 && !emittedVisibleText;
                     if (await host.verifyEndTurn(hadZeroThoughtHold) === 'degrade') {
                         // The degraded answer is discarded: held text never reaches the
                         // transcript, and the step fails so the harness re-asks the same
                         // request. Reasoning already streamed stays.
                         heldZeroThoughtText = '';
+                        leadingWhitespace = '';
                         turn.finished = true;
                         yield* close();
                         throw degradedRouteError();
                     }
                 }
                 yield* flushHeldText();
+                leadingWhitespace = '';
                 const stepProduced = emittedVisibleText;
                 if (stop === 'end_turn' && !stepProduced && turn.lastNativeDenial !== undefined) {
                     const d = turn.lastNativeDenial;
@@ -880,7 +917,7 @@ export async function* pumpStep(turn, host, signal) {
                 }
                 turn.finished = true;
                 yield* close();
-                const calls = turn.toolSteps + turn.continuations + turn.permissionContinuations + 1;
+                const calls = turn.toolSteps + turn.continuations + turn.permissionContinuations + turn.emptyContinuations + 1;
                 host.recordUsage(event.result.usage, calls);
                 const finalSample = await host.consumeStepUsage?.({ final: true });
                 let usage;
