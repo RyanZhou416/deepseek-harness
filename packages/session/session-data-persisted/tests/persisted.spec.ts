@@ -768,4 +768,52 @@ describe('with the JSONL backend', () => {
     expect(noHandle.trimResidentPrefix?.(SessionLogOffset(2))).toBe(false)
     await noHandle.close()
   })
+
+  it('serves readEvents and fork over trimmed prefixes asynchronously without materializing', async () => {
+    const { ctx, data } = await service()
+    await ctx.plugin(JsonlPersistence, { root: await jsonlRoot(), compression: 'none' })
+    const seed: SessionEvent[] = [
+      ...turn(0),
+      { type: 'turn/start', seq: SessionSeq(2), time: 2, data: { turn: 2 } },
+      { type: 'turn/end', seq: SessionSeq(3), time: 3, data: { turn: 2, reason: { kind: 'completed' } } },
+    ]
+    const created = await data.create(buildSessionHeader(id('live-non-materialize')), { seed })
+    await created.flush()
+    expect(created.trimResidentPrefix?.(SessionLogOffset(2))).toBe(true)
+    expect(created.firstResidentSeq).toBe(2)
+
+    const materialized: number[] = []
+    created.readonlyView().onMaterializePrefix?.((prefix) => { materialized.push(prefix.length) })
+
+    // Empty / out-of-order range returns empty without materializing.
+    expect(await created.readEvents(SessionLogOffset(3), SessionLogOffset(2))).toEqual([])
+    // Resident-only slice stays in memory.
+    expect(await created.readEvents(SessionLogOffset(2), SessionLogOffset(4))).toEqual(seed.slice(2))
+    // Prefix-only slice reads from storage without materializing.
+    expect(await created.readEvents(SessionLogOffset(0), SessionLogOffset(2))).toEqual(seed.slice(0, 2))
+    // Full span across trimmed prefix + resident tail returns exact events without materializing.
+    expect(await created.readEvents()).toEqual(seed)
+    expect(created.firstResidentSeq).toBe(2)
+    expect(materialized).toEqual([])
+
+    // Forking a trimmed parent also reads asynchronously without materializing the parent.
+    const forked = await created.fork(id('fork-from-trimmed'), { at: SessionSeq(1) })
+    expect(created.firstResidentSeq).toBe(2)
+    expect(materialized).toEqual([])
+    expect(forked.inheritedEventCount).toBe(2)
+    await forked.close()
+
+    // Short or seq-mismatched persisted prefix reads throw explicit diagnostics.
+    const handleRef = Reflect.get(created, 'handle') as
+      | { read: (offset?: number, length?: number) => Promise<{ eventState: string; events: readonly SessionEvent[] }> }
+      | undefined
+    expect(handleRef).toBeDefined()
+    const origRead = handleRef!.read.bind(handleRef)
+    handleRef!.read = async () => ({ eventState: 'detached', events: [seed[0]!] })
+    await expect(created.readEvents(SessionLogOffset(0), SessionLogOffset(2))).rejects.toThrow('returned 1 events; expected 2')
+    handleRef!.read = async () => ({ eventState: 'detached', events: [seed[2]!, seed[3]!] })
+    await expect(created.readEvents(SessionLogOffset(0), SessionLogOffset(2))).rejects.toThrow('has seq 2; expected 0')
+    handleRef!.read = origRead
+    await created.close()
+  })
 })

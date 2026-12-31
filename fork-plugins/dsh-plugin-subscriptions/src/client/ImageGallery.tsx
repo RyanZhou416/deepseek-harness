@@ -26,8 +26,13 @@ export interface ImageAttachmentRef {
   name?: string
 }
 
-/** Loads a session-authorized durable image URL (resolves to a data/blob URL). */
-export type ImageLoader = (attachment: ImageAttachmentRef) => Promise<string>
+/** Loads a session-authorized durable image URL (HTTP `/api/attachment` or data/blob URL). */
+export type ImageLoader = ((attachment: ImageAttachmentRef) => Promise<string>) & {
+  /** Synchronous cache/URL lookup to render immediately without a loading flash. */
+  peek?: (attachment: ImageAttachmentRef) => string | undefined
+  /** Optional RPC fallback when a direct `/api/attachment` route is unavailable. */
+  fallback?: (attachment: ImageAttachmentRef) => Promise<string>
+}
 
 /** Lightbox strings forwarded to the opened preview. */
 export interface ImageLightboxLabels {
@@ -100,20 +105,45 @@ const styles: Record<string, CSSProperties> = {
  * Escape all dismiss; the image itself is inert so a click on it does not
  * fall through to the backdrop dismissal.
  */
-function ImageLightbox({ src, alt, labels, onClose }: {
+function ImageLightbox({ src, placeholderSrc, alt, labels, onClose }: {
   src: string
+  placeholderSrc?: string | undefined
   alt: string
   labels: ImageLightboxLabels
   onClose: () => void
 }) {
+  const hasPlaceholder = placeholderSrc !== undefined && placeholderSrc !== '' && placeholderSrc !== src
+  const [fullReady, setFullReady] = useState(!hasPlaceholder)
+
+  useEffect(() => {
+    if (!hasPlaceholder) {
+      setFullReady(true)
+      return
+    }
+    let active = true
+    setFullReady(false)
+    const loader = new Image()
+    loader.decoding = 'async'
+    const finish = (): void => { if (active) setFullReady(true) }
+    loader.onload = finish
+    loader.onerror = finish
+    loader.src = src
+    return () => {
+      active = false
+      loader.onload = null
+      loader.onerror = null
+    }
+  }, [hasPlaceholder, src])
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') onClose() }
     window.addEventListener('keydown', onKey)
     return () => { window.removeEventListener('keydown', onKey) }
   }, [onClose])
+  const displaySrc = fullReady || !hasPlaceholder ? src : placeholderSrc
   return (
     <div role="dialog" aria-label={labels.dialog} style={styles.overlay} onClick={onClose}>
-      <img src={src} alt={alt} style={styles.overlayImg} onClick={event => { event.stopPropagation() }} />
+      <img src={displaySrc} alt={alt} decoding="async" style={styles.overlayImg} onClick={event => { event.stopPropagation() }} />
       <button type="button" aria-label={labels.close} style={styles.close} onClick={onClose}>×</button>
     </div>
   )
@@ -130,7 +160,9 @@ export function MessageImage({ attachment, load, variant, labels }: {
   variant: 'single' | 'tile'
   labels: MessageImageLabels
 }) {
-  const [src, setSrc] = useState<string | null>(null)
+  const [src, setSrc] = useState<string | null>(() => load.peek?.(attachment) ?? null)
+  const [thumbFailed, setThumbFailed] = useState(false)
+  const [fallbackUsed, setFallbackUsed] = useState(false)
   const [error, setError] = useState(false)
   const [open, setOpen] = useState(false)
   // Retry re-arms the one load effect below, so every attempt — first load or
@@ -146,10 +178,45 @@ export function MessageImage({ attachment, load, variant, labels }: {
   useEffect(() => {
     let live = true
     setError(false)
-    setSrc(null)
+    setThumbFailed(false)
+    setFallbackUsed(false)
+    const peeked = load.peek?.(attachment) ?? null
+    setSrc(peeked)
+    if (peeked !== null) return () => { live = false }
     void load(attachment).then((url) => { if (live) setSrc(url) }).catch(() => { if (live) setError(true) })
     return () => { live = false }
   }, [attachment, load, attempt])
+
+  const inlineSrc = useMemo(() => {
+    if (src === null) return null
+    try {
+      const parsed = new URL(src)
+      if (!parsed.pathname.endsWith('/api/attachment')) return src
+      if (!thumbFailed && !parsed.searchParams.has('w')) {
+        parsed.searchParams.set('w', variant === 'single' ? '512' : '256')
+      }
+      if (attempt > 0) parsed.searchParams.set('retry', String(attempt))
+      return parsed.href
+    } catch {
+      return src
+    }
+  }, [attempt, src, thumbFailed, variant])
+
+  const handleImageError = useCallback(() => {
+    if (!thumbFailed && inlineSrc !== src) {
+      setThumbFailed(true)
+      return
+    }
+    if (!fallbackUsed && load.fallback !== undefined) {
+      setFallbackUsed(true)
+      void load.fallback(attachment).then(
+        (url) => { setSrc(url) },
+        () => { setError(true) },
+      )
+      return
+    }
+    setError(true)
+  }, [attachment, fallbackUsed, inlineSrc, load, src, thumbFailed])
 
   const label = attachment.name ?? labels.image
   if (error) {
@@ -167,9 +234,9 @@ export function MessageImage({ attachment, load, variant, labels }: {
       >
         {src === null
           ? <span style={styles.loading}>{labels.loading}</span>
-          : <img src={src} alt={label} style={{ ...styles.img, objectPosition: fit?.objectPosition }} />}
+          : <img src={inlineSrc ?? src} alt={label} decoding="async" onError={handleImageError} style={{ ...styles.img, objectPosition: fit?.objectPosition }} />}
       </button>
-      {open && src !== null && <ImageLightbox src={src} alt={label} labels={labels.lightbox} onClose={close} />}
+      {open && src !== null && <ImageLightbox src={src} placeholderSrc={inlineSrc ?? undefined} alt={label} labels={labels.lightbox} onClose={close} />}
     </>
   )
 }

@@ -104,7 +104,7 @@ export class SessionCorpus {
     signal?.throwIfAborted()
     const live = this._ctx.sessions.get(sessionId)
     if (live !== undefined) {
-      const snapshot = snapshotLive(live)
+      const snapshot = await snapshotLive(live)
       signal?.throwIfAborted()
       return snapshot
     }
@@ -117,7 +117,7 @@ export class SessionCorpus {
     signal?.throwIfAborted()
     const attached = this._ctx.sessions.get(sessionId)
     if (attached !== undefined) {
-      const snapshot = snapshotLive(attached)
+      const snapshot = await snapshotLive(attached)
       signal?.throwIfAborted()
       return snapshot
     }
@@ -172,7 +172,7 @@ export class SessionCorpus {
       if (session === undefined) {
         unresolved.push(id)
       } else {
-        resolved.set(id, projectSource(id, sourceLive(session), project, signal))
+        resolved.set(id, projectSource(id, await sourceLive(session), project, signal))
       }
     }
     if (unresolved.length === 0) return orderedResults(ids, resolved)
@@ -203,7 +203,7 @@ export class SessionCorpus {
         const attached = this._ctx.sessions.get(sessionId)
         resolved.set(sessionId, attached === undefined
           ? { sessionId, status: 'rejected', reason: notFound(sessionId) }
-          : projectSource(sessionId, sourceLive(attached), project, signal))
+          : projectSource(sessionId, await sourceLive(attached), project, signal))
         return
       }
       try {
@@ -212,7 +212,7 @@ export class SessionCorpus {
         signal?.throwIfAborted()
         const attached = this._ctx.sessions.get(sessionId)
         if (attached !== undefined) {
-          resolved.set(sessionId, projectSource(sessionId, sourceLive(attached), project, signal))
+          resolved.set(sessionId, projectSource(sessionId, await sourceLive(attached), project, signal))
           return
         }
         assertSessionHeadersCompatible(loaded.header, listed)
@@ -271,9 +271,8 @@ function projectSource<Value>(
   }
 }
 
-function sourceLive(session: Session): LogicalSessionSource {
-  // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-  return { header: session.header, events: session.snapshotEvents() }
+async function sourceLive(session: Session): Promise<LogicalSessionSource> {
+  return { header: session.header, events: await session.readEvents() }
 }
 
 function orderedResults<Value>(
@@ -347,12 +346,12 @@ async function inspectPersisted(
   }
 }
 
-function snapshotLive(session: Session): LogicalSession {
+async function snapshotLive(session: Session): Promise<LogicalSession> {
+  const events = await session.readEvents()
   return {
     header: structuredClone(session.header),
     inheritedEventCount: session.inheritedEventCount,
-    // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-    events: session.snapshotEvents().map(event => structuredClone(event)),
+    events: events.map(event => structuredClone(event)),
   }
 }
 

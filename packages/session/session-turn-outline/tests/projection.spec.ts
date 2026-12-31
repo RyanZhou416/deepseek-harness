@@ -305,7 +305,16 @@ describe('paged turn outline payloads', () => {
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SessionTurnOutlinePlugin, { hintTurns: 2 })
     const session = await createLiveSession(ctx, { id: brandString<SessionId>('paged') })
-    for (let turn = 1; turn <= 3; turn++) session.append('turn/start', { turn })
+    for (let turn = 1; turn <= 2; turn++) session.append('turn/start', { turn })
+    const rawBefore = turnOutlineProjectionDefinition.wire.view(
+      session.readonlyView().getState('turnOutline')!.value as TurnOutlineState,
+    )
+    session.append('turn/start', { turn: 3 })
+    const rawAfter = turnOutlineProjectionDefinition.wire.view(
+      session.readonlyView().getState('turnOutline')!.value as TurnOutlineState,
+    )
+    expect(rawAfter[0]).toBe(rawBefore[0])
+    expect(rawAfter[1]).toBe(rawBefore[1])
 
     const complete = outlineOf(ctx, session)
     expect(complete.map(item => item.id)).toEqual(['1', '2', '3'])

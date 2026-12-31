@@ -70,9 +70,10 @@ it.each([
   ['assets/%E5%9B%BE%E7%89%87.png', '图片.png'],
   ['C:%5Cassets%5Cmy%20photo.png', 'my photo.png'],
 ])('prepares the decoded basename for %s', async (destination, name) => {
+  vi.stubGlobal('PointerEvent', MouseEvent)
   fileDrag.prepare.mockClear()
   mount(`![source](${destination})`)
-  await act(async () => { fireEvent.pointerEnter(screen.getByRole('img')) })
+  await act(async () => { fireEvent.pointerDown(screen.getByRole('img'), { button: 0, buttons: 1 }) })
   expect(fileDrag.prepare).toHaveBeenCalledWith(expect.objectContaining({ name }), expect.any(AbortSignal))
 })
 

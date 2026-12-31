@@ -7,8 +7,9 @@ type ImageGestures = Required<Pick<ImgHTMLAttributes<HTMLImageElement>,
   'onPointerEnter' | 'onPointerDown' | 'onPointerLeave' | 'onDragStart' | 'onDragEnd' | 'onClickCapture'>>
 
 /**
- * Prepare resource-backed images on primary press, other images also on hover; release on leave.
- * Releasing inside the image retains preparation for the next gesture; cancelled drags never start late.
+ * Prepare image drag files on primary press (`pointerdown`) or `dragstart`, never on passive hover;
+ * release on leave. Releasing inside the image retains preparation for the next gesture; cancelled
+ * drags never start late.
  * @param actions - stable file preparation and error callbacks.
  * @param src - displayed image URL.
  * @param name - proposed export name.
@@ -47,10 +48,9 @@ export function useImageDrag(
       current.failed = true
     })
   }, [src, actions, source, release])
-  const intent = useCallback((event: PointerEvent<HTMLImageElement>): void => {
-    if (!event.defaultPrevented && event.currentTarget.draggable
-      && (resourceAddress === undefined || event.type === 'pointerdown')) prepare(event.currentTarget)
-  }, [prepare, resourceAddress])
+  const onPointerEnter = useCallback((): void => {
+    // Passive pointer hover must not trigger background image fetches.
+  }, [])
   const onDragStart = useCallback((event: DragEvent<HTMLImageElement>): void => {
     if (event.defaultPrevented || src === '') return
     dragged.current = true
@@ -67,8 +67,10 @@ export function useImageDrag(
   }, [src, original, actions, prepare, release])
   const onPointerDown = useCallback((event: PointerEvent<HTMLImageElement>): void => {
     dragged.current = false
-    if (event.button === 0) intent(event)
-  }, [intent])
+    if (event.button === 0 && !event.defaultPrevented && event.currentTarget.draggable) {
+      prepare(event.currentTarget)
+    }
+  }, [prepare])
   const onPointerLeave = useCallback((event: PointerEvent<HTMLImageElement>): void => {
     // Browsers may leave a small image before dispatching its dragstart.
     if (event.buttons !== 1) release()
@@ -80,5 +82,5 @@ export function useImageDrag(
     event.stopPropagation()
     dragged.current = false
   }, [])
-  return { onPointerEnter: intent, onPointerDown, onPointerLeave, onDragStart, onDragEnd: release, onClickCapture }
+  return { onPointerEnter, onPointerDown, onPointerLeave, onDragStart, onDragEnd: release, onClickCapture }
 }

@@ -231,7 +231,12 @@ export class LocalAttachmentStore extends AttachmentStore {
       join(this.cacheRoot, 'image-previews'),
       Math.max(2, compressionConcurrency),
     )
-    ctx.effect(() => () => this.previewPool.dispose(), 'attachment-local: preview worker pool')
+    const prewarmTimer = setTimeout(() => { this.previewPool.prewarm() }, 250)
+    prewarmTimer.unref()
+    ctx.effect(() => () => {
+      clearTimeout(prewarmTimer)
+      return this.previewPool.dispose()
+    }, 'attachment-local: preview worker pool')
   }
 
   async validateImage(input: SaveImageAttachment): Promise<void> {

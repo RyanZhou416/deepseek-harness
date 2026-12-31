@@ -563,6 +563,29 @@ describe('canonical message feedback history', () => {
     expect(persistence.openCalls).toEqual([])
     expect(persistence.closeCalls).toBe(0)
   })
+
+  it('checks resident tail first and falls back to non-materializing prefix read when rating pre-window messages', async () => {
+    const h = await harness()
+    const { ctx } = h
+    const { session, assistantMessageIds: [messageId] } = await liveMessageFixture(h, 'trimmed-window-rate')
+    const allEvents = session.snapshotEvents()
+    // Simulate a live Session whose trimmed prefix ends after the target assistant message.
+    const residentBase = session.seq
+    const readRanges: Array<[number, number]> = []
+    Object.defineProperty(session, 'firstResidentSeq', { value: residentBase, configurable: true })
+    session.readEvents = async (from = SessionLogOffset(0), to = session.seq) => {
+      readRanges.push([Number(from), Number(to)])
+      return allEvents.slice(Number(from), Number(to))
+    }
+    const item = expectItem(await ctx.messageFeedback.put({
+      sessionId: session.id, messageId, rating: 'positive', ifVersion: null,
+    }))
+    expect(item.messageId).toBe(messageId)
+    expect(readRanges).toEqual([
+      [Number(residentBase), Number(residentBase)],
+      [0, Number(residentBase)],
+    ])
+  })
 })
 
 describe('Remote session activation', () => {

@@ -173,19 +173,27 @@ export function MessageImage({ image, load, variant, labels, fileDrag, getTrigge
         {...contextMenuProps}
         onClick={() => { if (src !== null) setOpen(true) }}
       >
-        {src === null
+        {src === null || inlineSrc === null
           ? (
             <span className={css.loading} aria-hidden={loadingThumbnail || undefined}>
               {loadingThumbnail ? <IconLoadingOutlineRegular className={css.spinner} /> : labels.loading}
             </span>
           )
-          : <DraggableImage fileDrag={fileDrag} src={inlineSrc ?? src} alt={label} name={preview?.name ?? attachment?.name ?? 'image'}
+          : <DraggableImage fileDrag={fileDrag} src={inlineSrc} alt={label} name={preview?.name ?? attachment?.name ?? 'image'}
             decoding="async"
             onError={handleImageError}
             style={fit === undefined ? undefined : { objectPosition: fit.objectPosition }} />}
       </button>
-      {open && src !== null && <ImageLightbox src={src} alt={label} labels={labels.lightbox} onClose={close}
-        contextMenuProps={contextMenuProps} />}
+      {open && src !== null && inlineSrc !== null && (
+        <ImageLightbox
+          src={src}
+          placeholderSrc={inlineSrc}
+          alt={label}
+          labels={labels.lightbox}
+          onClose={close}
+          contextMenuProps={contextMenuProps}
+        />
+      )}
     </>
   )
 }

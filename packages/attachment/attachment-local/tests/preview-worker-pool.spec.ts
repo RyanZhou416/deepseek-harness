@@ -110,5 +110,15 @@ describe('ImagePreviewWorkerPool & LocalAttachmentStore fast binary reads', () =
     const bogusLarge = new Uint8Array(70 * 1024)
     await expect(store.saveImage({ data: bogusLarge, mediaType: 'image/png' }))
       .rejects.toMatchObject({ name: 'AttachmentError' })
+
+    // Prewarm spawns at most one idle worker and is idempotent when already warm.
+    const pool = new ImagePreviewWorkerPool(join(dir, 'prewarm-cache'), 1)
+    try {
+      pool.prewarm()
+      pool.prewarm()
+      await pool.readFile(tinyPath, 1024 * 1024)
+    } finally {
+      await pool.dispose()
+    }
   })
 })

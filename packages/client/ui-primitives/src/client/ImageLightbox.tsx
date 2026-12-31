@@ -38,14 +38,16 @@ function clampScale(value: number): number {
  * fixed backdrop in that ancestor's box instead of covering the viewport.
  *
  * @param props.src - the original image URL.
+ * @param props.placeholderSrc - optional already-cached thumbnail URL displayed immediately while `src` loads.
  * @param props.alt - the image's alt text.
  * @param props.labels - dialog and close-control strings.
  * @param props.contextMenuProps - optional original-image gesture bindings.
  * @param props.onClose - dismiss callback owned by the opener.
  * @returns the modal preview dialog.
  */
-export function ImageLightbox({ src, alt, labels, onClose, contextMenuProps }: {
+export function ImageLightbox({ src, placeholderSrc, alt, labels, onClose, contextMenuProps }: {
   src: string
+  placeholderSrc?: string | undefined
   alt: string
   labels: ImageLightboxLabels
   onClose: () => void
@@ -56,6 +58,32 @@ export function ImageLightbox({ src, alt, labels, onClose, contextMenuProps }: {
   const viewportRef = useRef<HTMLDivElement | null>(null)
   const dragRef = useRef<{ pointerId: number; startX: number; startY: number; originX: number; originY: number } | null>(null)
   const [view, setView] = useState({ scale: MIN_SCALE, x: 0, y: 0 })
+  const hasPlaceholder = placeholderSrc !== undefined && placeholderSrc !== '' && placeholderSrc !== src
+  const [fullReady, setFullReady] = useState(!hasPlaceholder)
+
+  useEffect(() => {
+    if (!hasPlaceholder) {
+      setFullReady(true)
+      return
+    }
+    let active = true
+    setFullReady(false)
+    const loader = new Image()
+    loader.decoding = 'async'
+    const finish = (): void => {
+      if (active) setFullReady(true)
+    }
+    loader.onload = finish
+    loader.onerror = finish
+    loader.src = src
+    return () => {
+      active = false
+      loader.onload = null
+      loader.onerror = null
+    }
+  }, [hasPlaceholder, src])
+
+  const displaySrc = fullReady || !hasPlaceholder ? src : placeholderSrc
 
   const clampOffset = (scale: number, x: number, y: number): { x: number; y: number } => {
     const viewport = viewportRef.current
@@ -153,8 +181,9 @@ export function ImageLightbox({ src, alt, labels, onClose, contextMenuProps }: {
         >
           <img
             className={css.image}
-            src={src}
+            src={displaySrc}
             alt={alt}
+            decoding="async"
             draggable={false}
             style={{
               cursor: view.scale > MIN_SCALE ? 'grab' : 'default',

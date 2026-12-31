@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render } from '@testing-library/react'
+import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import { useState } from 'react'
 import { ImageLightbox } from '../src/client/ImageLightbox.tsx'
 import { Menu } from '../src/client/Menu.tsx'
@@ -108,6 +108,43 @@ describe('ImageLightbox', () => {
     const stage = view.getByRole('dialog').firstElementChild as HTMLElement
     fireEvent.mouseDown(stage)
     expect(onClose).toHaveBeenCalledTimes(2)
+  })
+
+  it('displays placeholderSrc immediately and upgrades to full src when loaded', () => {
+    const instances: Array<{ src: string; decoding: string; onload: (() => void) | null; onerror: (() => void) | null }> = []
+    class FakeImage {
+      src = ''
+      decoding = ''
+      onload: (() => void) | null = null
+      onerror: (() => void) | null = null
+      constructor() { instances.push(this) }
+    }
+    vi.stubGlobal('Image', FakeImage)
+    try {
+      const view = render(
+        <ImageLightbox src="blob:original" placeholderSrc="blob:thumb" alt="原图" labels={labels} onClose={vi.fn()} />,
+      )
+      const image = view.getByRole('img')
+      expect(image.getAttribute('src')).toBe('blob:thumb')
+      expect(image.getAttribute('decoding')).toBe('async')
+      expect(instances).toHaveLength(1)
+      expect(instances[0]?.src).toBe('blob:original')
+      expect(instances[0]?.decoding).toBe('async')
+      act(() => { instances[0]?.onload?.() })
+      expect(image.getAttribute('src')).toBe('blob:original')
+      view.unmount()
+      expect(instances[0]?.onload).toBeNull()
+
+      // Late settlement after unmount does not update state.
+      const view2 = render(
+        <ImageLightbox src="blob:original-2" placeholderSrc="blob:thumb-2" alt="原图2" labels={labels} onClose={vi.fn()} />,
+      )
+      const savedOnload = instances[1]?.onload
+      view2.unmount()
+      act(() => { savedOnload?.() })
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })
 

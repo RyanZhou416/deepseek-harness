@@ -15,19 +15,22 @@ function fixture(src = '/image.png') {
   return { prepared, actions, open, view, image }
 }
 
-it('prepares only on intent, releases on leave and reprepares for another drag', async () => {
+it('prepares only on primary press (not passive hover), releases on leave and reprepares for another drag', async () => {
+  vi.stubGlobal('PointerEvent', MouseEvent)
   const f = fixture()
   expect(f.actions.prepare).not.toHaveBeenCalled()
   await act(async () => { fireEvent.pointerEnter(f.image) })
+  expect(f.actions.prepare).not.toHaveBeenCalled()
+  await act(async () => { fireEvent.pointerDown(f.image, { button: 0, buttons: 1 }) })
   expect(f.actions.prepare).toHaveBeenCalledOnce()
-  await act(async () => { fireEvent.pointerEnter(f.image) })
+  await act(async () => { fireEvent.pointerDown(f.image, { button: 0, buttons: 1 }) })
   expect(f.actions.prepare).toHaveBeenCalledOnce()
   const data = {}
   fireEvent.dragStart(f.image, { dataTransfer: data })
   expect(f.prepared.start).toHaveBeenCalledExactlyOnceWith(data, f.image)
   fireEvent.pointerLeave(f.image)
   expect(f.prepared.release).toHaveBeenCalledOnce()
-  await act(async () => { fireEvent.pointerEnter(f.image) })
+  await act(async () => { fireEvent.pointerDown(f.image, { button: 0, buttons: 1 }) })
   expect(f.actions.prepare).toHaveBeenCalledTimes(2)
   fireEvent.dragEnd(f.image)
   expect(f.prepared.release).toHaveBeenCalledTimes(2)
@@ -58,8 +61,9 @@ it('retains preparation when the pressed pointer leaves a small source before dr
 })
 
 it('releases an abandoned preparation when the window loses focus', async () => {
+  vi.stubGlobal('PointerEvent', MouseEvent)
   const f = fixture()
-  await act(async () => { fireEvent.pointerEnter(f.image) })
+  await act(async () => { fireEvent.pointerDown(f.image, { button: 0, buttons: 1 }) })
   fireEvent.blur(window)
   expect(f.prepared.release).toHaveBeenCalledOnce()
 })
@@ -67,8 +71,7 @@ it('releases an abandoned preparation when the window loses focus', async () => 
 it('keeps preparation after clicking without leaving so the next drag starts immediately', async () => {
   vi.stubGlobal('PointerEvent', MouseEvent)
   const f = fixture()
-  await act(async () => { fireEvent.pointerEnter(f.image) })
-  fireEvent.pointerDown(f.image, { button: 0, buttons: 1 })
+  await act(async () => { fireEvent.pointerDown(f.image, { button: 0, buttons: 1 }) })
   fireEvent.pointerUp(f.image)
   expect(f.prepared.release).not.toHaveBeenCalled()
   fireEvent.pointerDown(f.image, { button: 0, buttons: 1 })
@@ -97,9 +100,10 @@ it('retains a pending local preparation after release inside the image for a lat
 })
 
 it('reports a settled preparation failure only on the next drag and retries', async () => {
+  vi.stubGlobal('PointerEvent', MouseEvent)
   const f = fixture()
   f.actions.prepare.mockRejectedValueOnce(new Error('unreadable'))
-  await act(async () => { fireEvent.pointerEnter(f.image) })
+  await act(async () => { fireEvent.pointerDown(f.image, { button: 0, buttons: 1 }) })
   expect(f.actions.reportFailure).not.toHaveBeenCalled()
   await act(async () => { expect(fireEvent.dragStart(f.image, { dataTransfer: {} })).toBe(false) })
   expect(f.actions.reportFailure).toHaveBeenCalledOnce()
@@ -107,17 +111,19 @@ it('reports a settled preparation failure only on the next drag and retries', as
 })
 
 it('keeps unreadable cross-origin image dragging native', async () => {
+  vi.stubGlobal('PointerEvent', MouseEvent)
   const f = fixture('https://other.test/image.png')
   f.actions.prepare.mockRejectedValueOnce(new Error('CORS'))
-  await act(async () => { fireEvent.pointerEnter(f.image) })
+  await act(async () => { fireEvent.pointerDown(f.image, { button: 0, buttons: 1 }) })
   expect(fireEvent.dragStart(f.image, { dataTransfer: {} })).toBe(true)
   expect(f.actions.reportFailure).not.toHaveBeenCalled()
 })
 
 it('cancels HTML dragging when the prepared native operation takes over', async () => {
+  vi.stubGlobal('PointerEvent', MouseEvent)
   const f = fixture()
   f.prepared.start.mockReturnValue(false)
-  await act(async () => { fireEvent.pointerEnter(f.image) })
+  await act(async () => { fireEvent.pointerDown(f.image, { button: 0, buttons: 1 }) })
   expect(fireEvent.dragStart(f.image, { dataTransfer: {} })).toBe(false)
   fireEvent.click(f.image, { detail: 1 })
   expect(f.open).not.toHaveBeenCalled()
@@ -128,8 +134,9 @@ it('cancels HTML dragging when the prepared native operation takes over', async 
 })
 
 it('preserves keyboard activation after drag end', async () => {
+  vi.stubGlobal('PointerEvent', MouseEvent)
   const f = fixture()
-  await act(async () => { fireEvent.pointerEnter(f.image) })
+  await act(async () => { fireEvent.pointerDown(f.image, { button: 0, buttons: 1 }) })
   fireEvent.dragStart(f.image, { dataTransfer: {} })
   fireEvent.dragEnd(f.image)
   fireEvent.click(f.image, { detail: 0 })

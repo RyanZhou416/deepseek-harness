@@ -655,10 +655,10 @@ export class SessionTitleService extends Service {
       this.assertCurrent(session, work)
       await this.ensureFallback(session)
       this.assertCurrent(session, work)
-      // One snapshot supplies both inputs: messages stop at the scheduled
-      // watermark, while the current title is not bounded by that watermark.
-      // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-      const events = session.snapshotEvents()
+      // One non-materializing async read supplies both inputs: messages stop at
+      // the scheduled watermark, while the current title is not bounded by it.
+      const events = await session.readEvents()
+      this.assertCurrent(session, work)
       const messages = collectSessionTitleMessages(events, work.throughSeq)
       const currentTitle = foldSessionTitle(events)
       const result = await work.registration.provider.generate({

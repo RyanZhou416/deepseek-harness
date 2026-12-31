@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto'
 import { Context, Service } from '@deepseek-ai/cordis'
 import s from '@deepseek-ai/schemastery'
 import { deriveEventMessage, isAppendSurfaceEvent, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session/types'
-import type { Session } from '@deepseek-ai/dsh-session'
+import { SessionLogOffset, type Session } from '@deepseek-ai/dsh-session'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import { messageFeedbackProjection, type MessageFeedbackState, type ProjectedItem } from './message-feedback-projection.ts'
 import { RemoteError, TypertRemoteService, Remote } from '@deepseek-ai/dsh-typert-protocol'
@@ -272,9 +272,8 @@ export class MessageFeedbackService extends TypertRemoteService {
   }
 }
 
-/** Check whether the live Session contains an accepted surface-append assistant message with `messageId`. */
-async function hasRatableAssistantMessage(session: Session, messageId: MessageId): Promise<boolean> {
-  const events = await session.readEvents()
+/** Check whether `events` contains an accepted surface-append assistant message with `messageId`. */
+function containsRatableAssistantMessage(events: readonly SessionEvent[], messageId: MessageId): boolean {
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index] as SessionEvent
     if (event.type === 'assistant/message' && isAppendSurfaceEvent(event) && deriveEventMessage(event)?.id === messageId) {
@@ -282,6 +281,16 @@ async function hasRatableAssistantMessage(session: Session, messageId: MessageId
     }
   }
   return false
+}
+
+/** Check whether the live Session contains an accepted surface-append assistant message with `messageId`. */
+async function hasRatableAssistantMessage(session: Session, messageId: MessageId): Promise<boolean> {
+  const residentBase = session.firstResidentSeq
+  const tail = await session.readEvents(residentBase)
+  if (containsRatableAssistantMessage(tail, messageId)) return true
+  if (residentBase === 0) return false
+  const prefix = await session.readEvents(SessionLogOffset(0), residentBase)
+  return containsRatableAssistantMessage(prefix, messageId)
 }
 
 export default MessageFeedbackService

@@ -66,17 +66,39 @@ interface ImageEndpointResult {
   dataBase64: string
 }
 
+const ATTACHMENT_ID_PATTERN = /^sha256:[0-9a-f]{64}$/u
+
+function directAttachmentUrl(attachment: ImageAttachmentRef): string | undefined {
+  if (typeof document === 'undefined') return undefined
+  const base = document.baseURI
+  if ((!/^https?:/u.test(base) && !base.startsWith('dsh-app://app/'))
+    || !ATTACHMENT_ID_PATTERN.test(attachment.attachmentId)) return undefined
+  const params = new URLSearchParams({ id: attachment.attachmentId, type: attachment.mediaType })
+  return new URL(`api/attachment?${params.toString()}`, base).href
+}
+
 /**
- * Build the ImageGallery loader over the `image` endpoint.
+ * Build the ImageGallery loader: prefers the Host's authenticated immutable
+ * `/api/attachment` binary route (browser-cached, WebP thumbnail capable) and
+ * exposes the `/subscriptions-auth` RPC `image` endpoint as automatic fallback
+ * for Hosts without `/api/attachment`.
  * @param rpc - Connection RPC caller.
- * @returns loader resolving an attachment ref to a data URL.
+ * @returns loader resolving an attachment ref to an HTTP or data URL.
  */
 export function createImageLoader(rpc: ConnectionHandle['rpc']): ImageLoader {
   // The host validates a full ImageAttachmentRef payload (readImage takes the
-  // whole ref), so forward the attachment verbatim.
-  return attachment =>
+  // whole ref), so forward the attachment verbatim when falling back to RPC.
+  const loadRpc = (attachment: ImageAttachmentRef): Promise<string> =>
     callSubscriptionsAuth<ImageEndpointResult>(rpc, 'image', { ...attachment })
       .then(result => `data:${result.mediaType};base64,${result.dataBase64}`)
+
+  const loader: ImageLoader = (attachment) => {
+    const direct = directAttachmentUrl(attachment)
+    return direct !== undefined ? Promise.resolve(direct) : loadRpc(attachment)
+  }
+  loader.peek = directAttachmentUrl
+  loader.fallback = loadRpc
+  return loader
 }
 
 /**

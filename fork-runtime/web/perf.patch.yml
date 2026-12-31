@@ -102,12 +102,16 @@
 # 39,000 records and 640 MB on the measured home) to rank them, which took about
 # 48 s at a fifth of the main thread. Upstream starts it 10 s after startup, in
 # the window where the Session list loads and the first Sessions open; five
-# minutes keeps it out of that window. The other two values restate the base
-# bundle row, because this target replaces the row's whole config.
+# minutes keeps it out of that window. Capping `maxRetainedBytes` at 48 MiB
+# serialized JSON keeps ~50-100 active/recent Sessions warm while cutting V8
+# Old Space projection residency from ~1.2-1.5 GB (at the 256 MiB default) down
+# to ~200-250 MB. The other two values restate the base bundle row, because this
+# target replaces the row's whole config.
 - id: session-projection-cache
   config:
     writeEveryEvents: 200
     writeIntervalMs: 5000
+    maxRetainedBytes: 50331648
     compactionStartDelayMs: 300000
 
 # Keep model list opening at millisecond latency: warm the catalog on Host

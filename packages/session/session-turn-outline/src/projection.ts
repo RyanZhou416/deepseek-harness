@@ -86,12 +86,21 @@ const turnOutlineItemsSchema: ZodType<readonly TurnOutlineItem[]> = z.array(z.ob
 
 /** Wire items per `turns` array, so an unchanged array keeps its viewed reference. */
 const viewedItems = new WeakMap<readonly TurnOutlineEntry[], readonly TurnOutlineItem[]>()
+/** Wire item per immutable `TurnOutlineEntry`, sharing unchanged entries across turn updates. */
+const viewedEntryItems = new WeakMap<TurnOutlineEntry, TurnOutlineItem>()
 
-/** The wire items of one outline, reusing the result for the same `turns` array. */
+/** The wire items of one outline, reusing unchanged entry objects and whole arrays. */
 function outlineItems(turns: readonly TurnOutlineEntry[]): readonly TurnOutlineItem[] {
   let items = viewedItems.get(turns)
   if (items === undefined) {
-    items = turns.map(entry => ({ id: String(entry.turn), ...entry }))
+    items = turns.map((entry) => {
+      let item = viewedEntryItems.get(entry)
+      if (item === undefined) {
+        item = { id: String(entry.turn), ...entry }
+        viewedEntryItems.set(entry, item)
+      }
+      return item
+    })
     viewedItems.set(turns, items)
   }
   return items

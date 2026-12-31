@@ -141,14 +141,14 @@ interface ObservedSession {
   readonly header: SessionHeader
   readonly inheritedEventCount: SessionLogOffset
   /** Materialize searchable text only when reconciliation finds a changed source. */
-  readonly documents: () => SessionEventSearchDocument[]
+  readonly documents: () => Promise<SessionEventSearchDocument[]> | SessionEventSearchDocument[]
   readonly fingerprint: string
   /** Live-only append proof and suffix projector; persisted observations omit it. */
   readonly live?: {
     readonly sourceIdentity: string
     readonly eventCount: SessionLogOffset
     readonly replaceGeneration: number
-    readonly appendedDocuments: (fromIndex: SessionLogOffset) => SessionEventSearchDocument[]
+    readonly appendedDocuments: (fromIndex: SessionLogOffset) => Promise<SessionEventSearchDocument[]> | SessionEventSearchDocument[]
   }
 }
 
@@ -566,29 +566,61 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
     })
 
     if (hasWrites) {
+      const resolvedLiveWrites: Array<
+        | { readonly kind: 'replace'; readonly entry: ObservedSession; readonly generation: number; readonly persisted: boolean; readonly documents: readonly SessionEventSearchDocument[] }
+        | { readonly kind: 'append'; readonly entry: ObservedSession; readonly generation: number; readonly persisted: boolean; readonly documents: readonly SessionEventSearchDocument[] }
+        | { readonly kind: 'metadata'; readonly entry: ObservedSession; readonly generation: number; readonly persisted: boolean }
+      > = []
+      for (const write of liveWrites) {
+        assertNotAborted(signal)
+        if (write.kind === 'append') {
+          const live = write.entry.live
+          /* v8 ignore next -- appendedDocumentBoundary admits only live observations. */
+          if (live === undefined) throw new Error(`missing live append proof for session "${write.entry.header.id}"`)
+          const documents = await live.appendedDocuments(write.fromIndex)
+          resolvedLiveWrites.push({
+            kind: 'append',
+            entry: write.entry,
+            generation: write.generation,
+            persisted: write.persisted,
+            documents,
+          })
+        } else if (write.kind === 'metadata') {
+          resolvedLiveWrites.push(write)
+        } else {
+          const documents = await write.entry.documents()
+          resolvedLiveWrites.push({
+            kind: 'replace',
+            entry: write.entry,
+            generation: write.generation,
+            persisted: write.persisted,
+            documents,
+          })
+        }
+      }
+      assertNotAborted(signal)
       if (this._worker !== undefined) {
         try {
-          const workerPersistedChanges: WorkerPersistedReplacement[] = persistentChanges.map((entry) => {
+          const workerPersistedChanges: WorkerPersistedReplacement[] = []
+          for (const entry of persistentChanges) {
             if (entry.loaded === undefined) throw new Error(`missing loaded revision for session "${entry.header.id}"`)
-            return {
+            workerPersistedChanges.push({
               id: entry.loaded.header.id,
               headerBindings: headerBindings(entry.loaded.header, entry.loaded.inheritedEventCount),
               revision: entry.revision,
               generation: nextMainGeneration,
-              documents: entry.loaded.documents(),
-            }
-          })
-          const workerLiveWrites: WorkerLiveWrite[] = liveWrites.map((write) => {
+              documents: await entry.loaded.documents(),
+            })
+          }
+          const workerLiveWrites: WorkerLiveWrite[] = resolvedLiveWrites.map((write) => {
             if (write.kind === 'append') {
-              const live = write.entry.live
-              if (live === undefined) throw new Error(`missing live append proof for session "${write.entry.header.id}"`)
               return {
                 kind: 'append',
                 id: write.entry.header.id,
                 fingerprint: write.entry.fingerprint,
                 persisted: write.persisted,
                 generation: write.generation,
-                documents: live.appendedDocuments(write.fromIndex),
+                documents: write.documents,
               }
             }
             if (write.kind === 'metadata') {
@@ -607,7 +639,7 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
               fingerprint: write.entry.fingerprint,
               persisted: write.persisted,
               generation: write.generation,
-              documents: write.entry.documents(),
+              documents: write.documents,
             }
           })
           await waitWithAbort(this._worker.commitReconcile({
@@ -628,6 +660,12 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
           )
         }
       } else {
+        const persistedDocs = new Map<ObservedPersistedSession, readonly SessionEventSearchDocument[]>()
+        for (const entry of persistentChanges) {
+          /* v8 ignore next -- observation loads every entry whose revision differs */
+          if (entry.loaded === undefined) throw new Error(`missing loaded revision for session "${entry.header.id}"`)
+          persistedDocs.set(entry, await entry.loaded.documents())
+        }
         const db = this._requireDb()
         let began = false
         try {
@@ -637,19 +675,19 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
           for (const entry of persistentChanges) {
             /* v8 ignore next -- observation loads every entry whose revision differs */
             if (entry.loaded === undefined) throw new Error(`missing loaded revision for session "${entry.header.id}"`)
-            this._replacePersistedSession(entry.loaded, entry.revision, nextMainGeneration)
+            this._replacePersistedSession(entry.loaded, entry.revision, nextMainGeneration, persistedDocs.get(entry) ?? [])
           }
           if (persistentChanges.length > 0 || persistentDeletes.length > 0) {
             db.prepare('UPDATE search_state SET global_generation = ? WHERE singleton = 1').run(nextMainGeneration)
           }
           for (const row of liveDeletes) this._deleteSession('live', row.id as SessionId)
-          for (const write of liveWrites) {
+          for (const write of resolvedLiveWrites) {
             if (write.kind === 'append') {
-              this._appendLiveSession(write.entry, write.fromIndex, write.generation, write.persisted)
+              this._appendLiveSession(write.entry, write.documents, write.generation, write.persisted)
             } else if (write.kind === 'metadata') {
               this._updateLiveSession(write.entry, write.generation, write.persisted)
             } else {
-              this._replaceLiveSession(write.entry, write.generation, write.persisted)
+              this._replaceLiveSession(write.entry, write.documents, write.generation, write.persisted)
             }
           }
           db.exec('COMMIT')
@@ -770,6 +808,7 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
     entry: ObservedSession,
     revision: SessionPersistenceRevision,
     generation: number,
+    documents: readonly SessionEventSearchDocument[],
   ): void {
     this._deleteSession('persisted', entry.header.id)
     const db = this._requireDb()
@@ -786,7 +825,7 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
       INSERT INTO persisted_docs (text, session_id, seq, type, time, surface, codepoint_length)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `)
-    for (const document of entry.documents()) {
+    for (const document of documents) {
       const text = sanitizeFtsText(document.text)
       insert.run(
         text,
@@ -800,7 +839,12 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
     }
   }
 
-  private _replaceLiveSession(entry: ObservedSession, generation: number, persisted: boolean): void {
+  private _replaceLiveSession(
+    entry: ObservedSession,
+    documents: readonly SessionEventSearchDocument[],
+    generation: number,
+    persisted: boolean,
+  ): void {
     this._deleteSession('live', entry.header.id)
     const db = this._requireDb()
     db.prepare(`
@@ -813,21 +857,18 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
       persisted ? 1 : 0,
       generation,
     )
-    this._insertLiveDocuments(entry.documents())
+    this._insertLiveDocuments(documents)
   }
 
   /** Extend one unchanged live lifecycle whose canonical surface has no replacement. */
   private _appendLiveSession(
     entry: ObservedSession,
-    fromIndex: SessionLogOffset,
+    documents: readonly SessionEventSearchDocument[],
     generation: number,
     persisted: boolean,
   ): void {
-    const live = entry.live
-    /* v8 ignore next -- appendedDocumentBoundary admits only live observations. */
-    if (live === undefined) throw new Error(`missing live append proof for session "${entry.header.id}"`)
     this._updateLiveSession(entry, generation, persisted)
-    this._insertLiveDocuments(live.appendedDocuments(fromIndex))
+    this._insertLiveDocuments(documents)
   }
 
   /** Refresh one live row without rewriting its unchanged FTS documents. */
@@ -1111,19 +1152,17 @@ function observeLive(session: Session): ObservedSession {
     header: session.header,
     inheritedEventCount: session.inheritedEventCount,
     fingerprint,
-    documents: () => buildSessionEventSearchDocuments(
+    documents: async () => buildSessionEventSearchDocuments(
       session.id,
-      // oxlint-disable-next-line typescript/no-deprecated -- Existing live Session history read; migration deferred.
-      session.snapshotEvents(makeSessionLogOffset(0), eventCount),
+      await session.readEvents(makeSessionLogOffset(0), eventCount),
     ),
     live: {
       sourceIdentity,
       eventCount,
       replaceGeneration,
-      appendedDocuments: fromIndex => buildAppendedSessionEventSearchDocuments(
+      appendedDocuments: async fromIndex => buildAppendedSessionEventSearchDocuments(
         session.id,
-        // oxlint-disable-next-line typescript/no-deprecated -- Existing live Session history read; migration deferred.
-        session.snapshotEvents(fromIndex, eventCount),
+        await session.readEvents(fromIndex, eventCount),
       ),
     },
   }

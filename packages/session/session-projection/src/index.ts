@@ -376,6 +376,12 @@ interface ViewEntry {
    */
   readonly viewedCheckpoints: WeakMap<ProjectionCheckpointRow, ViewedCheckpointEntry>
   /**
+   * Validated wire views cached per immutable raw object returned by `wire.view(state)`.
+   * Avoids re-running Zod deep validation and cloning on every live `getProjections()` or
+   * `projectionPage` read for large immutable views such as `turnOutline` and `subagentCatalog`.
+   */
+  readonly viewedRawValues: WeakMap<object, unknown>
+  /**
    * Live registrants sharing this unit. `0` marks a released predecessor: only
    * `checkpoint()` reads its cells through the registry, while a retained handle
    * read can still advance them.
@@ -584,7 +590,13 @@ export class SessionProjectionRegistry extends Service {
       // handle's thenable. A `stateVersion` conflict throws here, before the view table moves.
       state = this.ctx.sessionData.register(definition)
       if (existing === undefined || existing.refs === 0) {
-        registration = { def: erased, cells: new WeakMap(), viewedCheckpoints: new WeakMap(), refs: 1 }
+        registration = {
+          def: erased,
+          cells: new WeakMap(),
+          viewedCheckpoints: new WeakMap(),
+          viewedRawValues: new WeakMap(),
+          refs: 1,
+        }
         this.viewCells.set(key, registration)
         this.summaryKeySet = undefined
         this.liveKeySet = undefined
@@ -1238,7 +1250,7 @@ export class SessionProjectionRegistry extends Service {
           if (observed) {
             views[1] = wire.view(state)
             if (!Object.is(views[0], views[1])) {
-              const value = wire.viewSchema.parse(views[1])
+              const value = this.parseWireView(registration, wire, views[1])
               changes.push({ key, val: value })
               for (const listener of this.listeners) {
                 listener(session, key, value, event.seq)
@@ -1275,12 +1287,27 @@ export class SessionProjectionRegistry extends Service {
     return false
   }
 
-  /** Return one schema-validated wire value. */
+  /** Return one schema-validated wire value, reusing cached parses for identical raw view objects. */
   private viewCell(registration: ViewEntry, state: unknown): unknown {
     const wire = registration.def.wire
     /* v8 ignore next -- every caller filters to units with wire before calling viewCell. */
     if (wire === undefined) throw new Error(`session projection ${JSON.stringify(registration.def.key)} has no wire view`)
-    return wire.viewSchema.parse(wire.view(state))
+    return this.parseWireView(registration, wire, wire.view(state))
+  }
+
+  /** Validate one raw wire view, caching object results weakly by raw reference. */
+  private parseWireView(
+    registration: ViewEntry,
+    wire: NonNullable<ErasedDefinition['wire']>,
+    raw: unknown,
+  ): unknown {
+    if (raw !== null && typeof raw === 'object') {
+      if (registration.viewedRawValues.has(raw)) return registration.viewedRawValues.get(raw)
+      const parsed = wire.viewSchema.parse(raw)
+      registration.viewedRawValues.set(raw, parsed)
+      return parsed
+    }
+    return wire.viewSchema.parse(raw)
   }
 }
 

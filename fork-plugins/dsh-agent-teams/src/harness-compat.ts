@@ -378,7 +378,9 @@ export function findOwnSessionEvent(
   options: { order?: 'oldest' | 'newest'; fromSeq?: number } = {},
 ): SessionEvent | undefined {
   const { order = 'oldest', fromSeq = 0 } = options
-  const start = Math.max(session.inheritedEventCount, fromSeq)
+  const rawResidentBase = (session as { firstResidentSeq?: unknown }).firstResidentSeq
+  const residentBase = typeof rawResidentBase === 'number' ? rawResidentBase : 0
+  const start = Math.max(session.inheritedEventCount, fromSeq, residentBase)
   const end = session.seq
   const search = (events: readonly SessionEvent[]) => {
     if (order === 'oldest') return events.find(matches)

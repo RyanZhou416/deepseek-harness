@@ -347,6 +347,7 @@ export interface BuildForkCreationResult {
  * @param source - fork source data.
  * @param childId - identity of the new child Session.
  * @param options - fork point and child header fields.
+ * @param preloadedEvents - optional pre-read prefix covering `[0, at + 1)` so windowed sources need not materialize.
  * @returns what the `sessionData` service creates the child from.
  * @throws {@link SessionForkError} with code `INVALID_BOUNDARY` when `at` is not an event of `source`.
  */
@@ -354,10 +355,11 @@ export function buildForkCreation(
   source: ReadonlySessionData,
   childId: SessionId,
   options: SessionForkOptions,
+  preloadedEvents?: readonly SessionEvent[],
 ): BuildForkCreationResult {
   const { at, meta } = options
   // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
-  const events = source.snapshotEvents()
+  const events = preloadedEvents ?? source.snapshotEvents()
   if (at >= events.length) {
     throw new SessionForkError(
       `fork boundary ${at} does not exist in session "${source.header.id}" (last seq: ${events.at(-1)?.seq ?? 'none'})`,

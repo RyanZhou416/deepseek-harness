@@ -40,7 +40,7 @@ export interface BinaryImagePayload {
 
 interface WorkerJobMessage {
   readonly id: number
-  readonly op: 'read-file' | 'render-preview' | 'prepare-image' | 'read-request-image'
+  readonly op: 'prewarm' | 'read-file' | 'render-preview' | 'prepare-image' | 'read-request-image'
   readonly path?: string
   readonly cachePath?: string
   readonly maxBytes?: number
@@ -165,7 +165,7 @@ async function handleRenderPreview(msg) {
   const out = await sharp(msg.path, { failOn: 'none', limitInputPixels: false })
     .rotate()
     .resize({ width: msg.maxWidth, withoutEnlargement: true })
-    .webp({ quality: msg.quality || 82, effort: 2 })
+    .webp({ quality: msg.quality || 82, effort: 0 })
     .toBuffer();
   if (typeof msg.originalBytes === 'number' && out.byteLength >= msg.originalBytes) {
     const err = new Error('preview not smaller than source');
@@ -204,6 +204,11 @@ async function handleReadRequestImage(msg) {
 
 parentPort.on('message', async (msg) => {
   try {
+    if (msg.op === 'prewarm') {
+      getSharp();
+      parentPort.postMessage({ id: msg.id, ok: true, buffer: new ArrayBuffer(0) });
+      return;
+    }
     if (msg.op === 'prepare-image') {
       const { buffer, meta } = await handlePrepareImage(msg);
       parentPort.postMessage({ id: msg.id, ok: true, buffer, meta }, [buffer]);
@@ -474,6 +479,14 @@ export class ImagePreviewWorkerPool {
       // Any preview generation failure falls back cleanly to original bytes.
       return undefined
     }
+  }
+
+  /** Pre-spawn one idle worker and load `sharp` off the main thread so the first image hits a warm pool. */
+  prewarm(): void {
+    if (this.disposed || this.workers.length > 0) return
+    void this.dispatch({ op: 'prewarm' }).catch(() => {
+      // Best-effort warmup; real requests retry worker creation cleanly.
+    })
   }
 
   private getMemoryCache(key: string): Uint8Array | undefined {

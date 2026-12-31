@@ -415,25 +415,42 @@ it('reports a non-Error rejection through the retry control', async () => {
 })
 
 it('uses downscaled /api/attachment thumbnails inline, keeps originals for lightbox, and falls back + retries on error', async () => {
-  const baseUrl = `http://127.0.0.1:3080/api/attachment?id=${encodeURIComponent(attachment.attachmentId)}&type=image%2Fpng`
-  const load = Object.assign(vi.fn(async () => baseUrl), { peek: () => baseUrl })
-  const view = render(<MessageImage
-    getTriggerProps={contextMenuHook()().getTriggerProps} fileDrag={fileDrag} image={{ attachment }} load={load} variant="single" labels={labels} />)
-  const img = view.getByAltText('history.png') as HTMLImageElement
-  expect(new URL(img.src).searchParams.get('w')).toBe('512')
+  const preloads: Array<{ src: string; onload: (() => void) | null; onerror: (() => void) | null }> = []
+  class FakeImage {
+    src = ''
+    decoding = ''
+    onload: (() => void) | null = null
+    onerror: (() => void) | null = null
+    constructor() { preloads.push(this) }
+  }
+  vi.stubGlobal('Image', FakeImage)
+  try {
+    const baseUrl = `http://127.0.0.1:3080/api/attachment?id=${encodeURIComponent(attachment.attachmentId)}&type=image%2Fpng`
+    const load = Object.assign(vi.fn(async () => baseUrl), { peek: () => baseUrl })
+    const view = render(<MessageImage
+      getTriggerProps={contextMenuHook()().getTriggerProps} fileDrag={fileDrag} image={{ attachment }} load={load} variant="single" labels={labels} />)
+    const img = view.getByAltText('history.png') as HTMLImageElement
+    expect(new URL(img.src).searchParams.get('w')).toBe('512')
 
-  // Clicking opens the full lossless original without ?w=.
-  fireEvent.click(view.getByRole('button', { name: 'history.png，点击查看原图' }))
-  const lightboxImg = view.getByRole('dialog').querySelector('img') as HTMLImageElement
-  expect(new URL(lightboxImg.src).searchParams.get('w')).toBeNull()
-  fireEvent.click(view.getByRole('button', { name: '关闭原图预览' }))
+    // Clicking opens immediately with the cached thumbnail placeholder, then upgrades to the lossless original.
+    fireEvent.click(view.getByRole('button', { name: 'history.png，点击查看原图' }))
+    const lightboxImg = view.getByRole('dialog').querySelector('img') as HTMLImageElement
+    expect(new URL(lightboxImg.src).searchParams.get('w')).toBe('512')
+    expect(preloads).toHaveLength(1)
+    expect(new URL(preloads[0]!.src).searchParams.get('w')).toBeNull()
+    act(() => { preloads[0]?.onload?.() })
+    expect(new URL(lightboxImg.src).searchParams.get('w')).toBeNull()
+    fireEvent.click(view.getByRole('button', { name: '关闭原图预览' }))
 
-  // Thumbnail error falls back to full original URL; full URL error reveals Retry control.
-  fireEvent.error(img)
-  expect(new URL((view.getByAltText('history.png') as HTMLImageElement).src).searchParams.get('w')).toBeNull()
-  fireEvent.error(view.getByAltText('history.png'))
-  const retry = view.getByRole('button', { name: labels.loadFailed })
-  fireEvent.click(retry)
-  const retriedImg = view.getByAltText('history.png') as HTMLImageElement
-  expect(new URL(retriedImg.src).searchParams.get('retry')).toBe('1')
+    // Thumbnail error falls back to full original URL; full URL error reveals Retry control.
+    fireEvent.error(img)
+    expect(new URL((view.getByAltText('history.png') as HTMLImageElement).src).searchParams.get('w')).toBeNull()
+    fireEvent.error(view.getByAltText('history.png'))
+    const retry = view.getByRole('button', { name: labels.loadFailed })
+    fireEvent.click(retry)
+    const retriedImg = view.getByAltText('history.png') as HTMLImageElement
+    expect(new URL(retriedImg.src).searchParams.get('retry')).toBe('1')
+  } finally {
+    vi.unstubAllGlobals()
+  }
 })

@@ -1189,8 +1189,27 @@ const subagentDescriptorScan = new WeakMap<Agent['session'], {
 /** Harness treats the first descriptor in the child's own log as authoritative. */
 function ownSubagentDescriptor(agent: Agent) {
   const { session } = agent
+  // Root sessions never carry a subagent descriptor; skipping the scan avoids
+  // triggering synchronous prefix materialization on large windowed root logs.
+  if (session.header?.parentSession === undefined && (session.header?.delegationDepth ?? 0) === 0) {
+    return undefined
+  }
+  // Prefer the already-folded subagent identity projection when available.
+  const projected = (session as {
+    readonlyView?: () => { getState?: (key: string) => { value?: unknown; meta?: { error?: boolean } } | undefined }
+  }).readonlyView?.().getState?.('subagent')
+  if (projected !== undefined && projected.meta?.error !== true && projected.value !== undefined) {
+    const identity = (projected.value as { identity?: { label?: string } }).identity
+    if (identity !== undefined && typeof identity.label === 'string') {
+      return { label: identity.label } as ReturnType<typeof foldSubagentDescriptor>
+    }
+  }
   const prior = subagentDescriptorScan.get(session)
-  const event = prior?.event ?? findOwnSessionEvent(session, entry => entry.type === 'subagent/descriptor', { fromSeq: prior?.through })
+  const rawResidentBase = (session as { firstResidentSeq?: unknown }).firstResidentSeq
+  const residentBase = typeof rawResidentBase === 'number' ? rawResidentBase : 0
+  const event = prior?.event ?? findOwnSessionEvent(session, entry => entry.type === 'subagent/descriptor', {
+    fromSeq: Math.max(prior?.through ?? 0, residentBase),
+  })
   // Session history is append-only. After exhausting an own prefix, resume the
   // scan at newly appended events, and retain the first descriptor once seen.
   if (typeof session.seq === 'number') subagentDescriptorScan.set(session, { through: session.seq, event })

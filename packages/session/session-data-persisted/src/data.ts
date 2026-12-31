@@ -4,7 +4,7 @@
  * @module @deepseek-ai/dsh-session-data-persisted/data
  */
 
-import { SessionLogOffset } from '@deepseek-ai/dsh-session'
+import { adoptSessionEvent, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { CheckSessionLogResult, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { buildForkCreation, ReadonlyArraySessionData } from '@deepseek-ai/dsh-session-data'
 import type { SessionData, SessionDataService, SessionDataWindow, SessionForkOptions } from '@deepseek-ai/dsh-session-data'
@@ -102,11 +102,59 @@ export class ReadonlyPersistedSessionData extends ReadonlyArraySessionData {
   }
 
   /**
+   * Read an arbitrary contiguous event range without materializing a trimmed
+   * resident prefix into in-memory `events` or `Session.log`. Pre-window
+   * events are read asynchronously from the owned persistence handle and
+   * combined with any overlapping resident tail, leaving `firstResidentSeq`
+   * unchanged so callers never bloat live-session V8 heap residency.
+   * @param fromSeq - inclusive start sequence (default 0).
+   * @param toSeqExclusive - exclusive end sequence (default current `seq`).
+   * @returns frozen event slice over `[fromSeq, toSeqExclusive)`.
+   */
+  override async readEvents(
+    fromSeq: SessionLogOffset = SessionLogOffset(0),
+    toSeqExclusive: SessionLogOffset = this.seq,
+  ): Promise<readonly SessionEvent[]> {
+    const end = SessionLogOffset(Math.min(toSeqExclusive, this.seq))
+    if (fromSeq >= end) return Object.freeze([])
+    const residentBase = this.firstResidentSeq
+    const handle = this.handle
+    if (fromSeq >= residentBase || handle === undefined) {
+      // oxlint-disable-next-line typescript/no-deprecated -- Resident-only slice; never triggers materializePrefix().
+      return this.snapshotEvents(fromSeq, end)
+    }
+    const preEnd = Math.min(end, residentBase)
+    const needed = preEnd - fromSeq
+    const stored = await handle.read(fromSeq, needed)
+    if (stored.events.length !== needed) {
+      throw new Error(
+        `session "${this.header.id}" persisted read [${String(fromSeq)}, ${String(preEnd)}) returned ${String(stored.events.length)} events; expected ${String(needed)}`,
+      )
+    }
+    const prefix = stored.events.map((source, offset) => {
+      const event = adoptSessionEvent(source)
+      if (event.seq !== fromSeq + offset) {
+        throw new Error(
+          `session "${this.header.id}" persisted event at offset ${String(offset)} has seq ${String(event.seq)}; expected ${String(fromSeq + offset)}`,
+        )
+      }
+      return event
+    })
+    if (end <= residentBase) return Object.freeze(prefix)
+    // oxlint-disable-next-line typescript/no-deprecated -- Resident-only tail; fromSeq === residentBase never triggers materializePrefix().
+    const tail = this.snapshotEvents(residentBase, end)
+    return Object.freeze([...prefix, ...tail])
+  }
+
+  /**
    * Create the fork child through the bound `sessionData` service's `create`; the child binds that same service.
+   * Reads the parent prefix asynchronously so a windowed parent never materializes its trimmed prefix into RAM.
    * @throws `HarnessError` with code `SESSION_DATA_SERVICE_UNAVAILABLE` when the bound service has expired; nothing is stored then.
    */
   override async fork(childId: SessionId, options: SessionForkOptions): Promise<SessionData> {
-    const { header, options: creation } = buildForkCreation(this, childId, options)
+    const limit = SessionLogOffset(Math.min(options.at + 1, this.seq))
+    const preloaded = await this.readEvents(SessionLogOffset(0), limit)
+    const { header, options: creation } = buildForkCreation(this, childId, options, preloaded)
     return await this.service.create(header, creation)
   }
 

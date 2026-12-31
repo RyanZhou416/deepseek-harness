@@ -520,7 +520,7 @@ export abstract class SessionQueryEngine extends Service {
       // cut and its bounded neighbors are detached directly. Reading through a
       // corpus load here would deep-clone the complete log for one window.
       signal?.throwIfAborted()
-      return this._liveEventWindow(sessionId, live, seq, before, after)
+      return await this._liveEventWindow(sessionId, live, seq, before, after)
     }
     const loaded = await this._corpus.load(sessionId, signal)
     signal?.throwIfAborted()
@@ -559,16 +559,14 @@ export abstract class SessionQueryEngine extends Service {
    * @throws {@link SessionQueryError} with code `SESSION_QUERY_EVENT_NOT_FOUND`
    *   when the log has no event at `seq`.
    */
-  private _liveEventWindow(
+  private async _liveEventWindow(
     sessionId: SessionId,
     session: Session,
     seq: SessionSeqType,
     before: number,
     after: number,
-  ): SessionEventWindow {
-    // oxlint-disable-next-line typescript/no-deprecated -- Bounded live read: only the requested window is detached.
-    const target = session.eventAt(seq)
-    if (target === undefined || target.seq !== seq) {
+  ): Promise<SessionEventWindow> {
+    if (seq >= session.seq) {
       throw new SessionQueryError(
         `session "${sessionId}" has no event at seq ${seq}`,
         'SESSION_QUERY_EVENT_NOT_FOUND',
@@ -576,11 +574,20 @@ export abstract class SessionQueryEngine extends Service {
     }
     const startSeq = SessionSeq(Math.max(0, seq - before))
     const endSeq = SessionSeq(Math.min(session.seq - 1, seq + after))
+    // Resident-only slices stay synchronous; pre-window slices read asynchronously
+    // via `readEvents()` so trimmed live logs never trigger `materializePrefix()`.
+    const window = startSeq >= session.firstResidentSeq
+      // oxlint-disable-next-line typescript/no-deprecated -- Resident-only bounded slice; never materializes prefix.
+      ? session.snapshotEvents(SessionLogOffset(startSeq), SessionLogOffset(endSeq + 1))
+      : await session.readEvents(SessionLogOffset(startSeq), SessionLogOffset(endSeq + 1))
+    const target = window[seq - startSeq]
+    if (target === undefined || target.seq !== seq) {
+      throw new SessionQueryError(
+        `session "${sessionId}" has no event at seq ${seq}`,
+        'SESSION_QUERY_EVENT_NOT_FOUND',
+      )
+    }
     const targetSnapshot = snapshotSessionEvent(target)
-    // Bounded live read: slice the requested window out of the log instead of
-    // materializing the complete event array.
-    // oxlint-disable-next-line typescript/no-deprecated -- see above
-    const window = session.snapshotEvents(SessionLogOffset(startSeq), SessionLogOffset(endSeq + 1))
     return {
       session: structuredClone(session.header),
       inheritedEventCount: session.inheritedEventCount,
