@@ -704,3 +704,51 @@ test('durable UsageStore hydrates startup cache for passive Claude and persists 
   tracker.invalidate('claude', 'a1')
   assert.equal(saved.has('claude/a1'), false)
 })
+
+test('passive multi-provider mode: cold plain reads make zero calls and Codex passive snapshots update cache', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 })
+  let calls = 0
+  const tracker = new PoolUsageTracker(
+    () => async () => {
+      calls += 1
+      return {
+        supported: true,
+        plan: 'plus',
+        windows: [{ kind: 'session', usedPercent: 55 }],
+        resetCredits: [{ id: 'rc-1', expiresAt: 1_800_900_000_000 }],
+      }
+    },
+    5 * 60_000,
+    { passiveProviders: new Set<ProviderId>(['codex', 'claude', 'grok', 'cursor']) },
+  )
+
+  // Cold plain reads across all providers never hit upstream usage endpoints.
+  for (const provider of ['codex', 'claude', 'grok', 'cursor'] as const) {
+    const cold = await tracker.displaySnapshotFor(provider, 'a1', false)
+    assert.equal(cold.supported, true)
+    assert.deepEqual(cold.windows, [])
+  }
+  assert.equal(calls, 0)
+
+  // Manual refresh populates resetCredits & plan.
+  const manual = await tracker.displaySnapshotFor('codex', 'a1', true)
+  assert.equal(calls, 1)
+  assert.equal(manual.plan, 'plus')
+  assert.equal(manual.resetCredits?.length, 1)
+
+  // Passive Codex response headers update windows & credits while preserving resetCredits.
+  t.mock.timers.tick(5_000)
+  const passive = tracker.observePassiveSnapshot('codex', 'a1', {
+    supported: true,
+    windows: [
+      { kind: 'session', usedPercent: 100, durationMs: 5 * 60 * 60_000 },
+      { kind: 'weekly', usedPercent: 40, durationMs: 7 * 24 * 60 * 60_000 },
+    ],
+    credits: { hasCredits: true, unlimited: false, balance: '9.50' },
+  }, Date.now())
+  assert.equal(passive?.plan, 'plus')
+  assert.equal(passive?.resetCredits?.length, 1)
+  assert.equal(passive?.credits?.balance, '9.50')
+  assert.equal((await tracker.quotaFor(CODEX_MEMBER)).creditFunded, true)
+  assert.equal(calls, 1, 'passive Codex observation and quotaFor never poll wham/usage')
+})

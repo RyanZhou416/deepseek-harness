@@ -11,6 +11,7 @@
  * over time converges on every window hitting zero right at its reset.
  */
 
+import { LlmError } from '@deepseek-ai/dsh-llm'
 import { isMissingOrInvalidCredential, OAuthEndpointError } from './common.js'
 import type { ProviderUsage, UsageFailureReason, UsageWindow } from './common.js'
 import type { ProviderId } from '../auth/store.js'
@@ -128,6 +129,8 @@ export interface PoolUsageTrackerOptions {
   readonly passiveProviders?: ReadonlySet<ProviderId>
   /** Optional durable cache store for seeding last-known readings and cooldowns across restarts. */
   readonly store?: UsageStore
+  /** Optional local-only login check so cold passive reads still reject logged-out accounts without network I/O. */
+  readonly hasSession?: (provider: ProviderId, account: string) => Promise<boolean>
 }
 
 /** Active cooldown on the upstream usage endpoint itself, kept separate from passive snapshots. */
@@ -155,6 +158,7 @@ export class PoolUsageTracker {
   private readonly fetchCooldowns = new Map<string, EndpointCooldown>()
   private readonly passiveProviders: ReadonlySet<ProviderId>
   private readonly store: UsageStore | undefined
+  private readonly hasSession: ((provider: ProviderId, account: string) => Promise<boolean>) | undefined
 
   constructor(
     private readonly fetcherFor: (provider: ProviderId, account: string) => (() => Promise<ProviderUsage>) | undefined,
@@ -163,17 +167,63 @@ export class PoolUsageTracker {
   ) {
     this.passiveProviders = options?.passiveProviders ?? new Set<ProviderId>()
     this.store = options?.store
+    this.hasSession = options?.hasSession
     if (this.store !== undefined) this.hydrateFromStore(this.store)
+  }
+
+  /**
+   * Merge passive inference response-header quota telemetry into an account's
+   * cached usage snapshot without hitting its active usage endpoint. Preserves
+   * model-scoped windows (e.g. Claude `Fable`/`Sonnet`), `plan`, `credits`,
+   * and `resetCredits` when omitted by the passive reading, while refreshing
+   * account-wide `session`/`weekly` windows. Any live usage-endpoint 429
+   * cooldown stays tracked in `fetchCooldowns` so a subsequent manual click
+   * still respects it.
+   * @param provider - provider route that answered the inference request.
+   * @param account - canonical account key.
+   * @param incoming - passive snapshot parsed from inference response headers.
+   * @param observedAt - observation epoch milliseconds.
+   * @returns the merged snapshot when usable telemetry was observed, else `undefined`.
+   */
+  observePassiveSnapshot(
+    provider: ProviderId,
+    account: string,
+    incoming: ProviderUsage,
+    observedAt: number = Date.now(),
+  ): ProviderUsage | undefined {
+    const incomingWindows = incoming.windows ?? []
+    if (!incoming.supported || (incomingWindows.length === 0 && incoming.credits === undefined)) {
+      return undefined
+    }
+    const at = Number.isFinite(observedAt) ? observedAt : Date.now()
+    const key = `${provider}/${account}`
+    const prior = this.entries.get(key)
+    const priorObservedAt = prior?.snapshot !== undefined
+      ? (prior.fetchedAt ?? prior.at)
+      : prior?.lastSnapshotAt
+    if (prior?.snapshot !== undefined && priorObservedAt !== undefined && Number.isFinite(priorObservedAt) && priorObservedAt > at) {
+      return undefined
+    }
+    const base = prior?.snapshot ?? prior?.lastSnapshot
+    const mergedWindows = incomingWindows.length > 0
+      ? mergePassiveWindows(base?.windows ?? [], incomingWindows)
+      : (base?.windows ?? [])
+    const merged: ProviderUsage = {
+      ...(base ?? { supported: true }),
+      supported: true,
+      windows: mergedWindows,
+      ...(incoming.plan === undefined ? {} : { plan: incoming.plan }),
+      ...(incoming.credits === undefined ? {} : { credits: incoming.credits }),
+    }
+    this.entries.set(key, { snapshot: merged, at, fetchedAt: at })
+    this.persistSnapshot(provider, account, merged, at)
+    return merged
   }
 
   /**
    * Merge passive Claude `anthropic-ratelimit-unified-*` inference response
    * headers into the account's cached usage snapshot without hitting
-   * `/api/oauth/usage`. Preserves model-scoped windows (e.g. `Fable`,
-   * `Sonnet`), `plan`, and `credits` from any prior snapshot while refreshing
-   * account-wide `5h`/`7d` windows. Any live `/api/oauth/usage` 429 cooldown
-   * stays tracked in `fetchCooldowns` so a subsequent manual click still
-   * respects it.
+   * `/api/oauth/usage`.
    * @param account - canonical Claude account key.
    * @param state - parsed `anthropic-ratelimit-unified-*` response headers.
    * @returns the merged snapshot when at least one `5h`/`7d` utilization was observed, else `undefined`.
@@ -181,24 +231,12 @@ export class PoolUsageTracker {
   observeClaudeRateLimit(account: string, state: UnifiedRateLimitState): ProviderUsage | undefined {
     const incoming = claudePassiveWindows(state)
     if (incoming.length === 0) return undefined
-    const observedAt = Number.isFinite(state.observedAt) ? state.observedAt : Date.now()
-    const key = `claude/${account}`
-    const prior = this.entries.get(key)
-    const priorObservedAt = prior?.snapshot !== undefined
-      ? (prior.fetchedAt ?? prior.at)
-      : prior?.lastSnapshotAt
-    if (prior?.snapshot !== undefined && priorObservedAt !== undefined && Number.isFinite(priorObservedAt) && priorObservedAt > observedAt) {
-      return undefined
-    }
-    const base = prior?.snapshot ?? prior?.lastSnapshot
-    const merged: ProviderUsage = {
-      ...(base ?? { supported: true }),
-      supported: true,
-      windows: mergePassiveClaudeWindows(base?.windows ?? [], incoming),
-    }
-    this.entries.set(key, { snapshot: merged, at: observedAt, fetchedAt: observedAt })
-    this.persistSnapshot('claude', account, merged, observedAt)
-    return merged
+    return this.observePassiveSnapshot(
+      'claude',
+      account,
+      { supported: true, windows: incoming },
+      Number.isFinite(state.observedAt) ? state.observedAt : Date.now(),
+    )
   }
 
   /**
@@ -295,7 +333,13 @@ export class PoolUsageTracker {
     const interval = force ? options?.minForceIntervalMs : undefined
     const last = this.lastLimitedForceAt.get(key)
     const limited = interval !== undefined && last !== undefined && now - last < interval
-    if (passive && !force && entry !== undefined) {
+    if (passive && !force) {
+      if (entry === undefined) {
+        if (this.hasSession !== undefined && !(await this.hasSession(provider, account))) {
+          throw new LlmError(`${provider} is not logged in`, 'MISSING_CREDENTIAL')
+        }
+        return { supported: true, windows: [] }
+      }
       if (entry.snapshot !== undefined) return entry.snapshot
       if (entry.lastSnapshot !== undefined) return entry.lastSnapshot
       throw entry.error
@@ -667,8 +711,8 @@ function claudePassiveWindows(state: UnifiedRateLimitState): UsageWindow[] {
   return windows
 }
 
-/** Merge incoming account-wide Claude windows with existing windows, preserving model-scoped buckets. */
-function mergePassiveClaudeWindows(
+/** Merge incoming account-wide passive windows with existing windows, preserving model-scoped buckets. */
+function mergePassiveWindows(
   existing: readonly UsageWindow[],
   incoming: readonly UsageWindow[],
 ): UsageWindow[] {

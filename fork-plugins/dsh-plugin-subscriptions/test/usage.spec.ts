@@ -20,7 +20,7 @@ import type { RpcResult } from '../src/compat.js'
 process.env.DSH_HOME ??= mkdtempSync(join(tmpdir(), 'router-usage-test-'))
 
 // Imports after the env override so the store path resolves under the temp home.
-const { fetchCodexUsage, fetchCodexResetCredits } = await import('../src/providers/codex.js')
+const { fetchCodexUsage, fetchCodexResetCredits, parseCodexRateLimitHeaders } = await import('../src/providers/codex.js')
 const { fetchClaudeUsage } = await import('../src/providers/claude.js')
 const { fetchGrokUsage, grokTierName } = await import('../src/providers/grok.js')
 const plugin = await import('../src/index.js')
@@ -774,22 +774,28 @@ test('production path with pool.enabled=false: shares TTL, inflight, negative ca
     const listed = await llm.listModels('claude')
     assert.deepEqual(listed.map(m => m.id), ['claude-test'], 'pool.enabled=false must keep the extra tier out of the picker')
 
-    // 2. In-flight dedupe + telemetry: two concurrent cold reads trigger one upstream fetch and one observe().
+    // 2. Cold plain read never calls the upstream usage endpoint (manual-only + passive mode).
+    const coldPlain = await callUsage({})
+    assert.equal(coldPlain.ok, true)
+    assert.deepEqual((coldPlain.ok ? (coldPlain.value as ProviderUsage).windows : undefined), [])
+    assert.equal(usageFetches, 0, 'cold plain read must not poll upstream usage')
+
+    // 3. In-flight dedupe + telemetry: two concurrent manual refreshes share one upstream fetch and one observe().
     mode = 'hold'
     const obsBefore = observe.mock.callCount()
-    const first = callUsage({})
-    await Promise.race([started.promise, first.then(() => assert.fail('cold read did not call the provider'))])
-    const second = callUsage({})
+    const first = callUsage({ force: true })
+    await Promise.race([started.promise, first.then(() => assert.fail('manual refresh did not call the provider'))])
+    const second = callUsage({ force: true })
     await new Promise(resolve => setImmediate(resolve))
     mode = 'ok'
     release.resolve()
     const [r1, r2] = await Promise.all([first, second])
-    assert.equal(usageFetches, 1, 'concurrent reads share one in-flight fetch')
+    assert.equal(usageFetches, 1, 'concurrent manual refreshes share one in-flight fetch')
     assert.equal(r1.ok && r2.ok, true)
     assert.equal((r1.ok ? (r1.value as ProviderUsage).windows?.[0]?.usedPercent : -1), 15)
     assert.equal(observe.mock.callCount() - obsBefore, 1, 'telemetry observes the single upstream fetch')
 
-    // 3. Shared TTL cache: plain read reuses fresh snapshot with zero extra fetches or telemetry calls.
+    // 4. Shared cache: plain read reuses snapshot with zero extra fetches or telemetry calls.
     utilization = 25
     const cached = await callUsage({})
     assert.equal(cached.ok, true)
@@ -797,7 +803,7 @@ test('production path with pool.enabled=false: shares TTL, inflight, negative ca
     assert.equal(usageFetches, 1)
     assert.equal(observe.mock.callCount() - obsBefore, 1)
 
-    // 4. Server-side forced badge minimum (`resetPoolHealth: false`): first forces, second within 60s reuses cache.
+    // 5. Server-side rate-limited forced call (`resetPoolHealth: false`): first forces, second within 60s reuses cache.
     const badge1 = await callUsage({ force: true, resetPoolHealth: false })
     assert.equal(badge1.ok, true)
     assert.equal((badge1.ok ? (badge1.value as ProviderUsage).windows?.[0]?.usedPercent : -1), 25)
@@ -807,15 +813,15 @@ test('production path with pool.enabled=false: shares TTL, inflight, negative ca
     const badge2 = await callUsage({ force: true, resetPoolHealth: false })
     assert.equal(badge2.ok, true)
     assert.equal((badge2.ok ? (badge2.value as ProviderUsage).windows?.[0]?.usedPercent : -1), 25)
-    assert.equal(usageFetches, 2, 'forced badge click inside 60s does not re-hit provider even with pooling disabled')
+    assert.equal(usageFetches, 2, 'rate-limited force inside 60s does not re-hit provider even with pooling disabled')
 
-    // 5. Settings explicit manual force (`force: true`) bypasses fresh cache immediately.
+    // 6. Settings explicit manual force (`force: true`) bypasses fresh cache immediately.
     const manual = await callUsage({ force: true })
     assert.equal(manual.ok, true)
     assert.equal((manual.ok ? (manual.value as ProviderUsage).windows?.[0]?.usedPercent : -1), 35)
     assert.equal(usageFetches, 3, 'Settings manual force still bypasses fresh snapshot')
 
-    // 6. Negative cache after 429: subsequent plain and forced reads return fallback without re-hitting provider.
+    // 7. Negative cache after 429: subsequent plain and forced reads return fallback without re-hitting provider.
     mode = '429'
     const limited = await callUsage({ force: true })
     assert.equal(limited.ok, true, 'prior snapshot is preserved as fallback on 429')
@@ -829,7 +835,7 @@ test('production path with pool.enabled=false: shares TTL, inflight, negative ca
     assert.equal(freshness(duringCooldownPlain).refreshFailed, true)
     assert.equal(usageFetches, 4, 'active 429 negative-cache cooldown blocks plain, badge, and manual retries')
 
-    // 7. Auth invalidation clears the cache/cooldown so a fresh login immediately re-fetches.
+    // 8. Auth invalidation clears the cache/cooldown so a fresh login stays quiet on plain read and fetches on manual refresh.
     mode = 'ok'
     utilization = 45
     const logoutRes = await fake.handler('logout', { provider: 'claude', account: 'a1' }, new AbortController().signal)
@@ -837,11 +843,16 @@ test('production path with pool.enabled=false: shares TTL, inflight, negative ca
     await saveAccountSession('claude', 'a1', {
       accessToken: 'at-1-new', refreshToken: 'rt-1-new', expiresAt: far, scopes: 'user:profile', emailAddress: 'a1@example.com',
     })
-    const afterAuth = await callUsage({})
-    assert.equal(afterAuth.ok, true)
-    assert.equal((afterAuth.ok ? (afterAuth.value as ProviderUsage).windows?.[0]?.usedPercent : -1), 45)
-    assert.equal(freshness(afterAuth).refreshFailed, false)
-    assert.equal(usageFetches, 5, 'auth invalidation dropped the cooldown and fetched fresh usage')
+    const afterAuthPlain = await callUsage({})
+    assert.equal(afterAuthPlain.ok, true)
+    assert.deepEqual((afterAuthPlain.ok ? (afterAuthPlain.value as ProviderUsage).windows : undefined), [])
+    assert.equal(usageFetches, 4, 'fresh login plain read still avoids automatic upstream polling')
+
+    const afterAuthManual = await callUsage({ force: true })
+    assert.equal(afterAuthManual.ok, true)
+    assert.equal((afterAuthManual.ok ? (afterAuthManual.value as ProviderUsage).windows?.[0]?.usedPercent : -1), 45)
+    assert.equal(freshness(afterAuthManual).refreshFailed, false)
+    assert.equal(usageFetches, 5, 'auth invalidation dropped the cooldown so manual refresh fetches fresh usage')
   } finally {
     await runtime.dispose()
     globalThis.fetch = originalFetch
@@ -849,4 +860,29 @@ test('production path with pool.enabled=false: shares TTL, inflight, negative ca
     else process.env.DSH_HOME = previousHome
     await rm(home, { recursive: true, force: true })
   }
+})
+
+test('parseCodexRateLimitHeaders extracts primary/secondary windows, credits, and plan from Codex response headers', () => {
+  const now = 1_800_000_000_000
+  const headers = new Headers({
+    'x-codex-primary-used-percent': '24',
+    'x-codex-primary-window-minutes': '300',
+    'x-codex-primary-reset-at': '1800018000',
+    'x-codex-secondary-used-percent': '61',
+    'x-codex-secondary-window-minutes': '10080',
+    'x-codex-secondary-reset-after-seconds': '86400',
+    'x-codex-credits-has-credits': 'true',
+    'x-codex-credits-unlimited': 'false',
+    'x-codex-credits-balance': '12.50',
+    'x-codex-plan-type': 'pro',
+  })
+  const parsed = parseCodexRateLimitHeaders(headers, now)
+  assert.ok(parsed !== undefined)
+  assert.equal(parsed.plan, 'pro')
+  assert.deepEqual(parsed.credits, { hasCredits: true, unlimited: false, balance: '12.50' })
+  assert.deepEqual(parsed.windows, [
+    { kind: 'session', usedPercent: 24, durationMs: 5 * 60 * 60_000, resetsAt: 1_800_018_000_000 },
+    { kind: 'weekly', usedPercent: 61, durationMs: 7 * 24 * 60 * 60_000, resetsAt: now + 86_400_000 },
+  ])
+  assert.equal(parseCodexRateLimitHeaders(new Headers(), now), undefined)
 })

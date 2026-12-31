@@ -1850,6 +1850,10 @@ export function apply(ctx: Context, config: Config): void {
             sessionId !== undefined
             && selectedSpeed(sessionId, model) === 'fast'
             && adapter.supportsFastTier(model),
+          usageObserverFor: (account) => (snapshot, observedAt) => {
+            const merged = poolUsage?.observePassiveSnapshot('codex', account, snapshot, observedAt)
+            if (merged !== undefined) trackUsage('codex', account, merged, observedAt)
+          },
         })
         codexAdapter = adapter
         adapters.set('codex', adapter)
@@ -2427,8 +2431,9 @@ export function apply(ctx: Context, config: Config): void {
       fetcher(account, AbortSignal.timeout(POOL_USAGE_TIMEOUT_MS))
   }
   poolUsage = new PoolUsageTracker(usageFetcherFor, undefined, {
-    passiveProviders: new Set<ProviderId>(['claude']),
+    passiveProviders: new Set<ProviderId>(PROVIDER_IDS),
     store: fileUsageStore,
+    hasSession: (provider, account) => accountTokens.get(provider)?.hasSession(account) ?? Promise.resolve(false),
   })
 
   // Each catalog model keeps its picker identity. A single eligible account

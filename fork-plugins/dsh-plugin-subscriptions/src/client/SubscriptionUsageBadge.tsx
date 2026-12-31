@@ -68,9 +68,6 @@ const RefreshFailedIcon = hostIcon(primitives, 'WarningOutline')
 /** The pill's refresh feedback, exposed as `data-refresh-state` for styling and tests. */
 export type UsageRefreshState = 'idle' | 'refreshing' | 'error'
 
-/** How often the badge re-reads usage; the server also shares its own cache/negative-cache across UI surfaces. */
-const USAGE_POLL_INTERVAL_MS = 15 * 60_000
-
 /** How often the badge re-reads the session's current model (model switches arrive only by asking). */
 const MODEL_POLL_INTERVAL_MS = 3000
 
@@ -410,15 +407,15 @@ const sharedBadgeRefreshes = new WeakMap<BadgeRpc, SharedUsageRefresh<BadgeRound
 function sharedBadgeRefresh(rpc: BadgeRpc): SharedUsageRefresh<BadgeRoundOutcome> {
   let shared = sharedBadgeRefreshes.get(rpc)
   if (shared === undefined) {
-    shared = new SharedUsageRefresh<BadgeRoundOutcome>(async (force) => {
+    shared = new SharedUsageRefresh<BadgeRoundOutcome>(async () => {
       try {
         const status = await callSubscriptionsAuth<StatusPayload>(rpc, 'status', {})
         const roster = enabledBadgeRoster(status.providers)
         const results = await Promise.allSettled(
           roster.map(async ({ provider, account }) => ({
             usage: await callSubscriptionsAuth<ProviderUsage>(rpc, 'usage', {
-              // Quota-only refresh: preserve inference health; Settings keeps its retry-now action.
-              provider, account: account.key, ...force ? { force: true, resetPoolHealth: false } : {},
+              // Local cache read only: active refreshes happen only via explicit single-account Refresh clicks.
+              provider, account: account.key,
             }),
           })),
         )
@@ -456,6 +453,7 @@ export function SubscriptionUsageBadge({
   const [open, setOpen] = useState(false)
   const [hover, setHover] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
+  const [accountRefreshing, setAccountRefreshing] = useState<Record<string, boolean>>({})
   // Active failure from the last failed round, reconciled on cache-only updates.
   const [refreshFailure, setRefreshFailure] = useState<UsageAccountFailure | undefined>(undefined)
   const errorStateRef = useRef<UsageRefreshErrorState>(emptyUsageRefreshErrors())
@@ -662,10 +660,8 @@ export function SubscriptionUsageBadge({
       setRefreshing(true)
     }
     void shared.request(false)
-    const timer = setInterval(() => { void shared.request(false) }, USAGE_POLL_INTERVAL_MS)
     return () => {
       active = false
-      clearInterval(timer)
       unsubscribe()
       setRefreshing(false)
     }
@@ -762,12 +758,37 @@ export function SubscriptionUsageBadge({
     : refreshState === 'error' ? translate('usageBadgeRefreshFailed', { message: refreshErrorText }) : undefined
   const PillIcon = refreshState === 'refreshing' ? RefreshingIcon : refreshState === 'error' ? RefreshFailedIcon : UsageBadgeIcon
 
-  // Every click (opening or closing) asks for fresh quota; the shared RPC gate
-  // joins a round in flight and limits how often clicks bypass the server cache.
+  // Clicking the pill only toggles the dialog and syncs from the local server
+  // cache when opening; it never broadcasts a forced refresh to every provider.
   const toggle = (): void => {
-    setOpen(!open)
-    if (rpc !== undefined) void sharedBadgeRefresh(rpc).request(true)
+    const nextOpen = !open
+    setOpen(nextOpen)
+    if (nextOpen && rpc !== undefined) void sharedBadgeRefresh(rpc).request(false)
   }
+
+  // Manual single-account refresh triggered only when the user clicks Refresh
+  // on a specific account inside the expanded dialog.
+  const refreshAccount = useCallback((provider: SubscriptionProvider, accountKey: string): void => {
+    if (rpc === undefined) return
+    const key = `${provider}:${accountKey}`
+    setAccountRefreshing(prev => (prev[key] ? prev : { ...prev, [key]: true }))
+    void callSubscriptionsAuth<ProviderUsage>(rpc, 'usage', { provider, account: accountKey, force: true })
+      .then(
+        () => { syncFromCache() },
+        () => {
+          failedAccountsRef.current.add(key)
+          syncFromCache()
+        },
+      )
+      .finally(() => {
+        setAccountRefreshing(prev => {
+          if (!prev[key]) return prev
+          const next = { ...prev }
+          delete next[key]
+          return next
+        })
+      })
+  }, [rpc, syncFromCache])
 
   const pill = (
     <span ref={rootRef} style={styles.anchor}>
@@ -861,13 +882,27 @@ export function SubscriptionUsageBadge({
               </div>
               <p style={{ ...styles.providerMeta, whiteSpace: 'normal', overflow: 'visible' }}>{translate('quotaAccountsHint')}</p>
               <CodexExhaustionNotice display={d} translate={translate} />
-              {d.accounts.map((account, accountIndex) => (
+              {d.accounts.map((account, accountIndex) => {
+                const accountKey = `${d.provider}:${account.key}`
+                const isAccountRefreshing = accountRefreshing[accountKey] === true
+                return (
                 <div key={account.key} style={accountIndex === 0 ? undefined : styles.accountBlock}>
-                  {d.accounts.length > 1 && (
-                    <div style={styles.accountRow}>
-                      <AccountMeta account={account} translate={translate} />
-                    </div>
-                  )}
+                  <div style={styles.accountRow}>
+                    {d.accounts.length > 1
+                      ? <AccountMeta account={account} translate={translate} />
+                      : <span />}
+                    {rpc !== undefined && account.usage?.supported !== false && (
+                      <button
+                        type="button"
+                        className="dsh-subscription-account-refresh"
+                        style={styles.refreshBtn}
+                        disabled={isAccountRefreshing}
+                        onClick={() => { refreshAccount(d.provider, account.key) }}
+                      >
+                        {isAccountRefreshing ? translate('usageBadgeRefreshing') : translate('usageRefresh')}
+                      </button>
+                    )}
+                  </div>
                   <AccountUsageDetails provider={d.provider} usage={account.usage} failed={account.loadFailed === true} translate={translate} />
                   {!!account.usage?.windows?.length && <AccountWindows
                     key={`${d.provider}:${badgeSelection?.model ?? ''}`}
@@ -880,7 +915,8 @@ export function SubscriptionUsageBadge({
                     && !quotaIsStale(account.usage)
                     && <GoogleModelUsage models={account.usage.googleModelUsages} t={translate} />}
                 </div>
-              ))}
+                )
+              })}
             </section>
           ))}
         </div>,
@@ -1040,6 +1076,11 @@ const styles: Record<string, CSSProperties> = {
   label: { textOverflow: 'ellipsis', minWidth: 0, overflow: 'hidden' },
   icon: { display: 'inline-flex', flexShrink: 0 },
   iconError: { display: 'inline-flex', flexShrink: 0, color: 'var(--dsw-alias-state-error-primary)' },
+  refreshBtn: {
+    font: 'inherit', fontSize: 11, lineHeight: '16px', padding: '1px 7px',
+    borderRadius: 6, border: '1px solid var(--dsw-alias-border-l2)',
+    background: 'transparent', color: 'var(--dsw-alias-label-secondary)', cursor: 'pointer',
+  },
   // Mirrors the host stat-dialog panel.
   panel: {
     position: 'fixed', zIndex: 1100, boxSizing: 'border-box',

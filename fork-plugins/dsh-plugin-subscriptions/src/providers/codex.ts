@@ -513,6 +513,87 @@ function codexUsageWindow(value: unknown, fallbackKind: UsageWindow['kind']): Us
   }
 }
 
+/** Parse one Codex `x-codex-{primary,secondary}-*` header window into a {@link UsageWindow}. */
+function codexHeaderWindow(
+  headers: Headers,
+  slot: 'primary' | 'secondary',
+  fallbackKind: UsageWindow['kind'],
+  now: number,
+): UsageWindow | undefined {
+  const rawUsed = headers.get(`x-codex-${slot}-used-percent`)
+  if (rawUsed === null || rawUsed.trim() === '') return undefined
+  const usedPercent = Number(rawUsed)
+  if (!Number.isFinite(usedPercent)) return undefined
+  const rawMinutes = headers.get(`x-codex-${slot}-window-minutes`)
+  const windowMinutes = rawMinutes !== null && rawMinutes.trim() !== '' ? Number(rawMinutes) : Number.NaN
+  const limitWindowSeconds = Number.isFinite(windowMinutes) && windowMinutes > 0
+    ? windowMinutes * 60
+    : undefined
+  const rawResetAt = headers.get(`x-codex-${slot}-reset-at`)
+  const rawResetAfter = headers.get(`x-codex-${slot}-reset-after-seconds`)
+  let resetsAt: number | undefined
+  if (rawResetAt !== null && rawResetAt.trim() !== '') {
+    const parsed = Number(rawResetAt)
+    if (Number.isFinite(parsed) && parsed > 0) {
+      resetsAt = parsed > 1e12 ? parsed : parsed * 1000
+    }
+  } else if (rawResetAfter !== null && rawResetAfter.trim() !== '') {
+    const parsed = Number(rawResetAfter)
+    if (Number.isFinite(parsed) && parsed > 0) resetsAt = now + parsed * 1000
+  }
+  const durationMs = limitWindowSeconds === undefined ? undefined : limitWindowSeconds * 1000
+  return {
+    ...(durationMs !== undefined && Number.isFinite(durationMs) && durationMs > 0 ? { durationMs } : {}),
+    kind: codexWindowKind(
+      limitWindowSeconds === undefined ? {} : { limit_window_seconds: limitWindowSeconds },
+      fallbackKind,
+    ),
+    usedPercent: Math.max(0, Math.min(100, usedPercent)),
+    ...resetsAt === undefined ? {} : { resetsAt },
+  }
+}
+
+/** Parse optional `x-codex-credits-*` headers attached to Codex responses. */
+function codexHeaderCredits(headers: Headers): CreditBalance | undefined {
+  const rawHas = headers.get('x-codex-credits-has-credits')
+  const rawUnlimited = headers.get('x-codex-credits-unlimited')
+  const rawBalance = headers.get('x-codex-credits-balance')
+  if (rawHas === null && rawUnlimited === null && rawBalance === null) return undefined
+  return codexCreditBalance({
+    ...(rawHas === null ? {} : { has_credits: rawHas.trim().toLowerCase() === 'true' }),
+    ...(rawUnlimited === null ? {} : { unlimited: rawUnlimited.trim().toLowerCase() === 'true' }),
+    ...(rawBalance === null ? {} : { balance: rawBalance.trim() }),
+  })
+}
+
+/**
+ * Extract passive subscription quota telemetry from the `x-codex-*` headers
+ * ChatGPT attaches to Codex `/responses` HTTP responses, avoiding active
+ * `/wham/usage` polling during normal usage.
+ * @param headers - HTTP response headers from `/backend-api/codex/responses`.
+ * @param now - observation epoch milliseconds.
+ * @returns a partial {@link ProviderUsage} snapshot when headers carried windows or credits, else `undefined`.
+ */
+export function parseCodexRateLimitHeaders(
+  headers: Headers,
+  now: number = Date.now(),
+): ProviderUsage | undefined {
+  const windows: UsageWindow[] = []
+  const primary = codexHeaderWindow(headers, 'primary', 'session', now)
+  const secondary = codexHeaderWindow(headers, 'secondary', 'weekly', now)
+  if (primary !== undefined) windows.push(primary)
+  if (secondary !== undefined) windows.push(secondary)
+  const credits = codexHeaderCredits(headers)
+  if (windows.length === 0 && credits === undefined) return undefined
+  const rawPlan = headers.get('x-codex-plan-type')?.trim()
+  return {
+    supported: true,
+    windows,
+    ...rawPlan !== undefined && rawPlan.length > 0 ? { plan: rawPlan } : {},
+    ...credits === undefined ? {} : { credits },
+  }
+}
+
 /**
  * Fetch the codex subscription usage from the ChatGPT backend wham/usage
  * endpoint (the source of the codex CLI `/status` rate-limit lines). The
@@ -732,6 +813,12 @@ export interface CodexAdapterOptions {
    * absent means every request stays on standard routing.
    */
   speedFor?: (sessionId: string | undefined, model: string) => Promise<boolean> | boolean
+  /**
+   * Optional sink receiving passive `x-codex-*` quota snapshots extracted from
+   * answered `/responses` HTTP headers so usage stays fresh without polling
+   * `/wham/usage`.
+   */
+  usageObserverFor?: (account: string) => (snapshot: ProviderUsage, observedAt: number) => void
 }
 
 const CODEX_CALL_ID_MAX_LENGTH = 64
@@ -1186,6 +1273,8 @@ export class CodexAdapter extends LlmAdapter {
   private async *streamCore(options: GenerateOptions, account?: string): AsyncIterable<StreamChunk> {
     const watchdog = idleWatchdog(options.signal, this.options.streamIdleTimeoutMs)
     try {
+      const servingAccount = account ?? await this.options.tokens.defaultAccount()
+      const observeUsage = servingAccount === undefined ? undefined : this.options.usageObserverFor?.(servingAccount)
       let session = await this.options.tokens.session(account)
       let scope = reasoningReplayScope(session.accountId, options)
       let response = await this.request(options, session, watchdog.signal, scope)
@@ -1206,6 +1295,9 @@ export class CodexAdapter extends LlmAdapter {
           response = await this.request(options, session, watchdog.signal, scope)
         }
       }
+      const observedAt = Date.now()
+      const passiveUsage = parseCodexRateLimitHeaders(response.headers, observedAt)
+      if (passiveUsage !== undefined) observeUsage?.(passiveUsage, observedAt)
       if (!response.ok) {
         throw await httpLlmError(response, 'codex API', {
           rateLimitReset: codexRateLimitReset,
